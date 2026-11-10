@@ -245,6 +245,14 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
             .filter(|gate| gate.status == "unknown" && gate.label.starts_with("Required signal"))
             .map(|gate| gate.reason.clone()),
     );
+    // An unconfirmed identity or location also keeps a candidate out of the
+    // strong matches, and used to do so without saying anything.
+    rejection_reasons.extend(
+        hard_gates
+            .iter()
+            .filter(|gate| gate.status == "unknown" && !gate.label.starts_with("Required signal"))
+            .map(|gate| gate.reason.clone()),
+    );
     if !direct_signal {
         rejection_reasons
             .push("No direct public evidence matched an approved product-relevant signal.".into());
@@ -540,10 +548,39 @@ fn keyword_variants(needle: &str) -> Vec<String> {
 }
 
 pub(crate) fn matches_keyword(text: &Text, needle: &str) -> bool {
-    keyword_variants(needle)
-        .iter()
-        .any(|variant| text.affirms(variant))
+    // A cookie banner naming "GDPR" is the website's furniture, not a
+    // statement about the business.
+    if text.is_consent_banner() {
+        return false;
+    }
+    let affirms = |phrase: &str| {
+        keyword_variants(phrase)
+            .iter()
+            .any(|variant| text.affirms(variant))
+    };
+    // "hiring <role>" means the line is about hiring and names the role, in
+    // either order and however far apart. Matching the role alone credited a
+    // staff biography ("Office Manager Patty brings over 20 years...") as
+    // hiring; requiring the two words side by side missed "we are hiring a
+    // dental assistant and a front office coordinator".
+    if let Some(role) = needle.strip_prefix("hiring ") {
+        return HIRING_CONTEXT.iter().any(|word| text.affirms(word)) && affirms(role);
+    }
+    affirms(needle)
 }
+
+/// Words that make a line about recruiting rather than about current staff.
+const HIRING_CONTEXT: &[&str] = &[
+    "hiring",
+    "job openings",
+    "open positions",
+    "position",
+    "opening",
+    "apply",
+    "careers",
+    "join our team",
+    "wanted",
+];
 
 /// Whether the account is inside the approved geography.
 ///
@@ -571,9 +608,12 @@ fn geography_matches(package: &ProspectPackage, geography: &str, corpus: &Text) 
         };
     };
     if let Some(found) = location.and_then(regions::place) {
-        return match wanted.metro {
-            Some(metro) => found.metro == Some(metro),
-            None => found.state == wanted.state,
+        return match (wanted.metro, found.metro) {
+            (Some(metro), Some(found_metro)) => found_metro == metro,
+            // A suburb the metro table does not name (Gilbert, AZ in a Phoenix
+            // search) is placed by its state alone. The state agreeing is as
+            // much as its address can say; a different state is a mismatch.
+            _ => found.state == wanted.state,
         };
     }
     match wanted.metro {
@@ -1185,6 +1225,129 @@ mod tests {
         package.account.location = Some("United States".into());
         package.evidence[0].excerpt = "Plumbing.".into();
         assert_eq!(gate(&package, "Austin, TX, United States"), "unknown");
+    }
+
+    /// Addresses as the map source writes them, from the live evaluation: a
+    /// Pennsylvania search listed dentists in New Jersey and Delaware because
+    /// "Cherry Hill, NJ, United States" named no state the app could place.
+    #[test]
+    fn a_two_letter_state_before_the_country_places_the_business() {
+        let mut package = package();
+        package.evidence[0].excerpt = "Family dentistry near Philadelphia.".into();
+        let gate = |package: &ProspectPackage, geography: &str| {
+            assess_for_search(package, &brief_with(vec![], &[], geography))
+                .assessment
+                .hard_gates
+                .iter()
+                .find(|gate| gate.label.starts_with("Geography"))
+                .unwrap()
+                .status
+                .clone()
+        };
+        for elsewhere in [
+            "Cherry Hill, NJ, United States",
+            "Wilmington, DE, United States",
+        ] {
+            package.account.location = Some(elsewhere.into());
+            assert_eq!(gate(&package, "Pennsylvania"), "fail", "{elsewhere}");
+        }
+        package.account.location = Some("Glen Mills, PA, United States".into());
+        assert_eq!(gate(&package, "Pennsylvania"), "pass");
+        // A suburb the metro table does not list is still in the right state.
+        package.account.location = Some("Gilbert, AZ, United States".into());
+        assert_eq!(gate(&package, "Phoenix, AZ"), "pass");
+        package.account.location = Some("Pittsburgh metro, Pennsylvania, United States".into());
+        package.evidence[0].excerpt = "Family dentistry.".into();
+        assert_ne!(gate(&package, "Philadelphia"), "pass");
+    }
+
+    /// Every quote here was credited as evidence in the live evaluation and
+    /// says nothing of the kind.
+    #[test]
+    fn quotes_the_live_evaluation_wrongly_credited_no_longer_count() {
+        let keywords = |id: &str| {
+            crate::signals::template(id)
+                .unwrap()
+                .keywords
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut package = package();
+        for (rule, excerpt) in [
+            ("compliance_obligations", "Close GDPR Cookie Settings Privacy Overview"),
+            (
+                "admin_hiring",
+                "Office Manager Patty brings over 20 years of practice management experience to the team.",
+            ),
+            (
+                "admin_hiring",
+                "Whether it is our doctors providing the highest quality treatments or our front desk ensuring you are greeted with a warm smile, our team is here for you.",
+            ),
+            (
+                "distributed_team",
+                "Our offices are staffed with a dedicated dental team of experts",
+            ),
+            (
+                "accepting_submissions",
+                "Hybrid, LLC is not accepting unsolicited submissions for motion pictures, television programs, series, online media, or any other products or services at this time.",
+            ),
+            (
+                "accepting_submissions",
+                "UNSOLICITED SUBMISSIONS POLICY Black Bear Pictures, LLC and its employees and contractors do not accept, review, or consider any unsolicited ideas, screenplays, works, content, writings, or other creative materials",
+            ),
+            (
+                "represents_creators",
+                "Morrison and Emily Marr (Screenwriters) Joel Bunkowske, George Escobar",
+            ),
+            (
+                "represents_creators",
+                "series, on the life of John Bunyan, author of The Pilgrim's Progress. Winner of two Gold Crown Awards.",
+            ),
+        ] {
+            package.evidence[0].excerpt = excerpt.into();
+            assert!(
+                matching_signal_evidence_ids(&package, &keywords(rule)).is_empty(),
+                "{rule}: {excerpt}"
+            );
+        }
+        // The genuine statements of the same things still count.
+        for (rule, excerpt) in [
+            (
+                "admin_hiring",
+                "We are hiring a dental assistant and a front office coordinator.",
+            ),
+            ("compliance_obligations", "Our practice is fully HIPAA compliant."),
+            (
+                "distributed_team",
+                "With offices in Akron and Dayton, our team serves all of Ohio.",
+            ),
+            (
+                "represents_creators",
+                "Elaine Devlin Literary, Inc. is a theatrical literary agency representing writers in the areas of theatre, opera, film and television.",
+            ),
+            ("online_ordering", "Fresh cookies baked daily. Order online for pickup."),
+        ] {
+            package.evidence[0].excerpt = excerpt.into();
+            assert!(
+                !matching_signal_evidence_ids(&package, &keywords(rule)).is_empty(),
+                "{rule}: {excerpt}"
+            );
+        }
+    }
+
+    /// A candidate held back by an unconfirmed check used to be listed as a
+    /// near match with no reason given.
+    #[test]
+    fn an_unconfirmed_gate_is_given_as_a_reason() {
+        let mut package = package();
+        package.account.location = None;
+        package.evidence[0].excerpt = "Plumbing and drain cleaning.".into();
+        let result = assess_for_search(&package, &brief_with(vec![], &[], "Denver, CO"));
+        assert!(result
+            .rejection_reasons
+            .iter()
+            .any(|reason| reason.contains("geography is not explicit")));
     }
 
     #[test]

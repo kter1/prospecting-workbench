@@ -270,7 +270,15 @@ pub fn place(text: &str) -> Option<Place> {
             state: state.display,
         });
     }
-    let last_token = normalized.split(' ').next_back().unwrap_or_default();
+    // "Cherry Hill, NJ, United States": the state code is the last token once
+    // the country is set aside. Without this a New Jersey dentist had no
+    // placeable state and was listed in a Pennsylvania search.
+    let without_country = normalized
+        .trim_end_matches("united states of america")
+        .trim_end_matches("united states")
+        .trim_end_matches(" usa")
+        .trim();
+    let last_token = without_country.split(' ').next_back().unwrap_or_default();
     STATES
         .iter()
         .filter(|entry| contains_word(&normalized, entry.name) || last_token == entry.code)

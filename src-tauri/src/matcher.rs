@@ -143,6 +143,44 @@ impl Text {
             .any(|token| NEGATIONS.contains(&token.as_str()))
     }
 
+    /// A cookie-consent or privacy-settings banner. These repeat on every
+    /// page and name regulations ("GDPR Cookie Settings") that say nothing
+    /// about the business. "Fresh cookies baked daily" is not one.
+    pub fn is_consent_banner(&self) -> bool {
+        const COMPANY: &[&str] = &[
+            "consent",
+            "settings",
+            "preferences",
+            "policy",
+            "gdpr",
+            "privacy",
+            "browser",
+            "browsing",
+            "accept",
+            "analytics",
+            "tracking",
+        ];
+        self.raw
+            .iter()
+            .any(|token| token == "cookie" || token == "cookies")
+            && self
+                .raw
+                .iter()
+                .any(|token| COMPANY.contains(&token.as_str()))
+    }
+
+    /// Reads as a sentence rather than a menu or heading: enough words, and
+    /// not mostly capitalised labels. Used to choose which matching line to
+    /// quote, never whether a line counts.
+    pub fn reads_as_sentence(original: &str) -> bool {
+        let words = original.split_whitespace().collect::<Vec<_>>();
+        let lowercase = words
+            .iter()
+            .filter(|word| word.chars().next().is_some_and(char::is_lowercase))
+            .count();
+        words.len() >= 7 && lowercase * 2 >= words.len()
+    }
+
     /// The phrase occurs anywhere, negated or not. For identity questions such
     /// as segments, personas and exclusions, where "we do not serve X" still
     /// names X.
@@ -213,6 +251,17 @@ mod tests {
         assert!(one.mentions("locations"));
         assert!(!one.mentions("\"locations\""));
         assert!(three.mentions("\"locations\""));
+    }
+
+    #[test]
+    fn menu_text_is_told_apart_from_a_sentence() {
+        assert!(!Text::reads_as_sentence("Testimonials ALL TESIMONIALS"));
+        assert!(!Text::reads_as_sentence(
+            "New Patient Form Financing & Insurance"
+        ));
+        assert!(Text::reads_as_sentence(
+            "We accept most insurance plans, and payment plans through Care Credit."
+        ));
     }
 
     #[test]

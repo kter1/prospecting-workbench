@@ -560,7 +560,6 @@ pub struct OverpassOutcome {
     /// a search that needed four attempts still succeeded.
     pub planned: usize,
     pub unanswered: usize,
-    pub attempts: Vec<OverpassAttempt>,
 }
 
 impl OverpassOutcome {
@@ -598,16 +597,29 @@ impl OverpassOutcome {
     }
 }
 
-/// The attempts of the most recent map searches, for the live evaluation.
-/// Bounded, and only ever read by diagnostics.
+/// The attempts of the most recent map searches, kept only in test builds for
+/// the live evaluation report.
+#[cfg(test)]
 static OVERPASS_TRACE: std::sync::Mutex<Vec<OverpassAttempt>> = std::sync::Mutex::new(Vec::new());
 
 /// Take the attempts recorded since the last call.
+#[cfg(test)]
 pub fn take_overpass_trace() -> Vec<OverpassAttempt> {
     OVERPASS_TRACE
         .lock()
         .map(|mut trace| std::mem::take(&mut *trace))
         .unwrap_or_default()
+}
+
+fn record_attempt(attempt: OverpassAttempt) {
+    #[cfg(test)]
+    if let Ok(mut trace) = OVERPASS_TRACE.lock() {
+        trace.push(attempt);
+        let excess = trace.len().saturating_sub(200);
+        trace.drain(..excess);
+    }
+    #[cfg(not(test))]
+    let _ = attempt;
 }
 
 fn endpoint_host(endpoint: &str) -> &str {
@@ -641,7 +653,6 @@ pub async fn discover_overpass(
             failures: Vec::new(),
             planned: 0,
             unanswered: 0,
-            attempts: Vec::new(),
         });
     }
     let budget = overpass_request_budget(limit, sizing.len());
@@ -653,7 +664,6 @@ pub async fn discover_overpass(
     let mut rate_limited: Option<i64> = None;
     let mut oversized: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
-    let mut attempts: Vec<OverpassAttempt> = Vec::new();
     let mut requests = 0usize;
     let mut schedule = Schedule::new(plan.len(), OVERPASS_ENDPOINTS.len());
     let mut tasks = tokio::task::JoinSet::new();
@@ -725,7 +735,7 @@ pub async fn discover_overpass(
                 schedule.failed(mirror, job, false);
             }
         }
-        attempts.push(attempt);
+        record_attempt(attempt);
         if results.len() >= limit || overpass_phase_is_over(started.elapsed(), !results.is_empty())
         {
             tasks.abort_all();
@@ -742,11 +752,6 @@ pub async fn discover_overpass(
             }
         }
     }
-    if let Ok(mut trace) = OVERPASS_TRACE.lock() {
-        trace.extend(attempts.iter().cloned());
-        let excess = trace.len().saturating_sub(200);
-        trace.drain(..excess);
-    }
     Ok(OverpassOutcome {
         results: dedupe_discoveries(results, limit),
         oversized_samples: oversized,
@@ -755,7 +760,6 @@ pub async fn discover_overpass(
         failures,
         planned: plan.len(),
         unanswered: schedule.unanswered(plan.len()),
-        attempts,
     })
 }
 
@@ -1103,7 +1107,6 @@ mod tests {
             failures: failures.iter().map(|value| value.to_string()).collect(),
             planned: requests,
             unanswered: if results == 0 { requests } else { 0 },
-            attempts: Vec::new(),
         }
     }
 
