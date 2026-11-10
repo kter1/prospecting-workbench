@@ -8,9 +8,9 @@ Prospecting data is stored only in the local SQLite application database. There 
 
 The crawler accepts only public HTTP/HTTPS content on standard ports. It blocks credentials in URLs, local/special hosts, private and non-routable IPs, unsafe redirects, active content, unsupported media, and responses over 2 MB. Redirect targets are revalidated. Robots exclusions and `Retry-After` are honored, and robots.txt is always read before the pages it governs. Raw markup is used only to fingerprint known technologies from attribute values and is then discarded. Sanitized page text (active and hidden content removed, at most 160 lines) is cached locally for 24 hours of reuse and purged after 7 days or with its account, so repeat searches and re-scoring need no new requests. Cached text is used only for deterministic matching and is never sent to the model.
 
-DNS rebinding is a residual risk because validation and the HTTP client resolve independently. Do not research domains controlled by an adversary from a network that exposes sensitive services. A future hardening change should pin the validated address for each connection.
+DNS rebinding is closed at the connection. The client that reaches public hosts takes its addresses from one resolver (`PublicOnlyResolver` in `safety.rs`), which refuses a lookup if any answer is private or non-routable, so the addresses that pass the check are the addresses connected to; there is no second resolution to disagree with the first. A test resolves a hostname to a local listener and asserts the listener never sees a connection. One limit remains: if an HTTP proxy is configured through environment variables, the proxy resolves destination hosts and this guard cannot see its answers.
 
-Configured loopback SearXNG is a narrow, explicit exception to general crawler host blocking. Its result URLs still pass the public-URL validator before import.
+Ollama and a configured loopback SearXNG are narrow, explicit exceptions, reached through a separate client that is never given a URL taken from fetched content. Its result URLs still pass the public-URL validator before import.
 
 ## Model boundary
 

@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const rootPackage = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const pnpmLock = readFileSync(new URL("../pnpm-lock.yaml", import.meta.url), "utf8");
@@ -17,11 +17,19 @@ const add = (ecosystem, name, version) => {
     filesAnalyzed: false,
     licenseConcluded: "NOASSERTION",
     licenseDeclared: "NOASSERTION",
-    externalRefs: [{ referenceCategory: "PACKAGE-MANAGER", referenceType: "purl", referenceLocator: `pkg:${ecosystem}/${encodeURIComponent(name)}@${version}` }]
+    externalRefs: [
+      {
+        referenceCategory: "PACKAGE-MANAGER",
+        referenceType: "purl",
+        referenceLocator: `pkg:${ecosystem}/${encodeURIComponent(name)}@${version}`
+      }
+    ]
   });
 };
 
-for (const match of pnpmLock.matchAll(/^\s{2}(['"]?)(@?[^\s:'"]+(?:\/[^\s:'"]+)?)\1@([^:\s(]+).*:$/gm)) {
+for (const match of pnpmLock.matchAll(
+  /^\s{2}(['"]?)(@?[^\s:'"]+(?:\/[^\s:'"]+)?)\1@([^:\s(]+).*:$/gm
+)) {
   add("npm", match[2], match[3]);
 }
 
@@ -55,11 +63,22 @@ const sbom = {
       licenseConcluded: "Apache-2.0",
       licenseDeclared: "Apache-2.0"
     },
-    ...[...packages.values()].sort((a, b) => a.name.localeCompare(b.name) || a.versionInfo.localeCompare(b.versionInfo))
+    ...[...packages.values()].sort(
+      (a, b) => a.name.localeCompare(b.name) || a.versionInfo.localeCompare(b.versionInfo)
+    )
   ],
-  relationships: [...packages.values()].map((item) => ({ spdxElementId: "SPDXRef-RootPackage", relationshipType: "DEPENDS_ON", relatedSpdxElement: item.SPDXID }))
+  relationships: [...packages.values()].map((item) => ({
+    spdxElementId: "SPDXRef-RootPackage",
+    relationshipType: "DEPENDS_ON",
+    relatedSpdxElement: item.SPDXID
+  }))
 };
 
 mkdirSync(new URL("../artifacts/", import.meta.url), { recursive: true });
-writeFileSync(new URL("../artifacts/sbom.spdx.json", import.meta.url), `${JSON.stringify(sbom, null, 2)}\n`);
-console.log(`Wrote SPDX 2.3 SBOM with ${sbom.packages.length} packages to artifacts/sbom.spdx.json`);
+writeFileSync(
+  new URL("../artifacts/sbom.spdx.json", import.meta.url),
+  `${JSON.stringify(sbom, null, 2)}\n`
+);
+console.log(
+  `Wrote SPDX 2.3 SBOM with ${sbom.packages.length} packages to artifacts/sbom.spdx.json`
+);

@@ -1,8 +1,9 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
-use std::sync::LazyLock;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{header, Client, StatusCode};
 use scraper::{Html, Selector};
 use url::Url;
@@ -96,46 +97,97 @@ pub fn validate_url(url: &Url) -> AppResult<()> {
     Ok(())
 }
 
-/// Reject hosts that resolve to private or non-routable addresses.
-///
-/// `to_socket_addrs` is a blocking syscall, so it runs on the blocking pool
-/// rather than stalling a runtime worker while research tasks are in flight.
-///
-/// Note this check is advisory, not a hard SSRF guarantee: reqwest resolves the
-/// host again independently when it connects, so a hostile authoritative DNS
-/// server could return a public address here and a private one there. The
-/// scheme, port, and literal-IP checks in `validate_url` are the load-bearing
-/// controls; this one raises the cost of the DNS-rebinding case.
-async fn validate_dns(url: &Url) -> AppResult<()> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| AppError::Message("Source URL has no host.".into()))?
-        .to_owned();
-    let port = url.port_or_known_default().unwrap_or(443);
-    let resolved = tokio::task::spawn_blocking(move || {
-        (host.as_str(), port)
-            .to_socket_addrs()
-            .map(|addresses| addresses.collect::<Vec<_>>())
-            .map_err(|_| host)
-    })
-    .await
-    .map_err(|_| AppError::Message("DNS resolution was interrupted.".into()))?;
-    let addresses =
-        resolved.map_err(|host| AppError::Message(format!("Could not resolve {host}.")))?;
-    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
-        return Err(AppError::Message(
-            "DNS resolved to a private or non-routable address.".into(),
-        ));
+/// The refusal a [`PublicOnlyResolver`] gives for a host that resolves to a
+/// private or non-routable address. A distinct type so `fetch_public` can find
+/// it inside the transport error and report it plainly.
+#[derive(Debug)]
+struct PrivateAddressError;
+
+impl std::fmt::Display for PrivateAddressError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DNS resolved to a private or non-routable address.")
     }
-    Ok(())
 }
 
+impl std::error::Error for PrivateAddressError {}
+
+type Lookup = dyn Fn(&str) -> std::io::Result<Vec<SocketAddr>> + Send + Sync;
+
+/// The DNS resolver for every client that reaches public hosts.
+///
+/// Checking a hostname before a request and letting the HTTP client resolve it
+/// again leaves a gap: a hostile DNS server can answer the check with a public
+/// address and the connection with a private one (DNS rebinding). This resolver
+/// is the client's only source of addresses, so the addresses that pass the
+/// check are the addresses it connects to. One private answer refuses the whole
+/// lookup, so a mixed answer cannot be used to reach an internal service.
+///
+/// Literal IP hosts never reach a resolver; `validate_url` covers those.
+#[derive(Clone)]
+pub struct PublicOnlyResolver {
+    lookup: Arc<Lookup>,
+}
+
+impl PublicOnlyResolver {
+    pub fn system() -> Self {
+        Self::with_lookup(|host| (host, 0).to_socket_addrs().map(Iterator::collect))
+    }
+
+    fn with_lookup(
+        lookup: impl Fn(&str) -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            lookup: Arc::new(lookup),
+        }
+    }
+}
+
+fn only_public(addresses: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, PrivateAddressError> {
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err(PrivateAddressError);
+    }
+    Ok(addresses)
+}
+
+impl Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let lookup = self.lookup.clone();
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            // The system lookup is a blocking syscall, so it runs on the
+            // blocking pool rather than stalling a runtime worker.
+            let addresses = tokio::task::spawn_blocking(move || lookup(&host)).await??;
+            Ok(Box::new(only_public(addresses)?.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Whether a failed request was refused by [`PublicOnlyResolver`].
+fn refused_as_private(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.is::<PrivateAddressError>() {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// Fetch a public page. `client` must be built with [`PublicOnlyResolver`];
+/// that, not a check made here, is what keeps a hostname from leading to a
+/// private address.
 pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResult> {
     let mut current = initial;
     for _ in 0..=MAX_REDIRECTS {
         validate_url(&current)?;
-        validate_dns(&current).await?;
-        let mut response = client.get(current.clone()).send().await?;
+        let mut response = client.get(current.clone()).send().await.map_err(|error| {
+            if refused_as_private(&error) {
+                AppError::Message(PrivateAddressError.to_string())
+            } else {
+                AppError::Network(error)
+            }
+        })?;
         if response.status().is_redirection() {
             let location = response
                 .headers()
@@ -330,6 +382,84 @@ pub fn robots_allows(robots: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn address(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), 0)
+    }
+
+    #[test]
+    fn resolver_refuses_private_mixed_and_empty_answers() {
+        assert!(only_public(vec![address("93.184.216.34")]).is_ok());
+        assert!(only_public(vec![address("10.0.0.5")]).is_err());
+        assert!(only_public(vec![address("::ffff:127.0.0.1")]).is_err());
+        // One private address among public ones refuses the whole answer:
+        // the client could otherwise be steered to it on a retry.
+        assert!(only_public(vec![address("93.184.216.34"), address("192.168.1.1")]).is_err());
+        assert!(only_public(Vec::new()).is_err());
+    }
+
+    /// The DNS-rebinding case end to end: a hostname whose answer is a local
+    /// service. The client must refuse before any connection is opened, and
+    /// `fetch_public` must say why.
+    #[tokio::test]
+    async fn hostname_resolving_to_a_local_service_is_never_connected_to() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = Client::builder()
+            .dns_resolver(Arc::new(PublicOnlyResolver::with_lookup(|_| {
+                Ok(vec![address("127.0.0.1")])
+            })))
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let direct = client
+            .get(format!("http://rebind.example:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(refused_as_private(&direct));
+
+        let fetched = fetch_public(&client, Url::parse("http://rebind.example/").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            fetched.to_string(),
+            "DNS resolved to a private or non-routable address."
+        );
+
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the local service must never see a connection"
+        );
+    }
+
+    /// Without the resolver the same request reaches the local service, which
+    /// is what makes the test above meaningful.
+    #[tokio::test]
+    async fn the_same_request_connects_when_the_resolver_is_permissive() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        struct Permissive;
+        impl Resolve for Permissive {
+            fn resolve(&self, _: Name) -> Resolving {
+                Box::pin(async { Ok(Box::new(vec![address("127.0.0.1")].into_iter()) as Addrs) })
+            }
+        }
+        let client = Client::builder()
+            .dns_resolver(Arc::new(Permissive))
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let _ = client
+            .get(format!("http://rebind.example:{port}/"))
+            .send()
+            .await;
+        assert!(listener.accept().is_ok());
+    }
 
     #[test]
     fn blocks_private_and_special_addresses() {

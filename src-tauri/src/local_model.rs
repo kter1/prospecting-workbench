@@ -342,7 +342,17 @@ pub async fn interpret_search_brief(
     // agencies, studios, publishers, firms without a storefront, so a query
     // that matches no curated map category still has an automatic route.
     // Resolution happens at search time; planning stays offline and instant.
-    if !reference_terms(query).is_empty() {
+    //
+    // It is not offered for an audience the map already covers. Reference
+    // data records notable organizations, not neighbourhood businesses: in the
+    // live evaluation it answered "coffee shops in Seattle" with grocery
+    // co-operatives and an inn from other states, and "restaurants in Austin"
+    // with famous restaurants in New York. When the map lane fails, saying so
+    // is better than filling the list from the wrong source.
+    let mapped_audience = segments
+        .iter()
+        .any(|segment| segment.discovery_category.is_some());
+    if !mapped_audience && !reference_terms(query).is_empty() {
         lanes.push(DiscoveryLane {
             id: "reference-data".into(),
             label: "Open reference data".into(),
@@ -465,8 +475,31 @@ pub fn audience_clause(query: &str) -> Option<&str> {
         .filter(|clause| !clause.is_empty())
 }
 
+/// The part of a selling description that describes the product: everything
+/// before the audience clause. `None` when the description has no audience
+/// clause to separate it from.
+fn product_clause(query: &str) -> Option<&str> {
+    let audience = audience_clause(query)?;
+    let start = audience.as_ptr() as usize - query.as_ptr() as usize;
+    // Drop the marker that introduced the audience ("to", "for", "aimed at").
+    let before = query[..start].trim_end();
+    let before = [" aimed at", " targeting", " serving", " for", " to"]
+        .iter()
+        .find_map(|marker| before.strip_suffix(marker))
+        .unwrap_or(before);
+    Some(before.trim()).filter(|clause| !clause.is_empty())
+}
+
 fn manual_search_proposal(query: &str, play: Option<&SalesPlay>) -> SearchBriefProposal {
-    let packs = signals::match_packs(query);
+    // Signal packs follow the product, as business categories follow the
+    // audience. Matched on the whole sentence, "IT support for accounting
+    // firms" also selected the bookkeeping pack, because the audience is
+    // named with a word that pack listens for, and the plan then looked for
+    // signs that an accounting firm needs an accountant.
+    let packs = product_clause(query)
+        .map(signals::match_packs)
+        .filter(|packs| !packs.is_empty())
+        .unwrap_or_else(|| signals::match_packs(query));
     let voice_related = packs.iter().any(|pack| pack.id == "voice");
     // Whole-word matching against the curated catalog, on the audience clause
     // when it names a catalog category, otherwise on the whole description.
@@ -1263,6 +1296,66 @@ fn play_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signals_follow_the_product_not_words_that_name_the_audience() {
+        let brief = interpret_search_brief(
+            "We sell managed IT support and cybersecurity to accounting firms",
+            None,
+            "Ohio",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        let rules = brief
+            .positive_signals
+            .iter()
+            .map(|rule| rule.id.as_str())
+            .collect::<Vec<_>>();
+        assert!(rules.contains(&"it_hiring"), "{rules:?}");
+        assert!(!rules.contains(&"invoicing"), "{rules:?}");
+        assert_eq!(
+            product_clause("I sell payroll software to restaurants"),
+            Some("I sell payroll software")
+        );
+        assert_eq!(product_clause("I need a literary agent for my novel"), None);
+    }
+
+    /// Reference data is for audiences with no storefront. Offered for a
+    /// mapped audience, it answered a search for coffee shops with grocery
+    /// co-operatives.
+    #[tokio::test]
+    async fn reference_data_is_offered_only_when_the_map_cannot_cover_the_audience() {
+        let automatic = |brief: &SearchBrief| {
+            brief
+                .discovery_lanes
+                .iter()
+                .filter(|lane| lane.mode == "automatic")
+                .map(|lane| lane.source.clone())
+                .collect::<Vec<_>>()
+        };
+        let mapped = interpret_search_brief(
+            "We sell point of sale systems to coffee shops and bakeries",
+            None,
+            "Seattle, WA",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automatic(&mapped), ["overpass"]);
+        let unmapped = interpret_search_brief(
+            "I am a screenwriter with a pilot script looking for literary representation",
+            None,
+            "United States",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automatic(&unmapped), ["wikidata"]);
+    }
 
     #[test]
     fn rejects_malformed_model_json() {

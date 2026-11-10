@@ -57,6 +57,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         .collect::<Vec<_>>();
     let identity_pass = package.account.domain.is_some() || !identity_ids.is_empty();
     let geography_pass = geography_matches(package, &brief.geography, &corpus);
+    let recorded_elsewhere = recorded_in_another_state(package, &brief.geography);
     let excluded = brief
         .exclusions
         .iter()
@@ -74,9 +75,21 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         },
         HardGate {
             label: format!("Geography: {}", brief.geography),
-            status: if geography_pass { "pass" } else { "unknown" }.into(),
+            status: if geography_pass {
+                "pass"
+            } else if recorded_elsewhere.is_some() {
+                "fail"
+            } else {
+                "unknown"
+            }
+            .into(),
             reason: if geography_pass {
                 "The account location matches the approved search geography.".into()
+            } else if let Some(state) = recorded_elsewhere {
+                format!(
+                    "The account is recorded in {state}, outside the approved geography ({}).",
+                    brief.geography
+                )
             } else {
                 "The approved geography is not explicit in current public evidence.".into()
             },
@@ -567,6 +580,19 @@ fn geography_matches(package: &ProspectPackage, geography: &str, corpus: &Text) 
         Some(metro) => corpus.mentions(metro.trim_end_matches(" metro")),
         None => corpus.mentions(wanted.state),
     }
+}
+
+/// The state an account is recorded in, when that is known and is not the
+/// state the search asked for.
+///
+/// A location that cannot be placed, or a search that names no state, gives
+/// `None`: only a known mismatch is a reason to exclude. Without this, a
+/// reference-data lane that fell back to the whole country put restaurants
+/// from New York and Los Angeles among the near matches for an Austin search.
+fn recorded_in_another_state(package: &ProspectPackage, geography: &str) -> Option<&'static str> {
+    let wanted = regions::place(geography.trim())?;
+    let found = regions::place(package.account.location.as_deref()?)?;
+    (found.state != wanted.state).then_some(found.state)
 }
 
 fn persona_score(package: &ProspectPackage, personas: &[String]) -> i64 {
@@ -1145,13 +1171,15 @@ mod tests {
         };
         assert_eq!(
             gate(&package, "Pennsylvania"),
-            "unknown",
-            "recorded location decides"
+            "fail",
+            "a location recorded in another state excludes, whatever the pages mention"
         );
         assert_eq!(gate(&package, "New Jersey"), "pass");
         package.account.location = Some("Austin metro, Texas, United States".into());
         assert_eq!(gate(&package, "Austin, TX"), "pass");
         assert_eq!(gate(&package, "Texas"), "pass");
+        // Same state, different metro: not enough to exclude a business that
+        // may serve both.
         assert_eq!(gate(&package, "Houston"), "unknown");
         // "United States" as a bare location no longer satisfies a city request.
         package.account.location = Some("United States".into());

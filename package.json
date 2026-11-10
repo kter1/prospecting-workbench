@@ -1,6 +1,6 @@
 {
   "name": "prospecting-workbench",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "A free, local-first, evidence-backed prospecting workbench.",
   "license": "Apache-2.0",
@@ -14,7 +14,9 @@
     "generate:sbom": "node scripts/generate-sbom.mjs",
     "eval:golden": "bash scripts/real-model-golden.sh",
     "tauri": "tauri",
-    "check": "pnpm test && pnpm build && cargo test --manifest-path src-tauri/Cargo.toml"
+    "check": "pnpm lint && pnpm test && pnpm build && cargo test --manifest-path src-tauri/Cargo.toml",
+    "lint": "biome check .",
+    "format": "biome check --write ."
   },
   "dependencies": {
     "@tauri-apps/api": "2.11.1",
@@ -24,8 +26,11 @@
     "react-dom": "19.2.8"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.6",
     "@tauri-apps/cli": "2.11.4",
+    "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "16.3.2",
+    "@testing-library/user-event": "^14.6.8",
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.4",
     "@vitejs/plugin-react": "6.0.5",

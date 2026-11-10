@@ -144,6 +144,18 @@ fn parse_usaspending(payload: &Value) -> Vec<DiscoveryResult> {
         .collect()
 }
 
+/// Whether a configured SearXNG URL points at this machine. Such a URL needs
+/// the local client: the public client's resolver refuses loopback addresses.
+pub fn is_loopback_endpoint(endpoint: &Url) -> bool {
+    endpoint.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 async fn discover_searxng(
     client: &Client,
     configured: Option<String>,
@@ -154,13 +166,7 @@ async fn discover_searxng(
         .ok_or_else(|| AppError::Message("Configure a SearXNG URL in Settings first.".into()))?;
     let mut endpoint = Url::parse(&configured)?;
     // A loopback SearXNG URL is an explicit, scoped exception. It is never accepted by the crawler.
-    let is_loopback = endpoint.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    if !is_loopback {
+    if !is_loopback_endpoint(&endpoint) {
         validate_url(&endpoint)?;
     }
     endpoint.set_path("/search");
@@ -225,14 +231,23 @@ fn parse_searxng(payload: &Value) -> Vec<DiscoveryResult> {
 /// Public Overpass instances, tried in rotation. Spreading load across mirrors
 /// is both faster and politer than hammering one host, and a 429 or timeout on
 /// one no longer ends the whole lane.
+///
+/// Every mirror here must serve the whole planet. `overpass.osm.ch` was on
+/// this list and holds Switzerland only: a third of every U.S. search went to
+/// it and came back as a successful, empty answer.
 const OVERPASS_ENDPOINTS: &[&str] = &[
     "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
 ];
 
 /// Wall-clock ceiling for the whole Overpass phase of one search.
-const OVERPASS_PHASE_SECONDS: u64 = 25;
+const OVERPASS_PHASE_SECONDS: u64 = 40;
+/// How long one request may take. The query itself is capped at 12 seconds on
+/// the server; the rest is queueing, which on a busy public mirror is most of
+/// the wait. Ten seconds gave up on mirrors that were about to answer.
+const OVERPASS_REQUEST_SECONDS: u64 = 18;
 /// Concurrent Overpass requests. Kept low deliberately: these are free public
 /// instances under a shared fair-use quota.
 const OVERPASS_CONCURRENCY: usize = 3;
@@ -251,7 +266,9 @@ enum RequestOutcome {
     /// The bounded sample came back larger than we will parse. Reported rather
     /// than dropped, because it means real results were discarded.
     Oversized,
-    Failed,
+    /// The request produced nothing usable; the reason is kept so the run can
+    /// say why a source came back empty.
+    Failed(String),
 }
 
 /// Build the request plan.
@@ -306,7 +323,7 @@ async fn run_overpass_request(
     query: String,
 ) -> RequestOutcome {
     let response = match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(OVERPASS_REQUEST_SECONDS),
         client
             .post(endpoint)
             .header("Accept", "application/json")
@@ -316,7 +333,17 @@ async fn run_overpass_request(
     .await
     {
         Ok(Ok(response)) => response,
-        _ => return RequestOutcome::Failed,
+        Ok(Err(error)) => {
+            let reason = if error.is_timeout() {
+                "timed out"
+            } else if error.is_connect() {
+                "could not connect"
+            } else {
+                "request failed"
+            };
+            return RequestOutcome::Failed(reason.into());
+        }
+        Err(_) => return RequestOutcome::Failed("timed out".into()),
     };
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = response
@@ -328,10 +355,15 @@ async fn run_overpass_request(
             .clamp(1, 86_400);
         return RequestOutcome::RateLimited(retry_after);
     }
+    if !response.status().is_success() {
+        return RequestOutcome::Failed(format!("HTTP {}", response.status().as_u16()));
+    }
     match limited_json_with(response, OVERPASS_JSON_LIMIT).await {
         Ok(payload) => RequestOutcome::Payload(payload),
         Err(JsonRejection::Oversized) => RequestOutcome::Oversized,
-        Err(JsonRejection::Unavailable) => RequestOutcome::Failed,
+        Err(JsonRejection::Unavailable) => {
+            RequestOutcome::Failed("answered with something other than JSON".into())
+        }
     }
 }
 
@@ -344,6 +376,51 @@ pub struct OverpassOutcome {
     /// were discarded, so this must reach the user.
     pub oversized_samples: Vec<String>,
     pub rate_limited: Option<i64>,
+    /// Requests sent, counting retries.
+    pub requests: usize,
+    /// One entry per failed request, as "host: reason". A lane that returns
+    /// nothing because every mirror failed must not look like a lane that
+    /// searched and found nothing.
+    pub failures: Vec<String>,
+}
+
+impl OverpassOutcome {
+    /// What to tell the user when the map lane found nothing or mostly failed.
+    /// `None` when the lane worked.
+    pub fn problem(&self) -> Option<String> {
+        if !self.failures.is_empty()
+            && (self.results.is_empty() || self.failures.len() * 2 >= self.requests)
+        {
+            let mut reasons = self.failures.clone();
+            reasons.sort();
+            reasons.dedup();
+            return Some(format!(
+                "{} of {} OpenStreetMap requests failed ({}).{}",
+                self.failures.len(),
+                self.requests,
+                reasons.join("; "),
+                if self.results.is_empty() {
+                    " No mapped businesses could be read, so this is a source failure, not an empty area."
+                } else {
+                    " Results are from the requests that succeeded."
+                }
+            ));
+        }
+        if self.results.is_empty() && self.requests > 0 && self.rate_limited.is_none() {
+            return Some(
+                "OpenStreetMap answered, but has no businesses of this kind mapped with a name in the sampled area.".into(),
+            );
+        }
+        None
+    }
+}
+
+fn endpoint_host(endpoint: &str) -> &str {
+    endpoint
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or(endpoint)
 }
 
 pub async fn discover_overpass(
@@ -365,6 +442,8 @@ pub async fn discover_overpass(
             results: Vec::new(),
             oversized_samples: Vec::new(),
             rate_limited: None,
+            requests: 0,
+            failures: Vec::new(),
         });
     }
     let budget = overpass_request_budget(limit, sizing.len());
@@ -375,12 +454,28 @@ pub async fn discover_overpass(
     let mut results = Vec::new();
     let mut rate_limited: Option<i64> = None;
     let mut oversized: Vec<String> = Vec::new();
-    let mut pending = plan.into_iter();
+    let mut failures: Vec<String> = Vec::new();
+    let mut requests = 0usize;
+    // Each planned request, with the mirror it will be sent to. A request that
+    // fails is sent once more to the next mirror before it is given up, so one
+    // unreachable mirror costs a retry rather than a third of the search.
+    let mut pending = plan
+        .into_iter()
+        .map(|request| {
+            let mirror = OVERPASS_ENDPOINTS
+                .iter()
+                .position(|endpoint| *endpoint == request.endpoint)
+                .unwrap_or(0);
+            (request, mirror, false)
+        })
+        .collect::<std::collections::VecDeque<_>>();
     let mut tasks = tokio::task::JoinSet::new();
 
     loop {
         while tasks.len() < OVERPASS_CONCURRENCY && results.len() < limit {
-            let Some(request) = pending.next() else { break };
+            let Some((request, mirror, retried)) = pending.pop_front() else {
+                break;
+            };
             let query = format!(
                 "[out:json][timeout:12];nwr{}({});out tags {};",
                 request.filter,
@@ -388,15 +483,11 @@ pub async fn discover_overpass(
                 limit.clamp(5, 100)
             );
             let task_client = client.clone();
-            let endpoint = request.endpoint;
-            let category = request.category.clone();
-            let region = request.region;
+            let endpoint = OVERPASS_ENDPOINTS[mirror];
+            requests += 1;
             tasks.spawn(async move {
-                (
-                    category,
-                    region,
-                    run_overpass_request(task_client, endpoint, query).await,
-                )
+                let outcome = run_overpass_request(task_client, endpoint, query).await;
+                (request, mirror, retried, outcome)
             });
         }
         if tasks.is_empty() {
@@ -405,12 +496,16 @@ pub async fn discover_overpass(
         let Some(joined) = tasks.join_next().await else {
             break;
         };
-        let Ok((category, region, outcome)) = joined else {
+        let Ok((request, mirror, retried, outcome)) = joined else {
             continue;
         };
         match outcome {
             RequestOutcome::Payload(payload) => {
-                results.extend(parse_overpass_elements(&payload, &category, &region));
+                results.extend(parse_overpass_elements(
+                    &payload,
+                    &request.category,
+                    &request.region,
+                ));
             }
             RequestOutcome::RateLimited(seconds) => {
                 rate_limited =
@@ -419,11 +514,19 @@ pub async fn discover_overpass(
             RequestOutcome::Oversized => {
                 oversized.push(format!(
                     "{} in {}",
-                    category.replace('_', " "),
-                    region.label
+                    request.category.replace('_', " "),
+                    request.region.label
                 ));
             }
-            RequestOutcome::Failed => {}
+            RequestOutcome::Failed(reason) => {
+                failures.push(format!(
+                    "{}: {reason}",
+                    endpoint_host(OVERPASS_ENDPOINTS[mirror])
+                ));
+                if !retried {
+                    pending.push_front((request, (mirror + 1) % OVERPASS_ENDPOINTS.len(), true));
+                }
+            }
         }
         if results.len() >= limit || started.elapsed() >= deadline {
             tasks.abort_all();
@@ -442,6 +545,8 @@ pub async fn discover_overpass(
         results: dedupe_discoveries(results, limit),
         oversized_samples: oversized,
         rate_limited,
+        requests,
+        failures,
     })
 }
 
@@ -760,6 +865,73 @@ async fn limited_json(response: reqwest::Response) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn outcome(results: usize, requests: usize, failures: &[&str]) -> OverpassOutcome {
+        OverpassOutcome {
+            results: (0..results)
+                .map(|index| DiscoveryResult {
+                    source: "OpenStreetMap".into(),
+                    company_name: format!("Business {index}"),
+                    domain: None,
+                    website_url: None,
+                    external_id: None,
+                    reason: String::new(),
+                    source_url: format!("https://www.openstreetmap.org/node/{index}"),
+                    source_external_id: None,
+                    business_phone: None,
+                    location: None,
+                    identity_confidence: None,
+                })
+                .collect(),
+            oversized_samples: Vec::new(),
+            rate_limited: None,
+            requests,
+            failures: failures.iter().map(|value| value.to_string()).collect(),
+        }
+    }
+
+    /// The first live evaluation: every mirror failed and the lane reported
+    /// nothing at all, which read as an empty area.
+    #[test]
+    fn a_lane_whose_requests_all_failed_says_so_and_does_not_look_empty() {
+        let problem = outcome(
+            0,
+            4,
+            &[
+                "overpass-api.de: HTTP 504",
+                "overpass-api.de: HTTP 504",
+                "overpass.private.coffee: timed out",
+                "overpass.kumi.systems: timed out",
+            ],
+        )
+        .problem()
+        .unwrap();
+        assert!(problem.starts_with("4 of 4 OpenStreetMap requests failed"));
+        assert!(problem.contains("overpass-api.de: HTTP 504; overpass.kumi.systems: timed out"));
+        assert!(problem.contains("source failure, not an empty area"));
+    }
+
+    #[test]
+    fn an_empty_area_is_reported_differently_from_a_failed_source() {
+        let problem = outcome(0, 3, &[]).problem().unwrap();
+        assert!(problem.contains("has no businesses of this kind mapped"));
+    }
+
+    #[test]
+    fn a_working_lane_reports_no_problem_for_an_occasional_failure() {
+        assert!(outcome(12, 6, &[]).problem().is_none());
+        assert!(outcome(12, 6, &["overpass.private.coffee: timed out"])
+            .problem()
+            .is_none());
+        assert!(outcome(3, 4, &["a: timed out", "b: timed out"])
+            .problem()
+            .is_some());
+    }
+
+    #[test]
+    fn mirror_hosts_are_named_without_scheme_or_path() {
+        assert_eq!(endpoint_host(OVERPASS_ENDPOINTS[0]), "overpass-api.de");
+    }
     use serde_json::json;
 
     fn region() -> regions::BoundedRegion {

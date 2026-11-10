@@ -38,14 +38,97 @@ export function shortfallExplanation(
 }
 
 const QUERY_STOPWORDS = new Set([
-  "a", "about", "am", "an", "and", "any", "are", "as", "at", "be", "been", "but", "by", "can",
-  "do", "does", "för", "for", "from", "get", "getting", "got", "handle", "has", "have", "having",
-  "help", "her", "here", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just",
-  "like", "look", "looking", "me", "more", "my", "need", "needing", "of", "on", "or", "our", "out",
-  "over", "own", "she", "should", "so", "some", "such", "than", "that", "the", "their", "them",
-  "then", "there", "these", "they", "this", "those", "to", "try", "trying", "up", "us", "want",
-  "wanting", "was", "we", "were", "what", "when", "where", "which", "who", "will", "with", "would",
-  "you", "your"
+  "a",
+  "about",
+  "am",
+  "an",
+  "and",
+  "any",
+  "are",
+  "as",
+  "at",
+  "be",
+  "been",
+  "but",
+  "by",
+  "can",
+  "do",
+  "does",
+  "för",
+  "for",
+  "from",
+  "get",
+  "getting",
+  "got",
+  "handle",
+  "has",
+  "have",
+  "having",
+  "help",
+  "her",
+  "here",
+  "him",
+  "his",
+  "how",
+  "i",
+  "if",
+  "in",
+  "into",
+  "is",
+  "it",
+  "its",
+  "just",
+  "like",
+  "look",
+  "looking",
+  "me",
+  "more",
+  "my",
+  "need",
+  "needing",
+  "of",
+  "on",
+  "or",
+  "our",
+  "out",
+  "over",
+  "own",
+  "she",
+  "should",
+  "so",
+  "some",
+  "such",
+  "than",
+  "that",
+  "the",
+  "their",
+  "them",
+  "then",
+  "there",
+  "these",
+  "they",
+  "this",
+  "those",
+  "to",
+  "try",
+  "trying",
+  "up",
+  "us",
+  "want",
+  "wanting",
+  "was",
+  "we",
+  "were",
+  "what",
+  "when",
+  "where",
+  "which",
+  "who",
+  "will",
+  "with",
+  "would",
+  "you",
+  "your"
 ]);
 
 /** Salient words from a free-text query, in order, without duplicates. */
@@ -56,7 +139,11 @@ export function queryKeywords(query: string, limit = 6): string[] {
     .replace(/[^a-z0-9]+/g, " ")
     .split(/\s+/)
     .filter((word) => word.length > 2 && !QUERY_STOPWORDS.has(word))
-    .filter((word) => (seen.has(word) ? false : (seen.add(word), true)))
+    .filter((word) => {
+      if (seen.has(word)) return false;
+      seen.add(word);
+      return true;
+    })
     .slice(0, limit);
 }
 
@@ -77,7 +164,9 @@ export function guidedSearchQueries(
     const signal = brief.positiveSignals[0]?.label;
     return [
       `"${labels[0]}" "about us" ${geography}`,
-      labels[1] ? `"${labels[1]}" "about us" ${geography}` : `"${labels[0]}" directory ${geography}`,
+      labels[1]
+        ? `"${labels[1]}" "about us" ${geography}`
+        : `"${labels[0]}" directory ${geography}`,
       signal ? `"${labels[0]}" "${signal}" ${geography}` : `"${labels[0]}" association ${geography}`
     ].filter(Boolean);
   }
@@ -96,7 +185,7 @@ export function safePublicWebsite(value?: string): string | undefined {
   if (!value) return undefined;
   try {
     const url = new URL(value);
-    return ["http:", "https:"].includes(url.protocol) && Boolean(url.hostname) ? url.toString() : undefined;
+    return ["http:", "https:"].includes(url.protocol) && url.hostname ? url.toString() : undefined;
   } catch {
     return undefined;
   }
@@ -113,7 +202,11 @@ export function safePublicWebsite(value?: string): string | undefined {
  * guided-only brief that says so, so nothing in the browser can imply
  * automatic coverage the desktop app would actually determine.
  */
-export function buildBrowserPreviewBrief(query: string, geography: string, resultLimit: number): SearchBrief {
+export function buildBrowserPreviewBrief(
+  query: string,
+  geography: string,
+  resultLimit: number
+): SearchBrief {
   return {
     id: crypto.randomUUID(),
     query,
@@ -158,7 +251,12 @@ export function parseKeywords(text: string): string[] {
   const pattern = /\s*"([^"]*)"\s*|([^,]+)/g;
   for (const match of text.matchAll(pattern)) {
     const value = match[1] !== undefined ? `"${match[1].trim()}"` : match[2].trim();
-    if (value && value !== '""' && !keywords.some((existing) => existing.toLowerCase() === value.toLowerCase())) keywords.push(value);
+    if (
+      value &&
+      value !== '""' &&
+      !keywords.some((existing) => existing.toLowerCase() === value.toLowerCase())
+    )
+      keywords.push(value);
   }
   return keywords;
 }
@@ -173,11 +271,18 @@ export function formatKeywords(keywords: string[]): string {
  * duplicates a rule already there, by id or by label, so a rule the user
  * edited is never overwritten when suggestions arrive late.
  */
-export function mergeSuggestedRules(existing: QualificationRule[], suggested: QualificationRule[], limit = 10): QualificationRule[] {
+export function mergeSuggestedRules(
+  existing: QualificationRule[],
+  suggested: QualificationRule[],
+  limit = 10
+): QualificationRule[] {
   const merged = [...existing];
   for (const rule of suggested) {
     if (merged.length >= limit) break;
-    const duplicate = merged.some((item) => item.id === rule.id || item.label.trim().toLowerCase() === rule.label.trim().toLowerCase());
+    const duplicate = merged.some(
+      (item) =>
+        item.id === rule.id || item.label.trim().toLowerCase() === rule.label.trim().toLowerCase()
+    );
     if (!duplicate) merged.push(rule);
   }
   return merged;
@@ -187,5 +292,13 @@ export function mergeSuggestedRules(existing: QualificationRule[], suggested: Qu
 export function blankRule(existing: QualificationRule[]): QualificationRule {
   let index = existing.length + 1;
   while (existing.some((rule) => rule.id === `user_${index}`)) index += 1;
-  return { id: `user_${index}`, label: "", component: "signal", keywords: [], points: 45, hardGate: false, origin: "user" };
+  return {
+    id: `user_${index}`,
+    label: "",
+    component: "signal",
+    keywords: [],
+    points: 45,
+    hardGate: false,
+    origin: "user"
+  };
 }
