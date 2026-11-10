@@ -32,8 +32,9 @@ It is measured two ways, and both are published in [docs/evaluation.md](docs/eva
 
 - **On a labelled test set** that runs with every change, it qualifies the right companies and none of the wrong ones (precision 1.00) for four different products.
 - **On real companies, from a home connection**, two runs of eight requests named four strong matches, and all four were the right kind of business in the right state (an HVAC contractor, two movers, a dentist). Of the nine quotes behind them, eight support the claim they were cited for; the ninth was a cookie banner, and that fault is fixed.
-- **The weak point is the free map data servers.** In those runs 69 of 80 requests to them timed out or failed, so only two or three of seven map-based requests returned businesses at all. The app reported every failure with its cause rather than showing an empty list. Version 0.2.1 retries across servers, adds a second route to the same data, and asks first for businesses that have a website. The evaluation page will carry the next run, whatever it shows.
-- **The first run found nothing right, and that is published too.** It exposed five faults in how candidates were discovered; the live runs since then exposed nine more. Each is fixed and pinned by a test.
+- **The weak point was the free map data servers.** In those runs 69 of 80 requests to them timed out or failed, so only two or three of seven map-based requests returned businesses at all. The app reported every failure with its cause rather than showing an empty list.
+- **Version 0.2.1 fixed most of that.** It retries across servers, reads the same data by a second route when they are all down, and asks first for businesses that have a website. In the environment where the previous version found nothing, five of seven map-based requests now return businesses, with 13 strong matches, all the right kind of business in the right place. Two requests still return nothing: kinds of business the free map data covers thinly.
+- **The first run found nothing right, and that is published too.** It exposed five faults in how candidates were discovered; the live runs since then exposed eleven more. Each is fixed and pinned by a test.
 
 ## Product decisions
 

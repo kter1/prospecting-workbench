@@ -46,7 +46,7 @@ pub const RULE_TEMPLATES: &[RuleTemplate] = &[
     RuleTemplate { id: "recent_launch", label: "Recent product or service launch", keywords: &["launched", "introducing", "now offering"], points: 35, component: "signal" },
     // ---- Workforce ----
     RuleTemplate { id: "hourly_hiring", label: "Hiring hourly or front-line staff", keywords: &["now hiring", "we are hiring", "open positions", "job openings", "hiring servers", "hiring cooks", "hiring drivers", "hiring technicians", "apply online", "immediate openings"], points: PACK_RULE_POINTS, component: "signal" },
-    RuleTemplate { id: "shift_workforce", label: "Shift-based or hourly workforce", keywords: &["shifts", "hourly", "part time", "full time", "team members", "crew members", "weekly pay", "flexible scheduling", "tips"], points: PACK_RULE_POINTS, component: "signal" },
+    RuleTemplate { id: "shift_workforce", label: "Shift-based or hourly workforce", keywords: &["shifts", "hourly", "\"part time\"", "\"full time\"", "team members", "crew members", "weekly pay", "flexible scheduling", "tip pool"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "benefits_offered", label: "Offers employee benefits", keywords: &["health insurance", "dental insurance", "401k", "paid time off", "benefits package", "employee benefits"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "volume_hiring", label: "Hiring at volume", keywords: &["multiple positions", "hiring for all positions", "immediate openings", "hiring event", "career fair", "positions available"], points: PACK_RULE_POINTS, component: "signal" },
     // ---- Sales channels ----

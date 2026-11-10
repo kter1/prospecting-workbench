@@ -95,9 +95,9 @@ impl Text {
     /// Token span `[start, end)` of every place `phrase` occurs, ignoring
     /// negation.
     ///
-    /// A phrase in double quotes is compared on exact tokens, for the few
-    /// cases where the plural is the meaning: "locations" says there is more
-    /// than one, "location" does not.
+    /// A phrase in double quotes is compared on exact, adjacent tokens, for
+    /// the cases where the plural or the adjacency is the meaning: "locations"
+    /// says there is more than one, "location" does not.
     fn occurrences(&self, phrase: &str) -> Vec<(usize, usize)> {
         let trimmed = phrase.trim();
         let exact = trimmed.len() > 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
@@ -113,7 +113,14 @@ impl Text {
         let Some(first) = wanted.first() else {
             return Vec::new();
         };
-        let limit = wanted.len() + if wanted.len() > 1 { PHRASE_SLACK } else { 0 };
+        // A quoted phrase is exact in both senses: these tokens, side by side.
+        // With slack, "full time" matched "our drinks were full all the time".
+        let limit = wanted.len()
+            + if wanted.len() > 1 && !exact {
+                PHRASE_SLACK
+            } else {
+                0
+            };
         let mut found = Vec::new();
         for start in 0..haystack.len() {
             if &haystack[start] != first {

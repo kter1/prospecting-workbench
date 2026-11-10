@@ -106,15 +106,53 @@ So: 4 of 4 strong matches were the right kind of business in the right place, an
 
 Each of these is pinned by a test built from the exact quote or address in the run reports.
 
+### Run 6: the 0.2.1 changes, on GitHub's machines
+
+Same eight requests, same machines as run 3, where every map request failed and nothing was found. This is the hardest environment available: the map servers answer it least often.
+
+| Request | Run 3 | Run 6: found / with website / strong / near | How the businesses were read |
+|---|---|---|---|
+| Payroll software, restaurants, Austin TX | 0 | 45 / 26 / 0 / 22 | Second route (map servers: 8 of 9 requests failed) |
+| HIPAA compliance, dental practices, Pennsylvania | 0 | 46 / 27 / 3 / 28 | Second route (12 of 12 failed) |
+| Screenwriter seeking representation, United States | 0 | 0 | No local model on these machines to name the kind of organization |
+| After-hours answering, plumbers, Denver CO | 0 | 0 | Both routes returned nothing (11 of 12 failed) |
+| Point of sale, coffee shops and bakeries, Seattle WA | 0 | 42 / 26 / 5 / 24 | Second route (12 of 12 failed) |
+| Reputation and SEO, HVAC contractors, Phoenix AZ | 0 | 18 / 18 / 2 / 8 | Map servers, on the seventh attempt |
+| Managed IT, accounting firms, Ohio | 0 | 36 / 36 / 3 / 12 | Map servers, on the seventh attempt |
+| Fleet tracking, moving companies, Florida | 0 | 0 | Both routes returned nothing (12 of 12 failed) |
+
+**Five of the seven map-based requests now return businesses, against none in run 3, and the run named 13 strong matches.** Each change did visible work:
+
+- **Retrying.** Phoenix and Ohio were answered on the seventh attempt. The earlier code stopped after the second.
+- **The second route.** Austin, Pennsylvania and Seattle got no answer from any map server and were read through Photon and the OpenStreetMap API instead.
+- **Websites first.** Every business the map servers returned had a website (18 of 18, 36 of 36), against 10 of 49 and 0 of 3 for the same requests in runs 4 and 5.
+
+**What the per-request log showed.** Of 80 requests to the four map servers, 2 were answered. Both answers came from the same server and took 14.5 and 15.4 seconds, just inside the 18-second limit. The other three servers never answered once. Requests that failed fast (HTTP 502 or 504 in about a second) cost little; the ones that ran to the limit cost the search its time. The limit is now 30 seconds, since the evidence is that answers arrive late rather than never.
+
+**Strong matches, judged from their quotes.** All 13 are the kind of business asked for, in the place asked for: 5 bakeries in the Seattle area, 3 dentists near Philadelphia, 2 HVAC contractors in the Phoenix area, 3 accounting firms in Ohio. Their evidence is uneven:
+
+- Sound: "Explore our Google reviews below to see what local customers have shared" (reputation, HVAC); "Track and manage your order online. Order Delivery" (online ordering, bakery); "Most employer-sponsored dental insurance plans..." (bills insurance, dentist).
+- Thin: the three accounting firms each qualify on one line of menu text, "Client Portal Sign into your account" or similar. It is true evidence that they run a client portal, and it is all there is.
+- Weak: one bakery's "in-person sales" quote is an allergy notice that happens to mention menu items.
+
+**New faults this run exposed, fixed in the same change:**
+
+1. Customer reviews were credited as evidence of a shift-based workforce: "our drinks were full all the time" matched *full time*, and "Quick Tips for Cafe Sua" matched *tips*. Exact phrases now have to be adjacent, and *tips* is gone.
+2. The request limit abandoned answers that were seconds away, as above.
+
 ## What this does and does not show
 
-**Shown.** When the map source answers, the app finds real local businesses and its strong matches are the right ones, with evidence that is mostly sound. It does not present a failed source as an empty result, does not substitute irrelevant organizations when its main source is down, and says which source failed and how.
+**Shown.** The app finds real local businesses and its strong matches are the right kind of business in the right place: 4 of 4 from a home connection on 0.2.0, 13 of 13 on 0.2.1 from the environment where 0.2.0 found nothing. It does not present a failed source as an empty result, and says which source failed and how.
+
+**Shown, with a caveat.** The evidence behind a strong match is always a real line from the company's own site, but not always a strong one. Menu text and single-line matches still qualify companies. Tightening that would cost yield, and the trade has not been measured.
 
 **Corrected.** Earlier versions of this page guessed that the map failures were caused by the cloud machines the evaluation ran on. Runs 4 and 5 show the public servers fail most requests from a home connection too.
 
-**Not yet shown.** That the changes in 0.2.1 raise the share of requests that return businesses. That needs another run from an ordinary connection, and will be added here as run 6 whatever it shows.
+**Not yet shown.** A before-and-after from the same home connection as runs 4 and 5. Run 6 compares against run 3, on different machines from runs 4 and 5.
 
-**Also not shown.** The reference-data lane at its best. It relies on the local model to name the kind of organization a description implies, and these runs had no model. The screenwriter request found 48 to 49 organizations and no strong match in either run.
+**Still failing.** Two of seven map-based requests (plumbers in Denver, movers in Florida) returned nothing by either route. Both are kinds of business that OpenStreetMap maps thinly. This is the limit of free map data, and the [roadmap](plans/discovery-sources.md) describes the registry-based source meant to address it.
+
+**Also not shown.** The reference-data lane at its best. It relies on the local model to name the kind of organization a description implies, and the cloud runs had no model. From a home connection the screenwriter request found 48 to 49 organizations and no strong match.
 
 ## Running it yourself
 

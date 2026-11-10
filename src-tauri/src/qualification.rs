@@ -1300,6 +1300,15 @@ mod tests {
                 "represents_creators",
                 "Morrison and Emily Marr (Screenwriters) Joel Bunkowske, George Escobar",
             ),
+            // Customer reviews credited as a shift-based workforce in run 6.
+            (
+                "shift_workforce",
+                "Portions were generous, our waitress was spot on, and our drinks were full all the time.",
+            ),
+            (
+                "shift_workforce",
+                "Quick Tips for Cafe Sua Our most popular drink! Dark roasted coffee using a Vietnamese metal drip filter.",
+            ),
             (
                 "represents_creators",
                 "series, on the life of John Bunyan, author of The Pilgrim's Progress. Winner of two Gold Crown Awards.",
@@ -1318,6 +1327,7 @@ mod tests {
                 "We are hiring a dental assistant and a front office coordinator.",
             ),
             ("compliance_obligations", "Our practice is fully HIPAA compliant."),
+            ("shift_workforce", "Now hiring full time and part time line cooks."),
             (
                 "distributed_team",
                 "With offices in Akron and Dayton, our team serves all of Ohio.",

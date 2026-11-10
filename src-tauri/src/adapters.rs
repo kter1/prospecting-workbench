@@ -243,16 +243,18 @@ const OVERPASS_ENDPOINTS: &[&str] = &[
 ];
 
 /// Wall-clock ceiling for the Overpass phase once it has found something.
-const OVERPASS_PHASE_SECONDS: u64 = 40;
+const OVERPASS_PHASE_SECONDS: u64 = 45;
 /// Ceiling while it has found nothing. Measured from a home connection, about
 /// 86% of requests to the public mirrors timed out or returned a gateway
 /// error, so a search that stops at the first ceiling with nothing in hand is
 /// usually one more attempt away from an answer.
-const OVERPASS_EMPTY_PHASE_SECONDS: u64 = 70;
+const OVERPASS_EMPTY_PHASE_SECONDS: u64 = 75;
 /// How long one request may take. The query itself is capped at 12 seconds on
-/// the server; the rest is queueing, which on a busy public mirror is most of
-/// the wait. Ten seconds gave up on mirrors that were about to answer.
-const OVERPASS_REQUEST_SECONDS: u64 = 18;
+/// the server; the rest is queueing. With per-request timing recorded, every
+/// answer in a live run arrived between 14 and 16 seconds, just under the
+/// previous limit of 18, so requests that were about to be answered were
+/// being abandoned. This overrides the client's general 20-second timeout.
+const OVERPASS_REQUEST_SECONDS: u64 = 30;
 /// Consecutive failures after which a mirror is left alone for the rest of
 /// the search. A success clears the count.
 const OVERPASS_MIRROR_STRIKES: u8 = 3;
@@ -487,6 +489,7 @@ async fn run_overpass_request(
         std::time::Duration::from_secs(OVERPASS_REQUEST_SECONDS),
         client
             .post(endpoint)
+            .timeout(std::time::Duration::from_secs(OVERPASS_REQUEST_SECONDS))
             .header("Accept", "application/json")
             .form(&[("data", query)])
             .send(),
