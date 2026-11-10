@@ -767,7 +767,7 @@ pub async fn discover_overpass(
 ///
 /// Pure so the parsing, injection filtering, and location provenance are
 /// testable against fixtures without touching the network.
-fn parse_overpass_elements(
+pub(crate) fn parse_overpass_elements(
     payload: &Value,
     category: &str,
     region: &regions::BoundedRegion,
@@ -849,7 +849,10 @@ fn parse_overpass_elements(
 /// The previous implementation sorted by name and called `dedup_by`, which only
 /// removes *adjacent* duplicates, same-domain records under different names
 /// survived.
-fn dedupe_discoveries(results: Vec<DiscoveryResult>, limit: usize) -> Vec<DiscoveryResult> {
+pub(crate) fn dedupe_discoveries(
+    results: Vec<DiscoveryResult>,
+    limit: usize,
+) -> Vec<DiscoveryResult> {
     let mut seen = std::collections::HashSet::new();
     let mut deduped = results
         .into_iter()
@@ -1065,7 +1068,7 @@ async fn limited_json_with(
     serde_json::from_slice(&bytes).map_err(|_| JsonRejection::Unavailable)
 }
 
-async fn limited_json(response: reqwest::Response) -> Option<Value> {
+pub(crate) async fn limited_json(response: reqwest::Response) -> Option<Value> {
     if !response.status().is_success()
         || response
             .content_length()

@@ -9,6 +9,7 @@ mod jobs;
 mod local_model;
 mod matcher;
 mod models;
+mod photon;
 mod qualification;
 mod regions;
 mod research;
