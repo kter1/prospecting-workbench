@@ -127,7 +127,7 @@ Same eight requests, same machines as run 3, where every map request failed and 
 - **The second route.** Austin, Pennsylvania and Seattle got no answer from any map server and were read through Photon and the OpenStreetMap API instead.
 - **Websites first.** Every business the map servers returned had a website (18 of 18, 36 of 36), against 10 of 49 and 0 of 3 for the same requests in runs 4 and 5.
 
-**What the per-request log showed.** Of 80 requests to the four map servers, 2 were answered. Both answers came from the same server and took 14.5 and 15.4 seconds, just inside the 18-second limit. The other three servers never answered once. Requests that failed fast (HTTP 502 or 504 in about a second) cost little; the ones that ran to the limit cost the search its time. The limit is now 30 seconds, since the evidence is that answers arrive late rather than never.
+**What the per-request log showed.** Of the 77 requests to the four map servers that the log recorded, 2 were answered. Both answers came from the same server and took 14.5 and 15.4 seconds, just inside the 18-second limit. The other three servers never answered once. Requests that failed fast (HTTP 502 or 504 in about a second) cost little; the ones that ran to the limit cost the search its time. The limit is now 30 seconds, since the evidence is that answers arrive late rather than never.
 
 **Strong matches, judged from their quotes.** All 13 are the kind of business asked for, in the place asked for: 5 bakeries in the Seattle area, 3 dentists near Philadelphia, 2 HVAC contractors in the Phoenix area, 3 accounting firms in Ohio. Their evidence is uneven:
 
