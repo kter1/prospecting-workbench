@@ -231,14 +231,23 @@ fn parse_searxng(payload: &Value) -> Vec<DiscoveryResult> {
 /// Public Overpass instances, tried in rotation. Spreading load across mirrors
 /// is both faster and politer than hammering one host, and a 429 or timeout on
 /// one no longer ends the whole lane.
+///
+/// Every mirror here must serve the whole planet. `overpass.osm.ch` was on
+/// this list and holds Switzerland only: a third of every U.S. search went to
+/// it and came back as a successful, empty answer.
 const OVERPASS_ENDPOINTS: &[&str] = &[
     "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
 ];
 
 /// Wall-clock ceiling for the whole Overpass phase of one search.
-const OVERPASS_PHASE_SECONDS: u64 = 25;
+const OVERPASS_PHASE_SECONDS: u64 = 40;
+/// How long one request may take. The query itself is capped at 12 seconds on
+/// the server; the rest is queueing, which on a busy public mirror is most of
+/// the wait. Ten seconds gave up on mirrors that were about to answer.
+const OVERPASS_REQUEST_SECONDS: u64 = 18;
 /// Concurrent Overpass requests. Kept low deliberately: these are free public
 /// instances under a shared fair-use quota.
 const OVERPASS_CONCURRENCY: usize = 3;
@@ -314,7 +323,7 @@ async fn run_overpass_request(
     query: String,
 ) -> RequestOutcome {
     let response = match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(OVERPASS_REQUEST_SECONDS),
         client
             .post(endpoint)
             .header("Accept", "application/json")
@@ -891,7 +900,7 @@ mod tests {
             &[
                 "overpass-api.de: HTTP 504",
                 "overpass-api.de: HTTP 504",
-                "overpass.osm.ch: timed out",
+                "overpass.private.coffee: timed out",
                 "overpass.kumi.systems: timed out",
             ],
         )
@@ -911,7 +920,7 @@ mod tests {
     #[test]
     fn a_working_lane_reports_no_problem_for_an_occasional_failure() {
         assert!(outcome(12, 6, &[]).problem().is_none());
-        assert!(outcome(12, 6, &["overpass.osm.ch: timed out"])
+        assert!(outcome(12, 6, &["overpass.private.coffee: timed out"])
             .problem()
             .is_none());
         assert!(outcome(3, 4, &["a: timed out", "b: timed out"])

@@ -342,7 +342,17 @@ pub async fn interpret_search_brief(
     // agencies, studios, publishers, firms without a storefront, so a query
     // that matches no curated map category still has an automatic route.
     // Resolution happens at search time; planning stays offline and instant.
-    if !reference_terms(query).is_empty() {
+    //
+    // It is not offered for an audience the map already covers. Reference
+    // data records notable organizations, not neighbourhood businesses: in the
+    // live evaluation it answered "coffee shops in Seattle" with grocery
+    // co-operatives and an inn from other states, and "restaurants in Austin"
+    // with famous restaurants in New York. When the map lane fails, saying so
+    // is better than filling the list from the wrong source.
+    let mapped_audience = segments
+        .iter()
+        .any(|segment| segment.discovery_category.is_some());
+    if !mapped_audience && !reference_terms(query).is_empty() {
         lanes.push(DiscoveryLane {
             id: "reference-data".into(),
             label: "Open reference data".into(),
@@ -1263,6 +1273,41 @@ fn play_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reference data is for audiences with no storefront. Offered for a
+    /// mapped audience, it answered a search for coffee shops with grocery
+    /// co-operatives.
+    #[tokio::test]
+    async fn reference_data_is_offered_only_when_the_map_cannot_cover_the_audience() {
+        let automatic = |brief: &SearchBrief| {
+            brief
+                .discovery_lanes
+                .iter()
+                .filter(|lane| lane.mode == "automatic")
+                .map(|lane| lane.source.clone())
+                .collect::<Vec<_>>()
+        };
+        let mapped = interpret_search_brief(
+            "We sell point of sale systems to coffee shops and bakeries",
+            None,
+            "Seattle, WA",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automatic(&mapped), ["overpass"]);
+        let unmapped = interpret_search_brief(
+            "I am a screenwriter with a pilot script looking for literary representation",
+            None,
+            "United States",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automatic(&unmapped), ["wikidata"]);
+    }
 
     #[test]
     fn rejects_malformed_model_json() {

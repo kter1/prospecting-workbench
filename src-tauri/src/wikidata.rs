@@ -111,11 +111,13 @@ fn describes_a_single_work_or_person(description: &str) -> bool {
 }
 
 /// Whether a search hit's label is the phrase that was searched for, allowing
-/// for plurals and extra words on either side.
+/// for plurals and word order.
 ///
 /// A hit found only through an alias ("moving" finding "film", "contractors"
 /// finding "corporation yard") is a different concept from the one the user
-/// named, and is dropped.
+/// named. So is a longer title that merely contains the phrase ("Coffee shops
+/// in Ngawi (city)" for "coffee shops"), and a broader word inside it ("shop"
+/// for "coffee shops", which collected grocery co-operatives). All are dropped.
 fn label_matches_phrase(label: &str, phrase: &str) -> bool {
     fn words(value: &str) -> Vec<String> {
         value
@@ -137,7 +139,7 @@ fn label_matches_phrase(label: &str, phrase: &str) -> bool {
     if label.is_empty() || phrase.is_empty() {
         return false;
     }
-    label.iter().all(|word| phrase.contains(word)) || phrase.iter().all(|word| label.contains(word))
+    label.len() == phrase.len() && label.iter().all(|word| phrase.contains(word))
 }
 
 /// Parse Wikidata's `wbsearchentities` response into candidate classes.
@@ -567,7 +569,14 @@ mod tests {
         assert!(label_matches_phrase("talent agency", "talent agencies"));
         assert!(label_matches_phrase("restaurant", "restaurants"));
         assert!(label_matches_phrase("literary agency", "literary agency"));
-        assert!(label_matches_phrase("accounting", "accounting firms"));
+        assert!(label_matches_phrase("Talent Agency", "agency talent"));
+        // Seen in the live runs: a broader word, and a longer title.
+        assert!(!label_matches_phrase("accounting", "accounting firms"));
+        assert!(!label_matches_phrase("shop", "coffee shops"));
+        assert!(!label_matches_phrase(
+            "Coffee shops in Ngawi (city)",
+            "coffee shops"
+        ));
         // Found through aliases in the live run.
         assert!(!label_matches_phrase("film", "moving"));
         assert!(!label_matches_phrase("corporation yard", "contractors"));
