@@ -64,13 +64,57 @@ The one request in four that "succeeded" was the Switzerland-only mirror answeri
 
 **Still no strong matches, and now no wrong ones either.** Run 1 listed 9 near matches, almost all the wrong kind of company or in the wrong state. Run 3 lists none, and tells the user exactly which source failed and how.
 
+### Runs 4 and 5: from a home connection (release 0.2.0)
+
+The first three runs were on GitHub's machines, where every map request failed. These two were run a few minutes apart from a home internet connection on a Mac, on the released 0.2.0 code.
+
+| Request | Run 4: found / strong / near | Run 5: found / strong / near |
+|---|---|---|
+| Payroll software, restaurants, Austin TX | 0 (2 of 2 map requests failed) | 0 (2 of 2 failed) |
+| HIPAA compliance, dental practices, Pennsylvania | 0 (11 of 12 failed) | 45 / 1 / 33 (9 of 11 failed) |
+| Screenwriter seeking representation, United States | 49 / 0 / 10 | 48 / 0 / 13 |
+| After-hours answering, plumbers, Denver CO | 0 (2 of 2 failed) | 0 (2 of 2 failed) |
+| Point of sale, coffee shops and bakeries, Seattle WA | 0 (4 of 4 failed) | 0 (4 of 4 failed) |
+| Reputation and SEO, HVAC contractors, Phoenix AZ | 49 / 1 / 40 (2 of 4 failed) | 49 / 1 / 40 (2 of 4 failed) |
+| Managed IT, accounting firms, Ohio | 0 (8 of 8 failed) | 3 / 0 / 3 (6 of 7 failed) |
+| Fleet tracking, moving companies, Florida | 4 / 2 / 1 (6 of 8 failed) | 0 (9 of 10 failed) |
+
+**The strong matches are right.** Across both runs the app named four distinct strong matches. Judged from the evidence it quoted, all four are the kind of business asked for, in the state asked for:
+
+| Strong match | Request | Quoted evidence | Verdict |
+|---|---|---|---|
+| Hicken Air, Gilbert AZ | Reputation and SEO for HVAC contractors | "Reach out to schedule service, request a quote, or discuss your HVAC needs today." / "Priority service, annual maintenance, exclusive discounts" / a testimonials page | Right business. Two quotes sound; the third is menu text from a real testimonials page. |
+| Good Greek Moving & Storage, Tampa FL | Fleet tracking for moving companies | "Climate-controlled trucks with air-ride suspension protect sensitive media in transit." / "Car Shipping & Auto Transport Specialists" | Right business, sound evidence. |
+| Your Hometown Mover, Tampa FL | Fleet tracking for moving companies | "Moving truck equipped with all tools and equipment" / "often same-day load and delivery when inventory and access allow" | Right business, sound evidence. |
+| Smile Culture Dental, Glen Mills PA | HIPAA compliance for dental practices | "We accept all PPO insurances, so give us a call." / "Close GDPR Cookie Settings Privacy Overview" | Right business. **The second quote is wrong**: it is a cookie banner, not a compliance obligation. Without it this is a near match. |
+
+So: 4 of 4 strong matches were the right kind of business in the right place, and 8 of the 9 quotes behind them support the claim they were cited for.
+
+**The map source is unreliable, and not only from the cloud.** 69 of 80 map requests failed (86%), by timeout or gateway error, across four independent public servers. Which requests got through was chance: Pennsylvania returned nothing in run 4 and 45 dentists in run 5; Florida did the opposite. Three single-city requests failed both times, because a single-city search planned only one or two requests and stopped after one retry.
+
+**What these runs exposed, and what was changed in 0.2.1:**
+
+1. **The map source gave up too early.** A failed search is now retried on other servers until the time budget ends, small searches go to two servers at once, and the budget is longer while nothing has been found.
+2. **One outage emptied a search.** When every map request fails, the same records are now read through a second route (Photon and the OpenStreetMap API).
+3. **Most businesses found had no website** (39 of 49 HVAC firms, 25 of 45 dentists, 3 of 3 accountants), and a business without one cannot be researched. Businesses that publish a website are now asked for first.
+4. **Site furniture counted as evidence.** The cookie banner above; consent banners are now never evidence.
+5. **A job title counted as hiring.** "Office Manager Patty brings over 20 years of practice management experience" was credited as hiring office staff. A hiring rule now needs a hiring word and the role in the same sentence.
+6. **Refusals counted as invitations.** "Hybrid, LLC is not accepting unsolicited submissions" was credited as accepting submissions, through a keyword loose enough to match any mention. The loose keywords are gone, here and in two other rules.
+7. **Out-of-state businesses were listed.** Dentists in Cherry Hill NJ and Wilmington DE appeared as near matches in the Pennsylvania search, because an address written "Cherry Hill, NJ, United States" was not understood. It is now, and those fail the geography check.
+8. **A near match gave no reason.** A dentist scoring 74 against a threshold of 70 was listed as a near match with nothing said. It had qualified, but scored further below the best match than the ranking allows. Every near match now states why.
+9. **A business named "." was listed.** Placeholder names are rejected.
+
+Each of these is pinned by a test built from the exact quote or address in the run reports.
+
 ## What this does and does not show
 
-**Shown.** The app no longer presents a failed source as an empty result, no longer substitutes irrelevant organizations when its main source is down, and no longer keeps out-of-state companies. Those were real faults, found only by running against real data.
+**Shown.** When the map source answers, the app finds real local businesses and its strong matches are the right ones, with evidence that is mostly sound. It does not present a failed source as an empty result, does not substitute irrelevant organizations when its main source is down, and says which source failed and how.
 
-**Not shown.** That the map lane finds real businesses. Across three runs, four independent public OpenStreetMap mirrors all timed out or returned gateway errors to GitHub's runners, while Wikidata answered normally from the same machine. Public Overpass servers are known to throttle traffic from cloud providers, so this is most likely the test environment, not the app. But that is an inference, and until the evaluation is run from an ordinary home or office connection, the map lane's real yield is **unmeasured**.
+**Corrected.** Earlier versions of this page guessed that the map failures were caused by the cloud machines the evaluation ran on. Runs 4 and 5 show the public servers fail most requests from a home connection too.
 
-**Also not shown.** The reference-data lane at its best. It relies on the local model to name the kind of organization a description implies, and these runs had no model.
+**Not yet shown.** That the changes in 0.2.1 raise the share of requests that return businesses. That needs another run from an ordinary connection, and will be added here as run 6 whatever it shows.
+
+**Also not shown.** The reference-data lane at its best. It relies on the local model to name the kind of organization a description implies, and these runs had no model. The screenwriter request found 48 to 49 organizations and no strong match in either run.
 
 ## Running it yourself
 

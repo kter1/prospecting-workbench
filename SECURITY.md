@@ -16,7 +16,7 @@ Ollama and a configured loopback SearXNG are narrow, explicit exceptions, reache
 
 The local model receives sanitized page excerpts enclosed as untrusted quoted evidence. It has no tool, network, or filesystem access. The model cannot construct source queries or numeric fit scores. While a plan is being edited it may suggest qualification rules from the user's own description, never from page content; suggestions are plain keyword phrases sanitized like any user edit, their points are set in code, and they apply only once the user starts the search. Technology evidence is written only from a static fingerprint table, never from page text. source categories are selected from a curated ontology and scoring is deterministic application code. Structured output, evidence IDs, word limits, hard gates, and a second verification pass are enforced before an artifact is stored. Unsupported claims are removed only when an exact draft substring can be removed safely; otherwise publication is blocked.
 
-OpenStreetMap discovery uses bounded, curated Overpass queries. Arbitrary model-generated Overpass is rejected. Public Nominatim is not used for systematic POI enumeration.
+OpenStreetMap discovery uses bounded, curated Overpass queries. Arbitrary model-generated Overpass is rejected. When every Overpass server fails, the same records are read through Photon and the OpenStreetMap API, using the same curated tags and bounded regions and at most four lookups per search; the answers pass through the same parser and checks. Public Nominatim is not used for systematic POI enumeration.
 
 ## Reporting
 
