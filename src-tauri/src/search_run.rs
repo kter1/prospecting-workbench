@@ -346,12 +346,29 @@ async fn discover_candidates(
                                     },
                                 )?;
                             }
-                            db::cache_discoveries(
-                                &*state.connection()?,
-                                &cache_key,
-                                "overpass",
-                                &outcome.results,
-                            )?;
+                            if let Some(problem) = outcome.problem() {
+                                db::add_search_warning(
+                                    &*state.connection()?,
+                                    run_id,
+                                    SourceWarning {
+                                        source: "OpenStreetMap Overpass".into(),
+                                        message: problem,
+                                        used_cached_results: false,
+                                        cache_age_hours: None,
+                                    },
+                                )?;
+                            }
+                            // An empty answer is not cached: it is as likely a
+                            // failed source as an empty area, and caching it
+                            // would repeat the failure for a day.
+                            if !outcome.results.is_empty() {
+                                db::cache_discoveries(
+                                    &*state.connection()?,
+                                    &cache_key,
+                                    "overpass",
+                                    &outcome.results,
+                                )?;
+                            }
                             Ok(outcome.results)
                         }
                         Err(error) => {

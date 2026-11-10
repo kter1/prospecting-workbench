@@ -73,6 +73,73 @@ fn is_entity_id(value: &str) -> bool {
         && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Whether a search hit is one particular thing rather than a kind of
+/// organization: a paper, a film, a person, a place-name page.
+///
+/// Entity search matches titles and aliases, so "dental practices" returned
+/// journal articles with those words in the title and "moving" returned the
+/// class "film" through its alias "moving picture". Asking for instances of
+/// those wasted the lane's time budget and, for "film", collected studios for
+/// a search about moving companies.
+fn describes_a_single_work_or_person(description: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "article",
+        "paper",
+        "journal",
+        "book",
+        "novel",
+        "film",
+        "movie",
+        "series",
+        "episode",
+        "album",
+        "song",
+        "single by",
+        "painting",
+        "video game",
+        "disambiguation",
+        "family name",
+        "given name",
+        "thesis",
+        "report",
+        "patent",
+        "clinical trial",
+        "born ",
+    ];
+    let description = description.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| description.contains(marker))
+}
+
+/// Whether a search hit's label is the phrase that was searched for, allowing
+/// for plurals and extra words on either side.
+///
+/// A hit found only through an alias ("moving" finding "film", "contractors"
+/// finding "corporation yard") is a different concept from the one the user
+/// named, and is dropped.
+fn label_matches_phrase(label: &str, phrase: &str) -> bool {
+    fn words(value: &str) -> Vec<String> {
+        value
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(|word| {
+                let word = word.to_ascii_lowercase();
+                match word.strip_suffix("ies") {
+                    Some(stem) if stem.len() > 2 => format!("{stem}y"),
+                    _ => match word.strip_suffix('s') {
+                        Some(stem) if stem.len() > 2 && !stem.ends_with('s') => stem.to_string(),
+                        _ => word,
+                    },
+                }
+            })
+            .collect()
+    }
+    let (label, phrase) = (words(label), words(phrase));
+    if label.is_empty() || phrase.is_empty() {
+        return false;
+    }
+    label.iter().all(|word| phrase.contains(word)) || phrase.iter().all(|word| label.contains(word))
+}
+
 /// Parse Wikidata's `wbsearchentities` response into candidate classes.
 pub fn parse_class_search(payload: &Value) -> Vec<OrganizationClass> {
     let Some(items) = payload.get("search").and_then(Value::as_array) else {
@@ -96,6 +163,7 @@ pub fn parse_class_search(payload: &Value) -> Vec<OrganizationClass> {
             if label.trim().is_empty()
                 || looks_like_embedded_instruction(label)
                 || looks_like_embedded_instruction(description)
+                || describes_a_single_work_or_person(description)
             {
                 return None;
             }
@@ -311,9 +379,9 @@ async fn search_one(client: &Client, phrase: &str) -> AppResult<Vec<Organization
         ])
         .send()
         .await?;
-    Ok(parse_class_search(
-        &limited_json(response, "Wikidata").await?,
-    ))
+    let mut classes = parse_class_search(&limited_json(response, "Wikidata").await?);
+    classes.retain(|class| label_matches_phrase(&class.label, phrase));
+    Ok(classes)
 }
 
 /// Resolve candidate phrases to organization classes, best phrase first.
@@ -476,6 +544,36 @@ pub async fn discover_instances(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hits the first live evaluation resolved audiences to. None of them
+    /// is a kind of organization.
+    #[test]
+    fn class_search_drops_papers_films_and_alias_only_hits() {
+        let payload = serde_json::json!({"search": [
+            {"id": "Q1", "label": "Dental practices in fluoridated areas--a review", "description": "scientific article published in 1979"},
+            {"id": "Q2", "label": "Coffee shops in Ngawi (city)", "description": "scholarly article"},
+            {"id": "Q3", "label": "Moving", "description": "1988 film by Alan Metter"},
+            {"id": "Q4", "label": "talent agency", "description": "business that finds jobs for performers"}
+        ]});
+        let labels = parse_class_search(&payload)
+            .into_iter()
+            .map(|class| class.label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["talent agency"]);
+    }
+
+    #[test]
+    fn a_class_must_be_named_for_the_phrase_not_merely_aliased_to_it() {
+        assert!(label_matches_phrase("talent agency", "talent agencies"));
+        assert!(label_matches_phrase("restaurant", "restaurants"));
+        assert!(label_matches_phrase("literary agency", "literary agency"));
+        assert!(label_matches_phrase("accounting", "accounting firms"));
+        // Found through aliases in the live run.
+        assert!(!label_matches_phrase("film", "moving"));
+        assert!(!label_matches_phrase("corporation yard", "contractors"));
+        assert!(!label_matches_phrase("wage", "hourly"));
+        assert!(!label_matches_phrase("", "anything"));
+    }
     use serde_json::json;
 
     #[test]
