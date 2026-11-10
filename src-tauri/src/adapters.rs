@@ -144,6 +144,18 @@ fn parse_usaspending(payload: &Value) -> Vec<DiscoveryResult> {
         .collect()
 }
 
+/// Whether a configured SearXNG URL points at this machine. Such a URL needs
+/// the local client: the public client's resolver refuses loopback addresses.
+pub fn is_loopback_endpoint(endpoint: &Url) -> bool {
+    endpoint.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 async fn discover_searxng(
     client: &Client,
     configured: Option<String>,
@@ -154,13 +166,7 @@ async fn discover_searxng(
         .ok_or_else(|| AppError::Message("Configure a SearXNG URL in Settings first.".into()))?;
     let mut endpoint = Url::parse(&configured)?;
     // A loopback SearXNG URL is an explicit, scoped exception. It is never accepted by the crawler.
-    let is_loopback = endpoint.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    if !is_loopback {
+    if !is_loopback_endpoint(&endpoint) {
         validate_url(&endpoint)?;
     }
     endpoint.set_path("/search");

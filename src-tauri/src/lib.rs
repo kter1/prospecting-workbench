@@ -32,7 +32,11 @@ use crate::models::*;
 #[derive(Clone)]
 struct AppState {
     database: Arc<Mutex<Connection>>,
+    /// Reaches public hosts only: its resolver refuses private addresses.
     client: Client,
+    /// Reaches the two services the user runs on this machine, Ollama and an
+    /// optional SearXNG. Never given a URL that came from fetched content.
+    local_client: Client,
     app_data_dir: PathBuf,
     /// Parsed robots files by host, kept in memory for a day. Robots files are
     /// tiny and per-host, so a database round trip would cost more than it saves.
@@ -84,6 +88,15 @@ fn window_progress_sink(app: &AppHandle) -> ProgressSink {
 }
 
 impl AppState {
+    /// The client for a SearXNG instance: the local one only when the user
+    /// configured a loopback URL, the public one for anything else.
+    fn searxng_client(&self, configured: &str) -> &Client {
+        match url::Url::parse(configured) {
+            Ok(endpoint) if adapters::is_loopback_endpoint(&endpoint) => &self.local_client,
+            _ => &self.client,
+        }
+    }
+
     fn connection(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
         self.database
             .lock()
@@ -153,7 +166,7 @@ async fn propose_sales_play(
     } else {
         context.chars().take(5_000).collect()
     };
-    local_model::propose_sales_play(&state.client, &source_text, current).await
+    local_model::propose_sales_play(&state.local_client, &source_text, current).await
 }
 
 #[tauri::command]
@@ -217,7 +230,8 @@ async fn suggest_signal_rules(
     let mut existing = existing;
     existing.truncate(10);
     signals::sanitize_rules(&mut existing);
-    match local_model::propose_signal_rules(&state.client, &query, &segment_labels, &existing).await
+    match local_model::propose_signal_rules(&state.local_client, &query, &segment_labels, &existing)
+        .await
     {
         Ok((rules, message)) => Ok(SignalSuggestions { rules, message }),
         // A suggestion failure never blocks a search; the plan already has rules.
@@ -429,7 +443,7 @@ async fn draft_readiness_for(state: &AppState, account_id: &str) -> AppResult<Dr
     if package.evidence.is_empty() {
         blockers.push("Research must produce cited evidence before drafting.".into());
     }
-    let ollama = local_model::ollama_health(&state.client).await;
+    let ollama = local_model::ollama_health(&state.local_client).await;
     if !ollama.reachable || !ollama.model_installed {
         blockers.push(ollama.message.clone());
     }
@@ -529,8 +543,13 @@ async fn discover_public(
         let connection = state.connection()?;
         adapters::get_searxng_url(&connection)?
     };
+    let client = if source == "searxng" {
+        state.searxng_client(&searxng)
+    } else {
+        &state.client
+    };
     adapters::discover(
-        &state.client,
+        client,
         (!searxng.is_empty()).then_some(searxng),
         &source,
         &query,
@@ -555,7 +574,7 @@ fn list_jobs(state: State<'_, AppState>) -> AppResult<Vec<ResearchJob>> {
 
 #[tauri::command]
 async fn ollama_health(state: State<'_, AppState>) -> Result<OllamaHealth, AppError> {
-    Ok(local_model::ollama_health(&state.client).await)
+    Ok(local_model::ollama_health(&state.local_client).await)
 }
 
 #[tauri::command]
@@ -584,7 +603,7 @@ fn export_data(state: State<'_, AppState>) -> AppResult<String> {
 
 #[tauri::command]
 async fn export_diagnostics(state: State<'_, AppState>) -> AppResult<String> {
-    let health = local_model::ollama_health(&state.client).await;
+    let health = local_model::ollama_health(&state.local_client).await;
     let payload = {
         let connection = state.connection()?;
         let account_count: i64 =
@@ -718,7 +737,7 @@ async fn execute_generation_job(state: &AppState, app: &AppHandle, job_id: &str)
     }
     publish_job_progress(state, app, job_id, 20, "Composing locally")?;
     let (assessment, mut draft, brief) = local_model::generate_with_progress(
-        &state.client,
+        &state.local_client,
         &package,
         &play,
         &request.provider,
@@ -1061,7 +1080,7 @@ async fn resolve_and_discover_reference_data(
     // proposes the kinds of organization that serve it, and those go first
     // because they are far likelier to be real Wikidata classes than raw
     // keywords from the sentence. Keyword pairs remain the offline fallback.
-    let mut phrases = local_model::propose_audience_types(&state.client, query)
+    let mut phrases = local_model::propose_audience_types(&state.local_client, query)
         .await
         .unwrap_or_default();
     let proposed = phrases.clone();
@@ -1366,7 +1385,7 @@ async fn discover_candidates(
                     brief.geography
                 );
                 adapters::discover(
-                    &state.client,
+                    state.searxng_client(&configured),
                     (!configured.is_empty()).then_some(configured),
                     "searxng",
                     &source_query,
@@ -1734,13 +1753,26 @@ fn search_budget(result_limit: i64) -> Duration {
     Duration::from_secs((45 + result_limit.max(0) * 3).clamp(45, 240) as u64)
 }
 
-fn build_client() -> reqwest::Result<Client> {
+fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .user_agent("ProspectingWorkbenchBot/0.1 (+local desktop research; respects robots.txt)")
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
+}
+
+/// The client for everything on the public internet. Its resolver is the only
+/// source of addresses it connects to, so a hostname cannot lead it to a
+/// private one. See `safety::PublicOnlyResolver`.
+fn build_client() -> reqwest::Result<Client> {
+    client_builder()
+        .dns_resolver(Arc::new(safety::PublicOnlyResolver::system()))
         .build()
+}
+
+/// The client for Ollama and a user-configured SearXNG, both on this machine.
+fn build_local_client() -> reqwest::Result<Client> {
+    client_builder().no_proxy().build()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1769,6 +1801,7 @@ pub fn run() {
                     client: client.clone(),
                 }),
                 client,
+                local_client: build_local_client()?,
                 app_data_dir,
                 robots: Arc::default(),
             };
@@ -1994,6 +2027,7 @@ mod live_eval {
                 db::open(&directory.path().join("eval.sqlite3")).unwrap(),
             )),
             client: build_client().unwrap(),
+            local_client: build_local_client().unwrap(),
             app_data_dir: directory.path().to_path_buf(),
             robots: Arc::default(),
             fetcher: Arc::new(research::PublicFetcher {
@@ -2147,6 +2181,7 @@ mod rescore_tests {
                 db::open(&directory.path().join("rescore.sqlite3")).unwrap(),
             )),
             client: build_client().unwrap(),
+            local_client: build_local_client().unwrap(),
             app_data_dir: directory.path().to_path_buf(),
             robots: Arc::default(),
             fetcher: sites.clone(),
