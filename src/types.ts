@@ -126,7 +126,14 @@ export interface FitFeature {
 
 export interface SearchRunAccount {
   account: Account;
-  state: "discovered" | "screening" | "researching" | "qualified" | "needs_review" | "rejected" | "failed";
+  state:
+    | "discovered"
+    | "screening"
+    | "researching"
+    | "qualified"
+    | "needs_review"
+    | "rejected"
+    | "failed";
   discoverySource: string;
   discoveryReason: string;
   score?: number;
@@ -249,11 +256,7 @@ export interface Person {
   title?: string;
 }
 
-export type ContactKind =
-  | "company_main"
-  | "work_direct"
-  | "role_email"
-  | "work_email";
+export type ContactKind = "company_main" | "work_direct" | "role_email" | "work_email";
 
 export interface ContactPoint {
   id: string;

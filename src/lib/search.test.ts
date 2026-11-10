@@ -1,9 +1,32 @@
 import { describe, expect, it } from "vitest";
-import { blankRule, buildBrowserPreviewBrief, canRunAutomatically, coverageLabel, guidedSearchQueries, mergeSuggestedRules, parseKeywords, queryKeywords, safePublicWebsite, searchProgress, shortfallExplanation } from "./search";
+import {
+  blankRule,
+  buildBrowserPreviewBrief,
+  canRunAutomatically,
+  coverageLabel,
+  guidedSearchQueries,
+  mergeSuggestedRules,
+  parseKeywords,
+  queryKeywords,
+  safePublicWebsite,
+  searchProgress,
+  shortfallExplanation
+} from "./search";
 
 describe("prompt-first search helpers", () => {
   it("does not claim automatic coverage for guided-only briefs", () => {
-    const brief = { discoveryLanes: [{ id: "g", label: "Guided", mode: "guided" as const, source: "browser", reason: "", limitation: "" }] };
+    const brief = {
+      discoveryLanes: [
+        {
+          id: "g",
+          label: "Guided",
+          mode: "guided" as const,
+          source: "browser",
+          reason: "",
+          limitation: ""
+        }
+      ]
+    };
     expect(canRunAutomatically(brief)).toBe(false);
     expect(coverageLabel(brief)).toBe("1 guided only");
   });
@@ -18,7 +41,11 @@ describe("prompt-first search helpers", () => {
   it("never claims automatic coverage from the browser preview", () => {
     // The preview must not duplicate the Rust targeting compiler. It used to,
     // and the copies drifted; the desktop app owns category matching now.
-    const brief = buildBrowserPreviewBrief("voice intake for plumbing companies", "United States", 25);
+    const brief = buildBrowserPreviewBrief(
+      "voice intake for plumbing companies",
+      "United States",
+      25
+    );
     expect(canRunAutomatically(brief)).toBe(false);
     expect(brief.segments).toEqual([]);
     expect(brief.positiveSignals).toEqual([]);
@@ -30,19 +57,27 @@ describe("prompt-first search helpers", () => {
   });
 
   it("does not blame the score band for candidates it never researched", () => {
-    const truncated = shortfallExplanation({ candidateCount: 40, researchedCount: 12, strongCount: 3 });
+    const truncated = shortfallExplanation({
+      candidateCount: 40,
+      researchedCount: 12,
+      strongCount: 3
+    });
     expect(truncated).toContain("28 of 40");
     expect(truncated).toContain("time budget");
     expect(truncated).toContain("never checked");
     expect(truncated).not.toContain("evidence band");
 
-    const complete = shortfallExplanation({ candidateCount: 40, researchedCount: 40, strongCount: 3 });
+    const complete = shortfallExplanation({
+      candidateCount: 40,
+      researchedCount: 40,
+      strongCount: 3
+    });
     expect(complete).toContain("evidence band");
     expect(complete).not.toContain("time budget");
 
-    expect(shortfallExplanation({ candidateCount: 0, researchedCount: 0, strongCount: 0 })).toContain(
-      "No candidates were discovered"
-    );
+    expect(
+      shortfallExplanation({ candidateCount: 0, researchedCount: 0, strongCount: 0 })
+    ).toContain("No candidates were discovered");
   });
 
   it("builds usable guided queries when no curated segment matched", () => {
@@ -75,7 +110,14 @@ describe("prompt-first search helpers", () => {
       query: "voice intake for plumbers",
       segments: [{ id: "plumber", label: "Plumbing services", discoveryCategory: "plumber" }],
       positiveSignals: [
-        { id: "after_hours", label: "After-hours service", component: "signal", keywords: [], points: 55, hardGate: false }
+        {
+          id: "after_hours",
+          label: "After-hours service",
+          component: "signal",
+          keywords: [],
+          points: 55,
+          hardGate: false
+        }
       ],
       geography: "Ohio"
     });
@@ -103,24 +145,43 @@ describe("prompt-first search helpers", () => {
 });
 
 describe("signal editing helpers", () => {
-  const rule = (id: string, label: string) => ({ id, label, component: "signal" as const, keywords: ["a phrase"], points: 45, hardGate: false, origin: "pack" as const });
+  const rule = (id: string, label: string) => ({
+    id,
+    label,
+    component: "signal" as const,
+    keywords: ["a phrase"],
+    points: 45,
+    hardGate: false,
+    origin: "pack" as const
+  });
 
   it("parses comma-separated keywords and keeps quoted phrases whole", () => {
-    expect(parseKeywords(' now hiring servers, weekly pay ,, "locations", "one, two", Weekly Pay')).toEqual([
-      "now hiring servers",
-      "weekly pay",
-      '"locations"',
-      '"one, two"'
-    ]);
+    expect(
+      parseKeywords(' now hiring servers, weekly pay ,, "locations", "one, two", Weekly Pay')
+    ).toEqual(["now hiring servers", "weekly pay", '"locations"', '"one, two"']);
     expect(parseKeywords('""')).toEqual([]);
   });
 
   it("merges suggestions without duplicating or replacing existing rules", () => {
-    const edited = { ...rule("hourly_hiring", "Hiring hourly staff"), keywords: ["edited by the user"] };
-    const merged = mergeSuggestedRules([edited], [rule("hourly_hiring", "Anything"), rule("model_x", "hiring HOURLY staff "), rule("model_tips", "Tipped staff")]);
+    const edited = {
+      ...rule("hourly_hiring", "Hiring hourly staff"),
+      keywords: ["edited by the user"]
+    };
+    const merged = mergeSuggestedRules(
+      [edited],
+      [
+        rule("hourly_hiring", "Anything"),
+        rule("model_x", "hiring HOURLY staff "),
+        rule("model_tips", "Tipped staff")
+      ]
+    );
     expect(merged.map((item) => item.id)).toEqual(["hourly_hiring", "model_tips"]);
     expect(merged[0].keywords).toEqual(["edited by the user"]);
-    expect(mergeSuggestedRules([rule("a", "A")], [rule("b", "B"), rule("c", "C")], 2).map((item) => item.id)).toEqual(["a", "b"]);
+    expect(
+      mergeSuggestedRules([rule("a", "A")], [rule("b", "B"), rule("c", "C")], 2).map(
+        (item) => item.id
+      )
+    ).toEqual(["a", "b"]);
   });
 
   it("creates blank rules with unique ids", () => {

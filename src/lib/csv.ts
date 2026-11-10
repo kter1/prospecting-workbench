@@ -68,7 +68,10 @@ export function parseSeedInput(input: string): AccountSeed[] {
 
   return lines.map((line) => {
     const looksLikeUrl = /^https?:\/\//i.test(line);
-    const value = line.replace(/^https?:\/\//i, "").replace(/^www\./i, "").split("/")[0];
+    const value = line
+      .replace(/^https?:\/\//i, "")
+      .replace(/^www\./i, "")
+      .split("/")[0];
     return {
       companyName: value,
       domain: value,
