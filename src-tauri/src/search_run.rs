@@ -1352,3 +1352,145 @@ mod rescore_tests {
             .any(|rate| rate.rule_id == edited.positive_signals[0].id && rate.assessed == 2));
     }
 }
+
+/// Exports what the interface would show for one search over the bundled
+/// evaluation corpus, so screenshots and the README recording can be made
+/// without the network.
+///
+/// The companies are fictional. Everything else is the application's own
+/// output: the plan comes from the real planner, and the pages are crawled,
+/// quoted, scored and ranked by the same code a live search runs. No draft is
+/// included, because a draft needs the local model.
+#[cfg(test)]
+mod demo_fixture {
+    use super::*;
+    use crate::{build_client, build_local_client, eval_fixtures, research, safety};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    struct Corpus {
+        pages: HashMap<String, (String, String, Vec<url::Url>)>,
+    }
+
+    #[async_trait::async_trait]
+    impl research::Fetcher for Corpus {
+        async fn fetch(&self, url: url::Url) -> AppResult<safety::FetchResult> {
+            match self.pages.get(url.as_str()) {
+                Some((title, text, links)) => Ok(safety::FetchResult {
+                    final_url: url.clone(),
+                    title: title.clone(),
+                    text: text.clone(),
+                    links: links.clone(),
+                    etag: None,
+                    modified_at: None,
+                    technologies: vec![],
+                }),
+                None => Err(AppError::Message(
+                    "Source returned HTTP 404 Not Found.".into(),
+                )),
+            }
+        }
+    }
+
+    fn domain(name: &str) -> String {
+        let slug = name
+            .to_ascii_lowercase()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>();
+        format!("{slug}.example")
+    }
+
+    #[tokio::test]
+    #[ignore = "writes demo data to the file named by DEMO_FIXTURE"]
+    async fn export_demo_fixture() {
+        let Ok(path) = std::env::var("DEMO_FIXTURE") else {
+            return;
+        };
+        let case = &eval_fixtures::CASES[0];
+        let mut pages = HashMap::new();
+        for site in case.sites {
+            let root = format!("https://{}", domain(site.name));
+            let links = site
+                .pages
+                .iter()
+                .map(|(page, _, _)| url::Url::parse(&format!("{root}{page}")).unwrap())
+                .collect::<Vec<_>>();
+            for (page, title, text) in site.pages {
+                pages.insert(
+                    format!("{root}{page}"),
+                    (title.to_string(), text.to_string(), links.clone()),
+                );
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState {
+            database: Arc::new(Mutex::new(
+                db::open(&directory.path().join("demo.sqlite3")).unwrap(),
+            )),
+            client: build_client().unwrap(),
+            local_client: build_local_client().unwrap(),
+            app_data_dir: directory.path().to_path_buf(),
+            robots: Arc::default(),
+            fetcher: Arc::new(Corpus { pages }),
+        };
+        let mut brief =
+            local_model::interpret_search_brief(case.query, None, case.geography, 10, None)
+                .await
+                .unwrap();
+        brief.approved = true;
+
+        let first = db::create_search_run(&state.connection().unwrap(), &brief).unwrap();
+        for (index, site) in case.sites.iter().enumerate() {
+            let result = DiscoveryResult {
+                source: "OpenStreetMap".into(),
+                company_name: site.name.into(),
+                domain: Some(domain(site.name)),
+                website_url: Some(format!("https://{}/", domain(site.name))),
+                external_id: None,
+                reason: site.record.1.into(),
+                source_url: format!("https://www.openstreetmap.org/node/{}", 4_100_000 + index),
+                source_external_id: None,
+                business_phone: None,
+                location: Some(site.location.into()),
+                identity_confidence: Some("medium".into()),
+            };
+            let account_id =
+                db::import_discovery_result(&mut state.connection().unwrap(), &first.id, &result)
+                    .unwrap();
+            process_search_candidate(&state, &first.id, &account_id, &brief)
+                .await
+                .unwrap();
+        }
+        db::finish_search_run(&state.connection().unwrap(), &first.id, "complete", None).unwrap();
+
+        // Ranking runs as part of a search; reuse the candidates just researched.
+        let mut ranked_brief = brief.clone();
+        ranked_brief.id = "demo-brief".into();
+        let run = db::create_search_run(&state.connection().unwrap(), &ranked_brief).unwrap();
+        db::set_search_run_reuse(&state.connection().unwrap(), &run.id, &first.id).unwrap();
+        let sink: ProgressSink = Arc::new(|_| {});
+        execute_search_run(&state, &sink, &run.id).await.unwrap();
+
+        let connection = state.connection().unwrap();
+        let run = db::get_search_run(&connection, &run.id).unwrap();
+        let packages = run
+            .accounts
+            .iter()
+            .map(|item| {
+                (
+                    item.account.id.clone(),
+                    db::get_package_for_run(&connection, &item.account.id, Some(&run.id)).unwrap(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let fixture = serde_json::json!({
+            "brief": ranked_brief,
+            "run": run,
+            "accounts": db::list_accounts(&connection).unwrap(),
+            "packages": packages,
+            "sourceCapabilities": db::source_capabilities(&connection).unwrap(),
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&fixture).unwrap()).unwrap();
+    }
+}
