@@ -108,7 +108,11 @@ impl AppState {
 
 fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
-        .user_agent("ProspectingWorkbenchBot/0.1 (+local desktop research; respects robots.txt)")
+        .user_agent(concat!(
+            "ProspectingWorkbenchBot/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/kter1/prospecting-workbench; local desktop research; respects robots.txt)"
+        ))
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))

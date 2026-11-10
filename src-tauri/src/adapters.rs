@@ -242,22 +242,30 @@ const OVERPASS_ENDPOINTS: &[&str] = &[
     "https://overpass.kumi.systems/api/interpreter",
 ];
 
-/// Wall-clock ceiling for the whole Overpass phase of one search.
+/// Wall-clock ceiling for the Overpass phase once it has found something.
 const OVERPASS_PHASE_SECONDS: u64 = 40;
+/// Ceiling while it has found nothing. Measured from a home connection, about
+/// 86% of requests to the public mirrors timed out or returned a gateway
+/// error, so a search that stops at the first ceiling with nothing in hand is
+/// usually one more attempt away from an answer.
+const OVERPASS_EMPTY_PHASE_SECONDS: u64 = 70;
 /// How long one request may take. The query itself is capped at 12 seconds on
 /// the server; the rest is queueing, which on a busy public mirror is most of
 /// the wait. Ten seconds gave up on mirrors that were about to answer.
 const OVERPASS_REQUEST_SECONDS: u64 = 18;
-/// Concurrent Overpass requests. Kept low deliberately: these are free public
-/// instances under a shared fair-use quota.
-const OVERPASS_CONCURRENCY: usize = 3;
+/// Consecutive failures after which a mirror is left alone for the rest of
+/// the search. A success clears the count.
+const OVERPASS_MIRROR_STRIKES: u8 = 3;
+/// A plan this small is sent to two mirrors at once. A single-city search
+/// plans one or two requests; sent one at a time, two timeouts were the whole
+/// search.
+const OVERPASS_HEDGE_AT_MOST: usize = 3;
 
 /// One planned Overpass request: a curated tag filter over a bounded region.
 struct OverpassRequest {
     category: String,
     filter: &'static str,
     region: regions::BoundedRegion,
-    endpoint: &'static str,
 }
 
 enum RequestOutcome {
@@ -303,7 +311,6 @@ fn plan_overpass_requests(
                 category: category.clone(),
                 filter,
                 region: regions[(round + index) % regions.len()],
-                endpoint: OVERPASS_ENDPOINTS[plan.len() % OVERPASS_ENDPOINTS.len()],
             });
         }
     }
@@ -315,6 +322,160 @@ fn plan_overpass_requests(
 /// of the old fixed cap of three.
 fn overpass_request_budget(limit: usize, plan_size: usize) -> usize {
     (limit / 4).clamp(6, 20).min(plan_size)
+}
+
+/// The Overpass QL for one request.
+///
+/// The first pass asks only for businesses that publish a website. A business
+/// without one cannot be researched, and a bounded sample returns elements in
+/// no useful order: measured live, 39 of 49 HVAC firms and 25 of 45 dentists
+/// in a sample had no website, which spent most of the candidate budget on
+/// records the rest of the pipeline could do nothing with. The second pass
+/// asks for the remainder and only runs while the budget is unfilled.
+fn overpass_query(filter: &str, bbox: &str, limit: usize, with_website: bool) -> String {
+    let count = limit.clamp(5, 100);
+    if with_website {
+        format!(
+            "[out:json][timeout:12];(nwr{filter}[\"website\"]({bbox});nwr{filter}[\"contact:website\"]({bbox}););out tags {count};"
+        )
+    } else {
+        format!(
+            "[out:json][timeout:12];nwr{filter}[!\"website\"][!\"contact:website\"]({bbox});out tags {count};"
+        )
+    }
+}
+
+/// One unit of work: a planned request in one of its two passes.
+#[derive(Clone, Debug, PartialEq)]
+struct Job {
+    request: usize,
+    with_website: bool,
+    /// Mirrors this job has already failed on in the current round.
+    tried: Vec<usize>,
+}
+
+/// Decides which mirror gets which job next.
+///
+/// Kept free of I/O so the retry policy can be tested directly. The policy:
+/// at most one request in flight per mirror, which is both polite to free
+/// public instances and the widest spread available; a failed job goes to the
+/// back of the queue and is next offered to a mirror it has not failed on; a
+/// mirror that fails `OVERPASS_MIRROR_STRIKES` times running is dropped; and
+/// the search continues until the caller's deadline rather than after one
+/// retry.
+struct Schedule {
+    queue: std::collections::VecDeque<Job>,
+    busy: Vec<bool>,
+    strikes: Vec<u8>,
+    answered: std::collections::HashSet<(usize, bool)>,
+}
+
+impl Schedule {
+    fn new(plan_size: usize, mirrors: usize) -> Self {
+        let copies = if plan_size <= OVERPASS_HEDGE_AT_MOST {
+            2
+        } else {
+            1
+        };
+        let mut queue = std::collections::VecDeque::new();
+        for _ in 0..copies {
+            for request in 0..plan_size {
+                queue.push_back(Job {
+                    request,
+                    with_website: true,
+                    tried: Vec::new(),
+                });
+            }
+        }
+        Self {
+            queue,
+            busy: vec![false; mirrors],
+            strikes: vec![0; mirrors],
+            answered: std::collections::HashSet::new(),
+        }
+    }
+
+    fn healthy(&self, mirror: usize) -> bool {
+        self.strikes[mirror] < OVERPASS_MIRROR_STRIKES
+    }
+
+    /// The next job to send and the mirror to send it to, if any mirror is
+    /// idle and has work it has not already failed at.
+    fn assign(&mut self) -> Option<(usize, Job)> {
+        for mirror in 0..self.busy.len() {
+            if self.busy[mirror] || !self.healthy(mirror) {
+                continue;
+            }
+            if let Some(position) = self
+                .queue
+                .iter()
+                .position(|job| !job.tried.contains(&mirror))
+            {
+                let job = self.queue.remove(position)?;
+                self.busy[mirror] = true;
+                return Some((mirror, job));
+            }
+        }
+        None
+    }
+
+    /// A mirror answered. Returns false when another copy of the same job
+    /// already answered, so the caller can skip the duplicate payload.
+    fn answered(&mut self, mirror: usize, job: &Job, want_more: bool) -> bool {
+        self.busy[mirror] = false;
+        self.strikes[mirror] = 0;
+        if !self.answered.insert((job.request, job.with_website)) {
+            return false;
+        }
+        self.queue.retain(|queued| {
+            (queued.request, queued.with_website) != (job.request, job.with_website)
+        });
+        if job.with_website && want_more {
+            self.queue.push_back(Job {
+                request: job.request,
+                with_website: false,
+                tried: Vec::new(),
+            });
+        }
+        true
+    }
+
+    /// A mirror failed. `fatal` drops the mirror at once (rate limiting).
+    fn failed(&mut self, mirror: usize, mut job: Job, fatal: bool) {
+        self.busy[mirror] = false;
+        self.strikes[mirror] = if fatal {
+            OVERPASS_MIRROR_STRIKES
+        } else {
+            self.strikes[mirror].saturating_add(1)
+        };
+        if self.answered.contains(&(job.request, job.with_website)) {
+            return;
+        }
+        job.tried.push(mirror);
+        let untried_healthy =
+            (0..self.busy.len()).any(|other| self.healthy(other) && !job.tried.contains(&other));
+        if !untried_healthy {
+            // Every usable mirror has had a turn; start another round.
+            job.tried.clear();
+        }
+        self.queue.push_back(job);
+    }
+
+    /// Planned first-pass requests that never got an answer.
+    fn unanswered(&self, plan_size: usize) -> usize {
+        (0..plan_size)
+            .filter(|request| !self.answered.contains(&(*request, true)))
+            .count()
+    }
+}
+
+fn overpass_phase_is_over(elapsed: std::time::Duration, found_any: bool) -> bool {
+    let ceiling = if found_any {
+        OVERPASS_PHASE_SECONDS
+    } else {
+        OVERPASS_EMPTY_PHASE_SECONDS
+    };
+    elapsed.as_secs() >= ceiling
 }
 
 async fn run_overpass_request(
@@ -367,6 +528,18 @@ async fn run_overpass_request(
     }
 }
 
+/// What one request to one mirror did. Kept for the live evaluation, which
+/// needs to tell a mirror that is queueing from one that is refusing.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverpassAttempt {
+    pub host: String,
+    pub with_website: bool,
+    pub seconds: f32,
+    pub outcome: String,
+    pub businesses: usize,
+}
+
 /// What one Overpass discovery pass produced, plus what went wrong along the
 /// way. Failures are reported rather than folded into an empty result, so the
 /// run can tell the user which regions and categories were skipped.
@@ -382,28 +555,38 @@ pub struct OverpassOutcome {
     /// nothing because every mirror failed must not look like a lane that
     /// searched and found nothing.
     pub failures: Vec<String>,
+    /// Distinct searches planned, and how many never got an answer from any
+    /// mirror. Retries make the raw failure count a poor guide to coverage:
+    /// a search that needed four attempts still succeeded.
+    pub planned: usize,
+    pub unanswered: usize,
+    pub attempts: Vec<OverpassAttempt>,
 }
 
 impl OverpassOutcome {
-    /// What to tell the user when the map lane found nothing or mostly failed.
-    /// `None` when the lane worked.
+    /// What to tell the user when the map lane found nothing or left part of
+    /// the search uncovered. `None` when the lane worked.
     pub fn problem(&self) -> Option<String> {
-        if !self.failures.is_empty()
-            && (self.results.is_empty() || self.failures.len() * 2 >= self.requests)
-        {
+        let reasons = || {
             let mut reasons = self.failures.clone();
             reasons.sort();
             reasons.dedup();
+            reasons.join("; ")
+        };
+        if self.results.is_empty() && !self.failures.is_empty() {
             return Some(format!(
-                "{} of {} OpenStreetMap requests failed ({}).{}",
+                "{} of {} OpenStreetMap requests failed ({}). No mapped businesses could be read, so this is a source failure, not an empty area.",
                 self.failures.len(),
                 self.requests,
-                reasons.join("; "),
-                if self.results.is_empty() {
-                    " No mapped businesses could be read, so this is a source failure, not an empty area."
-                } else {
-                    " Results are from the requests that succeeded."
-                }
+                reasons(),
+            ));
+        }
+        if self.unanswered > 0 && !self.failures.is_empty() {
+            return Some(format!(
+                "{} of {} OpenStreetMap searches got no answer from any server ({}). Results are from the searches that succeeded.",
+                self.unanswered,
+                self.planned,
+                reasons(),
             ));
         }
         if self.results.is_empty() && self.requests > 0 && self.rate_limited.is_none() {
@@ -413,6 +596,18 @@ impl OverpassOutcome {
         }
         None
     }
+}
+
+/// The attempts of the most recent map searches, for the live evaluation.
+/// Bounded, and only ever read by diagnostics.
+static OVERPASS_TRACE: std::sync::Mutex<Vec<OverpassAttempt>> = std::sync::Mutex::new(Vec::new());
+
+/// Take the attempts recorded since the last call.
+pub fn take_overpass_trace() -> Vec<OverpassAttempt> {
+    OVERPASS_TRACE
+        .lock()
+        .map(|mut trace| std::mem::take(&mut *trace))
+        .unwrap_or_default()
 }
 
 fn endpoint_host(endpoint: &str) -> &str {
@@ -444,91 +639,95 @@ pub async fn discover_overpass(
             rate_limited: None,
             requests: 0,
             failures: Vec::new(),
+            planned: 0,
+            unanswered: 0,
+            attempts: Vec::new(),
         });
     }
     let budget = overpass_request_budget(limit, sizing.len());
     let plan = plan_overpass_requests(categories, &regions, budget);
 
     let started = std::time::Instant::now();
-    let deadline = std::time::Duration::from_secs(OVERPASS_PHASE_SECONDS);
-    let mut results = Vec::new();
+    let mut results: Vec<DiscoveryResult> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut rate_limited: Option<i64> = None;
     let mut oversized: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
+    let mut attempts: Vec<OverpassAttempt> = Vec::new();
     let mut requests = 0usize;
-    // Each planned request, with the mirror it will be sent to. A request that
-    // fails is sent once more to the next mirror before it is given up, so one
-    // unreachable mirror costs a retry rather than a third of the search.
-    let mut pending = plan
-        .into_iter()
-        .map(|request| {
-            let mirror = OVERPASS_ENDPOINTS
-                .iter()
-                .position(|endpoint| *endpoint == request.endpoint)
-                .unwrap_or(0);
-            (request, mirror, false)
-        })
-        .collect::<std::collections::VecDeque<_>>();
+    let mut schedule = Schedule::new(plan.len(), OVERPASS_ENDPOINTS.len());
     let mut tasks = tokio::task::JoinSet::new();
 
     loop {
-        while tasks.len() < OVERPASS_CONCURRENCY && results.len() < limit {
-            let Some((request, mirror, retried)) = pending.pop_front() else {
+        while results.len() < limit {
+            let Some((mirror, job)) = schedule.assign() else {
                 break;
             };
-            let query = format!(
-                "[out:json][timeout:12];nwr{}({});out tags {};",
-                request.filter,
-                request.region.bbox,
-                limit.clamp(5, 100)
-            );
+            let request = &plan[job.request];
+            let query =
+                overpass_query(request.filter, request.region.bbox, limit, job.with_website);
             let task_client = client.clone();
             let endpoint = OVERPASS_ENDPOINTS[mirror];
             requests += 1;
             tasks.spawn(async move {
+                let sent = std::time::Instant::now();
                 let outcome = run_overpass_request(task_client, endpoint, query).await;
-                (request, mirror, retried, outcome)
+                (mirror, job, sent.elapsed().as_secs_f32(), outcome)
             });
-        }
-        if tasks.is_empty() {
-            break;
         }
         let Some(joined) = tasks.join_next().await else {
             break;
         };
-        let Ok((request, mirror, retried, outcome)) = joined else {
+        let Ok((mirror, job, seconds, outcome)) = joined else {
             continue;
+        };
+        let request = &plan[job.request];
+        let host = endpoint_host(OVERPASS_ENDPOINTS[mirror]);
+        let mut attempt = OverpassAttempt {
+            host: host.into(),
+            with_website: job.with_website,
+            seconds,
+            outcome: "answered".into(),
+            businesses: 0,
         };
         match outcome {
             RequestOutcome::Payload(payload) => {
-                results.extend(parse_overpass_elements(
-                    &payload,
-                    &request.category,
-                    &request.region,
-                ));
-            }
-            RequestOutcome::RateLimited(seconds) => {
-                rate_limited =
-                    Some(rate_limited.map_or(seconds, |current: i64| current.max(seconds)))
-            }
-            RequestOutcome::Oversized => {
-                oversized.push(format!(
-                    "{} in {}",
-                    request.category.replace('_', " "),
-                    request.region.label
-                ));
-            }
-            RequestOutcome::Failed(reason) => {
-                failures.push(format!(
-                    "{}: {reason}",
-                    endpoint_host(OVERPASS_ENDPOINTS[mirror])
-                ));
-                if !retried {
-                    pending.push_front((request, (mirror + 1) % OVERPASS_ENDPOINTS.len(), true));
+                let parsed = parse_overpass_elements(&payload, &request.category, &request.region);
+                attempt.businesses = parsed.len();
+                let fresh = schedule.answered(mirror, &job, true);
+                if fresh {
+                    for result in parsed {
+                        if seen.insert(result.source_url.clone()) {
+                            results.push(result);
+                        }
+                    }
                 }
             }
+            RequestOutcome::RateLimited(seconds) => {
+                attempt.outcome = "rate limited".into();
+                rate_limited =
+                    Some(rate_limited.map_or(seconds, |current: i64| current.max(seconds)));
+                schedule.failed(mirror, job, true);
+            }
+            RequestOutcome::Oversized => {
+                attempt.outcome = "too large to parse".into();
+                if schedule.answered(mirror, &job, false) {
+                    oversized.push(format!(
+                        "{} in {}",
+                        request.category.replace('_', " "),
+                        request.region.label
+                    ));
+                }
+            }
+            RequestOutcome::Failed(reason) => {
+                attempt.outcome = reason.clone();
+                failures.push(format!("{host}: {reason}"));
+                schedule.failed(mirror, job, false);
+            }
         }
-        if results.len() >= limit || started.elapsed() >= deadline {
+        attempts.push(attempt);
+        if results.len() >= limit || overpass_phase_is_over(started.elapsed(), !results.is_empty())
+        {
             tasks.abort_all();
             break;
         }
@@ -536,10 +735,17 @@ pub async fn discover_overpass(
 
     if results.is_empty() {
         if let Some(seconds) = rate_limited {
-            return Err(AppError::Message(format!(
-                "RATE_LIMIT:overpass:{seconds}:Every public Overpass mirror is rate-limited. Cached or guided discovery can be used while it recovers."
-            )));
+            if failures.is_empty() {
+                return Err(AppError::Message(format!(
+                    "RATE_LIMIT:overpass:{seconds}:Every public Overpass mirror is rate-limited. Cached or guided discovery can be used while it recovers."
+                )));
+            }
         }
+    }
+    if let Ok(mut trace) = OVERPASS_TRACE.lock() {
+        trace.extend(attempts.iter().cloned());
+        let excess = trace.len().saturating_sub(200);
+        trace.drain(..excess);
     }
     Ok(OverpassOutcome {
         results: dedupe_discoveries(results, limit),
@@ -547,6 +753,9 @@ pub async fn discover_overpass(
         rate_limited,
         requests,
         failures,
+        planned: plan.len(),
+        unanswered: schedule.unanswered(plan.len()),
+        attempts,
     })
 }
 
@@ -568,7 +777,8 @@ fn parse_overpass_elements(
         .filter_map(|element| {
             let tags = element.get("tags").and_then(Value::as_object)?;
             let name = tags.get("name").and_then(Value::as_str).map(str::trim)?;
-            if name.is_empty() || looks_like_embedded_instruction(name) {
+            // A mapped "." or "---" is a placeholder, not a business name.
+            if !name.chars().any(char::is_alphanumeric) || looks_like_embedded_instruction(name) {
                 return None;
             }
             let element_type = element
@@ -651,7 +861,11 @@ fn dedupe_discoveries(results: Vec<DiscoveryResult>, limit: usize) -> Vec<Discov
             seen.insert(key)
         })
         .collect::<Vec<_>>();
-    deduped.sort_by(|a, b| a.company_name.cmp(&b.company_name));
+    // Businesses with a website first: when the list is cut to the limit, the
+    // ones that can be researched are the ones worth keeping.
+    deduped.sort_by(|a, b| {
+        (a.website_url.is_none(), &a.company_name).cmp(&(b.website_url.is_none(), &b.company_name))
+    });
     deduped.truncate(limit);
     deduped
 }
@@ -887,6 +1101,9 @@ mod tests {
             rate_limited: None,
             requests,
             failures: failures.iter().map(|value| value.to_string()).collect(),
+            planned: requests,
+            unanswered: if results == 0 { requests } else { 0 },
+            attempts: Vec::new(),
         }
     }
 
@@ -917,15 +1134,148 @@ mod tests {
         assert!(problem.contains("has no businesses of this kind mapped"));
     }
 
+    /// Retries mean a search can fail several times and still be fully
+    /// answered. Only searches that never got an answer are a coverage gap.
     #[test]
-    fn a_working_lane_reports_no_problem_for_an_occasional_failure() {
+    fn a_lane_is_judged_by_unanswered_searches_not_by_retries() {
         assert!(outcome(12, 6, &[]).problem().is_none());
-        assert!(outcome(12, 6, &["overpass.private.coffee: timed out"])
-            .problem()
-            .is_none());
-        assert!(outcome(3, 4, &["a: timed out", "b: timed out"])
-            .problem()
-            .is_some());
+        let retried = outcome(12, 9, &["a: timed out", "b: timed out", "a: HTTP 504"]);
+        assert!(retried.problem().is_none());
+        let mut partial = outcome(12, 9, &["a: timed out", "b: timed out"]);
+        partial.planned = 4;
+        partial.unanswered = 1;
+        let problem = partial.problem().unwrap();
+        assert!(problem.starts_with("1 of 4 OpenStreetMap searches got no answer"));
+        assert!(problem.contains("Results are from the searches that succeeded"));
+    }
+
+    fn job(request: usize) -> Job {
+        Job {
+            request,
+            with_website: true,
+            tried: Vec::new(),
+        }
+    }
+
+    /// Measured from a home connection: Austin, Denver and Seattle each
+    /// planned one or two requests, sent them one at a time, and stopped after
+    /// a single retry. All three failed in both runs.
+    #[test]
+    fn a_small_search_goes_to_two_mirrors_at_once() {
+        let mut schedule = Schedule::new(1, 4);
+        let first = schedule.assign().unwrap();
+        let second = schedule.assign().unwrap();
+        assert_eq!((first.1.request, second.1.request), (0, 0));
+        assert_ne!(first.0, second.0);
+        assert!(schedule.assign().is_none());
+
+        let mut large = Schedule::new(6, 4);
+        let sent = std::iter::from_fn(|| large.assign())
+            .map(|(_, job)| job.request)
+            .collect::<Vec<_>>();
+        assert_eq!(sent, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_failed_search_is_retried_on_other_mirrors_until_one_answers() {
+        let mut schedule = Schedule::new(4, 4);
+        let (mirror, failed_job) = schedule.assign().unwrap();
+        assert_eq!(mirror, 0);
+        schedule.failed(0, failed_job, false);
+        // Mirror 0 is idle again but must not be handed the job it just failed.
+        let (mirror, next) = schedule.assign().unwrap();
+        assert_eq!((mirror, next.request), (0, 1));
+        schedule.failed(0, next, false);
+        // More than one retry: the old policy gave up after the second failure.
+        for expected_mirror in [0, 1, 2, 3] {
+            let (mirror, _) = schedule.assign().unwrap();
+            assert_eq!(mirror, expected_mirror);
+        }
+        assert_eq!(schedule.unanswered(4), 4);
+    }
+
+    #[test]
+    fn a_mirror_that_keeps_failing_is_dropped_and_a_success_clears_the_count() {
+        let mut schedule = Schedule::new(6, 2);
+        for _ in 0..OVERPASS_MIRROR_STRIKES - 1 {
+            let (mirror, job) = schedule.assign().unwrap();
+            assert_eq!(mirror, 0);
+            schedule.failed(0, job, false);
+        }
+        let (_, answered) = schedule.assign().unwrap();
+        assert!(schedule.answered(0, &answered, false));
+        assert!(schedule.healthy(0));
+        for _ in 0..OVERPASS_MIRROR_STRIKES {
+            let (mirror, job) = schedule.assign().unwrap();
+            assert_eq!(mirror, 0);
+            schedule.failed(0, job, false);
+        }
+        assert!(!schedule.healthy(0));
+        assert_eq!(schedule.assign().unwrap().0, 1);
+
+        let mut limited = Schedule::new(6, 2);
+        let (_, job) = limited.assign().unwrap();
+        limited.failed(0, job, true);
+        assert!(!limited.healthy(0));
+    }
+
+    #[test]
+    fn the_second_copy_of_an_answered_search_is_discarded() {
+        let mut schedule = Schedule::new(1, 4);
+        let (first_mirror, first) = schedule.assign().unwrap();
+        let (second_mirror, second) = schedule.assign().unwrap();
+        assert!(schedule.answered(first_mirror, &first, false));
+        assert!(!schedule.answered(second_mirror, &second, false));
+        assert!(schedule.assign().is_none());
+        assert_eq!(schedule.unanswered(1), 0);
+    }
+
+    /// Measured live: 39 of 49 HVAC firms in a sample had no website, so most
+    /// of the candidate budget went to businesses that could not be researched.
+    #[test]
+    fn businesses_with_a_website_are_asked_for_first() {
+        let first = overpass_query("[\"craft\"=\"hvac\"]", "1,2,3,4", 49, true);
+        assert!(first.contains("nwr[\"craft\"=\"hvac\"][\"website\"](1,2,3,4)"));
+        assert!(first.contains("nwr[\"craft\"=\"hvac\"][\"contact:website\"](1,2,3,4)"));
+        assert!(first.ends_with("out tags 49;"));
+        let rest = overpass_query("[\"craft\"=\"hvac\"]", "1,2,3,4", 49, false);
+        assert!(rest.contains("[!\"website\"][!\"contact:website\"](1,2,3,4)"));
+
+        let mut schedule = Schedule::new(6, 4);
+        let (mirror, first_pass) = schedule.assign().unwrap();
+        assert!(first_pass.with_website);
+        assert!(schedule.answered(mirror, &first_pass, true));
+        let queued = schedule.queue.back().unwrap();
+        assert_eq!(
+            (queued.request, queued.with_website),
+            (first_pass.request, false)
+        );
+        assert_eq!(job(0), first_pass);
+    }
+
+    #[test]
+    fn the_phase_runs_longer_only_while_nothing_has_been_found() {
+        let at = std::time::Duration::from_secs;
+        assert!(!overpass_phase_is_over(
+            at(OVERPASS_PHASE_SECONDS + 5),
+            false
+        ));
+        assert!(overpass_phase_is_over(at(OVERPASS_PHASE_SECONDS + 5), true));
+        assert!(overpass_phase_is_over(
+            at(OVERPASS_EMPTY_PHASE_SECONDS),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_placeholder_name_is_not_a_business() {
+        let payload = json!({ "elements": [
+            { "type": "node", "id": 1, "tags": { "name": "." } },
+            { "type": "node", "id": 2, "tags": { "name": "365 Mechanical" } }
+        ]});
+        let parsed = parse_overpass_elements(&payload, "hvac", &region());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].company_name, "365 Mechanical");
     }
 
     #[test]
@@ -1026,17 +1376,6 @@ mod tests {
         assert_eq!(overpass_request_budget(100, 100), 20);
         // Never plans more requests than there are region/category pairs.
         assert_eq!(overpass_request_budget(100, 5), 5);
-    }
-
-    #[test]
-    fn requests_are_spread_across_mirrors() {
-        let regions = regions::resolve("United States", 0);
-        let plan = plan_overpass_requests(&["plumber".to_string()], &regions, usize::MAX);
-        let endpoints = plan
-            .iter()
-            .map(|item| item.endpoint)
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(endpoints.len(), OVERPASS_ENDPOINTS.len());
     }
 
     #[test]

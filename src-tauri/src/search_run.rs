@@ -1046,6 +1046,7 @@ mod live_eval {
             brief.approved = true;
             let run = db::create_search_run(&state.connection().unwrap(), &brief).unwrap();
             let started = std::time::Instant::now();
+            adapters::take_overpass_trace();
             let outcome = execute_search_run(&state, &sink, &run.id).await;
             let elapsed = started.elapsed().as_secs();
             println!("\n=== {query} ({geography})");
@@ -1064,6 +1065,23 @@ mod live_eval {
             let run = db::get_search_run(&state.connection().unwrap(), &run.id).unwrap();
             for warning in &run.warnings {
                 println!("warning [{}]: {}", warning.source, warning.message);
+            }
+            // What each request to each map server did, so a slow server can
+            // be told from a refusing one.
+            let map_requests = adapters::take_overpass_trace();
+            for attempt in &map_requests {
+                println!(
+                    "map request {:<24} {:>5.1}s {} ({} businesses{})",
+                    attempt.host,
+                    attempt.seconds,
+                    attempt.outcome,
+                    attempt.businesses,
+                    if attempt.with_website {
+                        ", with website"
+                    } else {
+                        ""
+                    }
+                );
             }
             let researched = run
                 .accounts
@@ -1194,6 +1212,7 @@ mod live_eval {
                     .collect::<Vec<_>>(),
                 "error": outcome.err().map(|error| error.to_string()),
                 "warnings": run.warnings,
+                "mapRequests": map_requests,
                 "wallSeconds": elapsed,
                 "found": run.candidate_count,
                 "foundBySource": by_source,
