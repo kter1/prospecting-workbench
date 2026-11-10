@@ -475,8 +475,31 @@ pub fn audience_clause(query: &str) -> Option<&str> {
         .filter(|clause| !clause.is_empty())
 }
 
+/// The part of a selling description that describes the product: everything
+/// before the audience clause. `None` when the description has no audience
+/// clause to separate it from.
+fn product_clause(query: &str) -> Option<&str> {
+    let audience = audience_clause(query)?;
+    let start = audience.as_ptr() as usize - query.as_ptr() as usize;
+    // Drop the marker that introduced the audience ("to", "for", "aimed at").
+    let before = query[..start].trim_end();
+    let before = [" aimed at", " targeting", " serving", " for", " to"]
+        .iter()
+        .find_map(|marker| before.strip_suffix(marker))
+        .unwrap_or(before);
+    Some(before.trim()).filter(|clause| !clause.is_empty())
+}
+
 fn manual_search_proposal(query: &str, play: Option<&SalesPlay>) -> SearchBriefProposal {
-    let packs = signals::match_packs(query);
+    // Signal packs follow the product, as business categories follow the
+    // audience. Matched on the whole sentence, "IT support for accounting
+    // firms" also selected the bookkeeping pack, because the audience is
+    // named with a word that pack listens for, and the plan then looked for
+    // signs that an accounting firm needs an accountant.
+    let packs = product_clause(query)
+        .map(signals::match_packs)
+        .filter(|packs| !packs.is_empty())
+        .unwrap_or_else(|| signals::match_packs(query));
     let voice_related = packs.iter().any(|pack| pack.id == "voice");
     // Whole-word matching against the curated catalog, on the audience clause
     // when it names a catalog category, otherwise on the whole description.
@@ -1273,6 +1296,31 @@ fn play_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signals_follow_the_product_not_words_that_name_the_audience() {
+        let brief = interpret_search_brief(
+            "We sell managed IT support and cybersecurity to accounting firms",
+            None,
+            "Ohio",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        let rules = brief
+            .positive_signals
+            .iter()
+            .map(|rule| rule.id.as_str())
+            .collect::<Vec<_>>();
+        assert!(rules.contains(&"it_hiring"), "{rules:?}");
+        assert!(!rules.contains(&"invoicing"), "{rules:?}");
+        assert_eq!(
+            product_clause("I sell payroll software to restaurants"),
+            Some("I sell payroll software")
+        );
+        assert_eq!(product_clause("I need a literary agent for my novel"), None);
+    }
 
     /// Reference data is for audiences with no storefront. Offered for a
     /// mapped audience, it answered a search for coffee shops with grocery
