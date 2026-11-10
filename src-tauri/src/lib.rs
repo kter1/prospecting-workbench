@@ -1998,11 +1998,17 @@ mod command_policy_tests {
 /// Live yield evaluation against the real public sources.
 ///
 /// Ignored by default: it needs network access and takes minutes. Run it with
-/// `scripts/live-search-eval.sh`, before and after a change, and compare.
+/// `scripts/live-search-eval.sh`, before and after a change, and compare. It
+/// prints a readable summary and, when `LIVE_EVAL_REPORT` names a file, writes
+/// the same results there as JSON, including every quoted reason for the
+/// matches, so each one can be checked by hand against its source page.
 #[cfg(test)]
 mod live_eval {
     use super::*;
+    use serde_json::json;
 
+    /// One request per signal pack and lane, in different parts of the country,
+    /// so a result reflects the pipeline rather than one well-mapped city.
     const BRIEFS: &[(&str, &str)] = &[
         (
             "I sell payroll and shift scheduling software to restaurants with hourly staff",
@@ -2016,7 +2022,30 @@ mod live_eval {
             "I am a screenwriter with a pilot script looking for literary representation",
             "United States",
         ),
+        (
+            "I sell an after-hours phone answering service to plumbing companies",
+            "Denver, CO",
+        ),
+        (
+            "We sell point of sale and online ordering systems to coffee shops and bakeries",
+            "Seattle, WA",
+        ),
+        (
+            "We sell reputation management and local SEO services to HVAC contractors",
+            "Phoenix, AZ",
+        ),
+        (
+            "We sell managed IT support and cybersecurity to accounting firms",
+            "Ohio",
+        ),
+        (
+            "We sell fleet tracking and logistics software to moving companies",
+            "Florida",
+        ),
     ];
+
+    /// Near matches listed per request. Strong matches are always all listed.
+    const NEAR_MATCHES_REPORTED: usize = 10;
 
     #[tokio::test]
     #[ignore]
@@ -2035,6 +2064,7 @@ mod live_eval {
             }),
         };
         let sink: ProgressSink = Arc::new(|_| {});
+        let mut requests = Vec::new();
         for (query, geography) in BRIEFS {
             let mut brief = local_model::interpret_search_brief(query, None, geography, 10, None)
                 .await
@@ -2044,11 +2074,20 @@ mod live_eval {
             let started = std::time::Instant::now();
             let outcome = execute_search_run(&state, &sink, &run.id).await;
             let elapsed = started.elapsed().as_secs();
-            let run = db::get_search_run(&state.connection().unwrap(), &run.id).unwrap();
             println!("\n=== {query} ({geography})");
-            if let Err(error) = outcome {
+            if let Err(error) = &outcome {
                 println!("run error: {error}");
+                // As the app does: a run that stopped on an error is closed,
+                // or it would block the next request as still running.
+                db::finish_search_run(
+                    &state.connection().unwrap(),
+                    &run.id,
+                    "failed",
+                    Some(&error.to_string()),
+                )
+                .unwrap();
             }
+            let run = db::get_search_run(&state.connection().unwrap(), &run.id).unwrap();
             for warning in &run.warnings {
                 println!("warning [{}]: {}", warning.source, warning.message);
             }
@@ -2070,13 +2109,19 @@ mod live_eval {
                         .unwrap_or(false)
                 })
                 .count();
+            let with_website = run
+                .accounts
+                .iter()
+                .filter(|item| item.account.website_url.is_some())
+                .count();
             println!(
-                "wall {elapsed}s · found {} · researched {} · with page evidence {with_evidence} · strong {} · near {}",
+                "wall {elapsed}s · found {} · with website {with_website} · researched {} · with page evidence {with_evidence} · strong {} · near {}",
                 run.candidate_count,
                 researched.len(),
                 run.strong_count,
                 run.near_match_count
             );
+            let mut rules = Vec::new();
             for rule in &brief.positive_signals {
                 let hits = researched
                     .iter()
@@ -2091,6 +2136,11 @@ mod live_eval {
                     rule.id,
                     researched.len().max(1)
                 );
+                rules.push(json!({ "id": rule.id, "label": rule.label, "hits": hits }));
+            }
+            let mut by_source: HashMap<&str, usize> = HashMap::new();
+            for item in &run.accounts {
+                *by_source.entry(item.discovery_source.as_str()).or_default() += 1;
             }
             let mut ranked = run
                 .accounts
@@ -2098,31 +2148,99 @@ mod live_eval {
                 .filter(|item| item.result_tier != "excluded")
                 .collect::<Vec<_>>();
             ranked.sort_by_key(|item| item.rank.unwrap_or(i64::MAX));
-            for item in ranked.iter().take(5) {
-                println!(
-                    "  #{} {} [{}] score {} · {}",
-                    item.rank.unwrap_or_default(),
-                    item.account.name,
-                    item.result_tier,
-                    item.score.unwrap_or_default(),
-                    item.account.website_url.as_deref().unwrap_or("no website")
-                );
+            let mut matches = Vec::new();
+            let mut near_reported = 0;
+            for item in &ranked {
+                let strong = item.result_tier == "strong";
+                if !strong {
+                    if near_reported == NEAR_MATCHES_REPORTED {
+                        continue;
+                    }
+                    near_reported += 1;
+                }
                 let package =
                     db::get_package(&state.connection().unwrap(), &item.account.id).unwrap();
-                for feature in item
+                let signals = item
                     .matched_features
                     .iter()
                     .filter(|feature| feature.component == "signal")
-                {
-                    let quote = package
-                        .evidence
-                        .iter()
-                        .find(|evidence| feature.evidence_ids.contains(&evidence.id))
-                        .map(|evidence| evidence.excerpt.chars().take(140).collect::<String>())
-                        .unwrap_or_default();
-                    println!("      {}: \"{quote}\"", feature.label);
+                    .map(|feature| {
+                        let evidence = package
+                            .evidence
+                            .iter()
+                            .find(|evidence| feature.evidence_ids.contains(&evidence.id));
+                        json!({
+                            "label": feature.label,
+                            "quote": evidence
+                                .map(|evidence| evidence.excerpt.chars().take(240).collect::<String>()),
+                            "sourceUrl": evidence.map(|evidence| evidence.source_url.clone()),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if matches.len() < 5 {
+                    println!(
+                        "  #{} {} [{}] score {} · {}",
+                        item.rank.unwrap_or_default(),
+                        item.account.name,
+                        item.result_tier,
+                        item.score.unwrap_or_default(),
+                        item.account.website_url.as_deref().unwrap_or("no website")
+                    );
+                    for signal in &signals {
+                        println!(
+                            "      {}: \"{}\"",
+                            signal["label"].as_str().unwrap_or_default(),
+                            signal["quote"].as_str().unwrap_or_default()
+                        );
+                    }
                 }
+                matches.push(json!({
+                    "rank": item.rank,
+                    "name": item.account.name,
+                    "tier": item.result_tier,
+                    "score": item.score,
+                    "website": item.account.website_url,
+                    "location": item.account.location,
+                    "industry": item.account.industry,
+                    "discoverySource": item.discovery_source,
+                    "discoveryReason": item.discovery_reason,
+                    "rejectionReasons": item.rejection_reasons,
+                    "signals": signals,
+                }));
             }
+            requests.push(json!({
+                "query": query,
+                "geography": geography,
+                "segments": brief.segments.iter().map(|segment| &segment.label).collect::<Vec<_>>(),
+                "lanes": brief
+                    .discovery_lanes
+                    .iter()
+                    .filter(|lane| lane.mode == "automatic")
+                    .map(|lane| &lane.source)
+                    .collect::<Vec<_>>(),
+                "error": outcome.err().map(|error| error.to_string()),
+                "warnings": run.warnings,
+                "wallSeconds": elapsed,
+                "found": run.candidate_count,
+                "foundBySource": by_source,
+                "withWebsite": with_website,
+                "researched": researched.len(),
+                "withPageEvidence": with_evidence,
+                "strong": run.strong_count,
+                "near": run.near_match_count,
+                "rules": rules,
+                "matches": matches,
+            }));
+        }
+        if let Ok(path) = std::env::var("LIVE_EVAL_REPORT") {
+            let report = json!({
+                "generatedAt": db::now(),
+                "commit": std::env::var("GITHUB_SHA").ok(),
+                "resultLimit": 10,
+                "requests": requests,
+            });
+            std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+            println!("\nreport written to {path}");
         }
     }
 }
