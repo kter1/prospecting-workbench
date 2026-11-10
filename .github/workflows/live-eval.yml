@@ -1,14 +1,13 @@
 name: live evaluation
 
 # Runs the search pipeline against the real public sources and uploads the
-# report. Kept out of ci.yml so that CI stays deterministic. It runs when
-# asked, and when the evaluation itself changes in a pull request.
+# report. Kept out of ci.yml so that CI stays deterministic, and never run on
+# a push: it runs when dispatched by hand, or when a pull request is given the
+# "live-eval" label, so the public sources are only queried on purpose.
 on:
   workflow_dispatch:
   pull_request:
-    paths:
-      - .github/workflows/live-eval.yml
-      - scripts/live-search-eval.sh
+    types: [labeled]
 
 concurrency:
   group: live-eval
@@ -16,6 +15,7 @@ concurrency:
 
 jobs:
   evaluate:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'live-eval'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
