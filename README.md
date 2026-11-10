@@ -31,7 +31,8 @@ This project takes the opposite position: **the app may only state what it can c
 It is measured two ways, and both are published in [docs/evaluation.md](docs/evaluation.md), including the runs that went badly.
 
 - **On a labelled test set** that runs with every change, it qualifies the right companies and none of the wrong ones (precision 1.00) for four different products.
-- **On real companies**, the first end-to-end run found no strong matches across eight requests. That run exposed real faults in how candidates are discovered, which have since been fixed one at a time and re-measured. The evaluation page has the before and after.
+- **On real companies**, the first end-to-end run found no strong matches across eight requests, and listed nine near matches that were mostly the wrong kind of company or in the wrong state. That exposed five real faults in how candidates are discovered. After fixing them, the same eight requests list no wrong matches, and every source failure is reported with its cause.
+- **Still unmeasured:** how many real businesses the map source yields. The public map servers refused or timed out every request from the cloud machines the evaluation ran on. The evaluation page explains this and how to run it from an ordinary connection.
 
 ## Product decisions
 
