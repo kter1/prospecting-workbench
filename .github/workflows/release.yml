@@ -1,0 +1,66 @@
+name: release
+
+# Builds the macOS app. Pushing a tag such as v0.2.0 publishes it as a GitHub
+# Release with checksums and the SBOM. A manual run, or the "build-macos" label
+# on a pull request, builds the same files as a downloadable artifact only.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+jobs:
+  macos:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'build-macos'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.16.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.89.0
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build for Apple Silicon and Intel
+        run: pnpm tauri build --target universal-apple-darwin
+      - run: pnpm run generate:sbom
+      - name: Package the app with checksums
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          archive="Prospecting-Workbench-${version}-macos-universal.zip"
+          ditto -c -k --keepParent \
+            "src-tauri/target/universal-apple-darwin/release/bundle/macos/Prospecting Workbench.app" \
+            "artifacts/${archive}"
+          cd artifacts
+          shasum -a 256 "${archive}" sbom.spdx.json > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app
+          path: |
+            artifacts/*.zip
+            artifacts/sbom.spdx.json
+            artifacts/SHA256SUMS
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "Prospecting Workbench ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            artifacts/*.zip artifacts/sbom.spdx.json artifacts/SHA256SUMS

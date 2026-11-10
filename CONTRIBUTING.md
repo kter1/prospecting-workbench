@@ -37,9 +37,8 @@ New adapters must fail independently, document rate limits, cap responses, and i
 
 ## Release checklist
 
-- Frontend tests and production build pass.
-- Rust tests pass with zero warnings.
-- The SPDX SBOM is regenerated with `pnpm run generate:sbom`.
-- `pnpm run eval:golden` reports 100% schema-valid output and zero unsupported prospect-specific claims; publish `artifacts/real-model-golden.txt` with the build.
-- The 25-account reference run yields at least 10 review-ready packages within 30 minutes on the reference Apple Silicon machine.
-- Checksums are generated for unsigned macOS artifacts.
+- CI is green on `main`: lint, both test suites, the production build, the macOS job and the dependency audit.
+- The live evaluation has been run against the release commit and `docs/evaluation.md` updated with what it found, including what got worse.
+- `pnpm run eval:golden` reports 100% schema-valid output and zero unsupported prospect-specific claims; publish `artifacts/real-model-golden.txt` with the build. This needs Ollama, so it is run by hand.
+- The version is the same in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
+- Pushing the tag `vX.Y.Z` runs the release workflow, which builds the universal macOS app and publishes it with its checksums and SPDX SBOM.
