@@ -8,7 +8,7 @@ Everything runs on your machine. There is no account, server, telemetry, paid da
 
 ![A qualified prospect with its fit score, matched signals and contact route](docs/screenshots/prospect.png)
 
-_Screenshots show the bundled evaluation corpus. The restaurants are fictional; every score, signal and quote is the application's own output for their pages._
+*Screenshots show the bundled evaluation corpus. The restaurants are fictional; every score, signal and quote is the application's own output for their pages.*
 
 ## Design constraints
 
@@ -16,7 +16,7 @@ The obvious way to build this is to wrap a paid contact database and a chat mode
 
 The rule I worked to instead was that the application may only assert what it can cite, and must say so plainly when it finds nothing. Most of the design follows from that.
 
-Scoring lives in Rust rather than in the model. A model asked to produce a number can be argued into producing any number, so the weights are fixed at 35/30/20/15 and can be audited. The local model may suggest _rules_ while you plan, before any company has been seen; it never sees a candidate's pages during qualification, and never sets a score.
+Scoring lives in Rust rather than in the model. A model asked to produce a number can be argued into producing any number, so the weights are fixed at 35/30/20/15 and can be audited. The local model may suggest *rules* while you plan, before any company has been seen; it never sees a candidate's pages during qualification, and never sets a score.
 
 The model writes, but it does not assert. A second pass checks each drafted claim against evidence IDs, removes sentences it cannot support, and refuses a draft entirely if nothing cited survives.
 
@@ -30,7 +30,7 @@ Sources have to be free and rule-abiding. OpenStreetMap and Wikidata both publis
 
 **Compiling a plan.** A deterministic compiler turns your description into target segments, qualification signals, geography and named discovery lanes. It runs offline and returns immediately, and it lists the assumptions it made so you can correct them. Nothing touches the network until you approve the plan.
 
-Signals come from the product you describe, not from a fixed list. Curated packs cover payroll and scheduling, point of sale and ordering, marketing, ecommerce, IT and security, compliance, finance, recruiting, benefits, logistics, representation, and phone intake. Each pack lists what a _customer's_ site would show if they needed that product: "now hiring servers" and "weekly pay" for payroll, "patient portal" and "insurance plans" for HIPAA compliance. If Ollama is running, the local model then suggests a few more. Every signal's keywords can be edited, a signal can be marked required, and signals can be added or removed before the search starts. When you describe what you sell ("payroll software _to restaurants_"), only the audience clause chooses the business type, so the product's own words do not target your competitors.
+Signals come from the product you describe, not from a fixed list. Curated packs cover payroll and scheduling, point of sale and ordering, marketing, ecommerce, IT and security, compliance, finance, recruiting, benefits, logistics, representation, and phone intake. Each pack lists what a *customer's* site would show if they needed that product: "now hiring servers" and "weekly pay" for payroll, "patient portal" and "insurance plans" for HIPAA compliance. If Ollama is running, the local model then suggests a few more. Every signal's keywords can be edited, a signal can be marked required, and signals can be added or removed before the search starts. When you describe what you sell ("payroll software *to restaurants*"), only the audience clause chooses the business type, so the product's own words do not target your competitors.
 
 ![A search plan for payroll software, with editable signals drawn from the payroll pack](docs/screenshots/plan.png)
 
@@ -48,17 +48,17 @@ After a run, signals that matched almost every candidate, or none, are flagged. 
 
 ## Implementation notes
 
-_Untrusted input._ [`safety.rs`](src-tauri/src/safety.rs) enforces scheme, port, credential and private-address policy, and revalidates on every redirect hop. Content type and response size are capped. Injection markers are stripped from page text before it reaches the model.
+*Untrusted input.* [`safety.rs`](src-tauri/src/safety.rs) enforces scheme, port, credential and private-address policy, and revalidates on every redirect hop. Content type and response size are capped. Injection markers are stripped from page text before it reaches the model.
 
-_Source query safety._ Generated text never becomes a source query. Overpass filters are `&'static str` literals in [`catalog.rs`](src-tauri/src/catalog.rs). The SPARQL in [`wikidata.rs`](src-tauri/src/wikidata.rs) is a fixed template whose only variable is an entity id validated against `^Q[1-9][0-9]*$`. The local model contributes plain English type names, which are resolved through Wikidata's own search API before anything reaches a query.
+*Source query safety.* Generated text never becomes a source query. Overpass filters are `&'static str` literals in [`catalog.rs`](src-tauri/src/catalog.rs). The SPARQL in [`wikidata.rs`](src-tauri/src/wikidata.rs) is a fixed template whose only variable is an entity id validated against `^Q[1-9][0-9]*$`. The local model contributes plain English type names, which are resolved through Wikidata's own search API before anything reaches a query.
 
-_Evidence provenance._ A mapped business with no address tags records its location as the bounded region the query proved it was in, labelled as established by the search area rather than by a published address. Facts that were proven stay distinguishable from facts that were inferred.
+*Evidence provenance.* A mapped business with no address tags records its location as the bounded region the query proved it was in, labelled as established by the search area rather than by a published address. Facts that were proven stay distinguishable from facts that were inferred.
 
-_Failure reporting._ A search stopped by its time budget reports how many candidates went unresearched instead of attributing the shortfall to its own scoring band. Rate-limited sources fall back to cache, with the cache age shown.
+*Failure reporting.* A search stopped by its time budget reports how many candidates went unresearched instead of attributing the shortfall to its own scoring band. Rate-limited sources fall back to cache, with the cache age shown.
 
-_Testing._ Parser fixtures cover malformed, duplicate and injection-bearing payloads for every public source. Several tests encode measured behaviour of the live services, so a regression fails by name rather than vaguely.
+*Testing.* Parser fixtures cover malformed, duplicate and injection-bearing payloads for every public source. Several tests encode measured behaviour of the live services, so a regression fails by name rather than vaguely.
 
-_Relevance evaluation._ [`eval_fixtures.rs`](src-tauri/src/eval_fixtures.rs) runs four requests (payroll for restaurants, HIPAA compliance for dentists, a screenwriter seeking an agent, and voice intake for plumbers) against a hand-labelled set of realistic company pages through the real planner, extraction and scoring. A floor test holds precision at 1.00 and recall at 0.66 or better. Each corpus includes near-misses that fooled earlier versions, such as "avocado toast", "we are not hiring" and "homeowners". These pages were written alongside the rules, so they measure the mechanism rather than real-world yield. `scripts/live-search-eval.sh` runs the full pipeline against the live sources and reports yield, rule hit rates and quoted reasons for the top matches.
+*Relevance evaluation.* [`eval_fixtures.rs`](src-tauri/src/eval_fixtures.rs) runs four requests (payroll for restaurants, HIPAA compliance for dentists, a screenwriter seeking an agent, and voice intake for plumbers) against a hand-labelled set of realistic company pages through the real planner, extraction and scoring. A floor test holds precision at 1.00 and recall at 0.66 or better. Each corpus includes near-misses that fooled earlier versions, such as "avocado toast", "we are not hiring" and "homeowners". These pages were written alongside the rules, so they measure the mechanism rather than real-world yield. `scripts/live-search-eval.sh` runs the full pipeline against the live sources and reports yield, rule hit rates and quoted reasons for the top matches.
 
 ## Architecture
 
