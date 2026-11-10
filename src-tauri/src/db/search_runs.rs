@@ -1,0 +1,732 @@
+//! Search briefs and runs: candidates, progress, ranking and signal health.
+
+use super::*;
+
+pub fn save_search_brief(connection: &Connection, brief: &SearchBrief) -> AppResult<()> {
+    if brief.query.trim().len() < 12 {
+        return Err(AppError::Message(
+            "Describe the product and desired customer in at least twelve characters.".into(),
+        ));
+    }
+    if !(1..=50).contains(&brief.result_limit)
+        || !(1..=100).contains(&brief.qualification_threshold)
+        || !(0..=20).contains(&brief.quality_band)
+    {
+        return Err(AppError::Message(
+            "Search result limit or qualification threshold is outside the supported range.".into(),
+        ));
+    }
+    connection.execute(
+        "INSERT INTO search_briefs(id,query,json,approved,created_at) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(id) DO UPDATE SET query=excluded.query,json=excluded.json,approved=excluded.approved",
+        params![
+            brief.id,
+            brief.query,
+            serde_json::to_string(brief)?,
+            brief.approved,
+            brief.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_search_brief(connection: &Connection, brief_id: &str) -> AppResult<SearchBrief> {
+    let json: Option<String> = connection
+        .query_row(
+            "SELECT json FROM search_briefs WHERE id=?1",
+            params![brief_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    json.map(|value| serde_json::from_str(&value).map_err(AppError::from))
+        .transpose()?
+        .ok_or_else(|| AppError::Message("Search brief not found.".into()))
+}
+
+pub fn list_search_briefs(connection: &Connection) -> AppResult<Vec<SearchBrief>> {
+    let mut statement = connection.prepare("SELECT json FROM search_briefs ORDER BY created_at")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.map(|row| {
+        let json = row?;
+        serde_json::from_str(&json).map_err(AppError::from)
+    })
+    .collect()
+}
+
+pub fn list_source_identities(connection: &Connection) -> AppResult<Vec<SourceIdentity>> {
+    let mut statement = connection.prepare(
+        "SELECT id,account_id,source_name,source_external_id,source_record_url,identity_confidence,created_at FROM source_identities ORDER BY created_at",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(SourceIdentity {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            source_name: row.get(2)?,
+            source_external_id: row.get(3)?,
+            source_record_url: row.get(4)?,
+            identity_confidence: row.get(5)?,
+            created_at: row.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub fn create_search_run(connection: &Connection, brief: &SearchBrief) -> AppResult<SearchRun> {
+    if !brief.approved {
+        return Err(AppError::Message(
+            "Approve the interpreted search plan before discovery begins.".into(),
+        ));
+    }
+    if let Some(active_id) = connection
+        .query_row(
+            "SELECT id FROM search_runs WHERE status='running' ORDER BY started_at DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Err(AppError::Message(format!(
+            "SEARCH_CONFLICT:{active_id}:Another automatic search is already running."
+        )));
+    }
+    save_search_brief(connection, brief)?;
+    let id = Uuid::new_v4().to_string();
+    let profile_json = load_offer_profile(connection)?
+        .map(|profile| serde_json::to_string(&profile))
+        .transpose()?;
+    connection.execute(
+        "INSERT INTO search_runs(id,brief_id,query,status,result_limit,offer_profile_json,model_tag,model_digest,prompt_version,source_versions_json,started_at)
+         VALUES(?1,?2,?3,'running',?4,?5,?6,?7,?8,'{\"contracts\":3}',?9)",
+        params![
+            id,
+            brief.id,
+            brief.query,
+            brief.result_limit,
+            profile_json,
+            brief.model_tag.as_deref().unwrap_or("manual-rules:v1"),
+            brief.model_digest.as_deref(),
+            brief.prompt_version.as_str(),
+            now()
+        ],
+    )?;
+    get_search_run(connection, &id)
+}
+
+pub fn list_search_runs(connection: &Connection) -> AppResult<Vec<SearchRunSummary>> {
+    let mut statement = connection.prepare(
+        "SELECT r.id,r.query,r.status,r.progress_completed,r.progress_total,r.progress_percent,r.progress_stage,
+                SUM(CASE WHEN a.state='qualified' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN a.state='needs_review' THEN 1 ELSE 0 END),r.strong_count,r.started_at
+         FROM search_runs r LEFT JOIN search_run_accounts a ON a.search_run_id=r.id
+         GROUP BY r.id ORDER BY r.started_at DESC LIMIT 30",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(SearchRunSummary {
+            id: row.get(0)?,
+            query: row.get(1)?,
+            status: row.get(2)?,
+            progress_completed: row.get(3)?,
+            progress_total: row.get(4)?,
+            progress_percent: row.get(5)?,
+            progress_stage: row.get(6)?,
+            qualified_count: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+            review_count: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+            strong_count: row.get(9)?,
+            started_at: row.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub fn running_search_run_ids(connection: &Connection) -> AppResult<Vec<String>> {
+    let mut statement = connection
+        .prepare("SELECT id FROM search_runs WHERE status='running' ORDER BY started_at")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The brief of the most recent search that discovered this account.
+pub fn latest_brief_for_account(
+    connection: &Connection,
+    account_id: &str,
+) -> AppResult<Option<SearchBrief>> {
+    let brief_id: Option<String> = connection
+        .query_row(
+            "SELECT r.brief_id FROM search_run_accounts a JOIN search_runs r ON r.id=a.search_run_id
+             WHERE a.account_id=?1 AND r.brief_id IS NOT NULL ORDER BY r.started_at DESC LIMIT 1",
+            params![account_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    brief_id
+        .map(|id| get_search_brief(connection, &id))
+        .transpose()
+}
+
+pub fn get_search_run(connection: &Connection, run_id: &str) -> AppResult<SearchRun> {
+    let base: Option<SearchRunDbRow> = connection
+        .query_row(
+            "SELECT id,query,brief_id,status,progress_completed,progress_total,progress_percent,progress_stage,result_limit,candidate_count,researched_count,strong_count,near_match_count,warnings_json,started_at,completed_at,last_error FROM search_runs WHERE id=?1",
+            params![run_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?,row.get(13)?,row.get(14)?,row.get(15)?,row.get(16)?)),
+        )
+        .optional()?;
+    let (
+        id,
+        query,
+        brief_id,
+        status,
+        progress_completed,
+        progress_total,
+        progress_percent,
+        progress_stage,
+        result_limit,
+        candidate_count,
+        researched_count,
+        strong_count,
+        near_match_count,
+        warnings_json,
+        started_at,
+        completed_at,
+        last_error,
+    ) = base.ok_or_else(|| AppError::Message("Search run not found.".into()))?;
+    let mut statement = connection.prepare(
+        "SELECT a.id,a.name,a.domain,a.website_url,a.industry,a.employee_band,a.location,a.status,a.score,a.score_label,a.researched_at,a.created_at,a.saved_at,a.favorited_at,a.trashed_at,
+                ra.state,ra.discovery_source,ra.discovery_reason,ra.score,ra.evidence_confidence,ra.rejection_reasons_json,ra.matched_features_json,ra.assessment_json,ra.rank,ra.result_tier
+         FROM search_run_accounts ra JOIN accounts a ON a.id=ra.account_id WHERE ra.search_run_id=?1
+         ORDER BY CASE ra.result_tier WHEN 'strong' THEN 0 WHEN 'near_match' THEN 1 ELSE 2 END,COALESCE(ra.rank,9999),COALESCE(ra.score,-1) DESC,ra.created_at",
+    )?;
+    let rows = statement.query_map(params![run_id], |row| {
+        let account = account_from_row(row)?;
+        Ok((
+            account,
+            row.get::<_, String>(15)?,
+            row.get::<_, String>(16)?,
+            row.get::<_, String>(17)?,
+            row.get::<_, Option<i64>>(18)?,
+            row.get::<_, String>(19)?,
+            row.get::<_, String>(20)?,
+            row.get::<_, String>(21)?,
+            row.get::<_, Option<String>>(22)?,
+            row.get::<_, Option<i64>>(23)?,
+            row.get::<_, String>(24)?,
+        ))
+    })?;
+    let accounts = rows
+        .map(|result| {
+            let (
+                account,
+                state,
+                discovery_source,
+                discovery_reason,
+                score,
+                evidence_confidence,
+                rejection_json,
+                features_json,
+                assessment_json,
+                rank,
+                result_tier,
+            ) = result?;
+            Ok(SearchRunAccount {
+                account,
+                state,
+                discovery_source,
+                discovery_reason,
+                score,
+                evidence_confidence,
+                rejection_reasons: serde_json::from_str(&rejection_json).unwrap_or_default(),
+                matched_features: serde_json::from_str(&features_json).unwrap_or_default(),
+                assessment: assessment_json.and_then(|json| serde_json::from_str(&json).ok()),
+                rank,
+                result_tier,
+            })
+        })
+        .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+    let rule_health = brief_id
+        .as_deref()
+        .and_then(|id| get_search_brief(connection, id).ok())
+        .map(|brief| rule_hit_rates(&brief.positive_signals, &accounts))
+        .unwrap_or_default();
+    Ok(SearchRun {
+        id,
+        query,
+        brief_id: brief_id.unwrap_or_default(),
+        status,
+        progress_completed,
+        progress_total,
+        progress_percent,
+        progress_stage,
+        result_limit,
+        candidate_count,
+        researched_count,
+        strong_count,
+        near_match_count,
+        warnings: serde_json::from_str(&warnings_json).unwrap_or_default(),
+        started_at,
+        completed_at,
+        last_error,
+        rule_health,
+        accounts,
+    })
+}
+
+pub fn set_search_run_reuse(connection: &Connection, run_id: &str, source: &str) -> AppResult<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM search_runs WHERE id=?1)",
+        params![source],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::Message(
+            "The search to re-score no longer exists.".into(),
+        ));
+    }
+    connection.execute(
+        "UPDATE search_runs SET reuse_from=?2 WHERE id=?1",
+        params![run_id, source],
+    )?;
+    Ok(())
+}
+
+pub fn search_run_reuse_source(connection: &Connection, run_id: &str) -> AppResult<Option<String>> {
+    Ok(connection
+        .query_row(
+            "SELECT reuse_from FROM search_runs WHERE id=?1",
+            params![run_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Copy an earlier run's candidates into a new run, best first, for
+/// re-scoring under edited rules. Returns their account ids in that order.
+pub fn copy_search_candidates(
+    connection: &Connection,
+    from_run: &str,
+    to_run: &str,
+) -> AppResult<Vec<String>> {
+    let timestamp = now();
+    connection.execute(
+        "INSERT OR IGNORE INTO search_run_accounts(search_run_id,account_id,state,discovery_source,discovery_reason,created_at,updated_at,result_tier)
+         SELECT ?2,account_id,'screening',discovery_source,discovery_reason,?3,?3,'excluded'
+         FROM search_run_accounts WHERE search_run_id=?1",
+        params![from_run, to_run, timestamp],
+    )?;
+    let mut statement = connection.prepare(
+        "SELECT account_id FROM search_run_accounts WHERE search_run_id=?1
+         ORDER BY COALESCE(rank,9999),COALESCE(score,-1) DESC,created_at",
+    )?;
+    let ids = statement
+        .query_map(params![from_run], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// How often each rule fired across a run's assessed candidates.
+///
+/// A rule that fires on nearly everyone cannot tell candidates apart, and one
+/// that never fires is probably worded differently from how sites write. Both
+/// are worth telling the user before they trust the ranking.
+pub fn rule_hit_rates(
+    rules: &[QualificationRule],
+    accounts: &[SearchRunAccount],
+) -> Vec<RuleHitRate> {
+    let assessed = accounts
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.state.as_str(),
+                "qualified" | "needs_review" | "rejected"
+            )
+        })
+        .collect::<Vec<_>>();
+    rules
+        .iter()
+        .map(|rule| {
+            let hits = assessed
+                .iter()
+                .filter(|item| {
+                    item.matched_features
+                        .iter()
+                        .any(|feature| feature.rule_id == rule.id)
+                })
+                .count() as i64;
+            let total = assessed.len() as i64;
+            let verdict = if total < 5 {
+                "too_few"
+            } else if hits == 0 {
+                "never_found"
+            } else if hits * 10 > total * 8 {
+                "not_discriminating"
+            } else {
+                "ok"
+            };
+            RuleHitRate {
+                rule_id: rule.id.clone(),
+                label: rule.label.clone(),
+                hits,
+                assessed: total,
+                verdict: verdict.into(),
+            }
+        })
+        .collect()
+}
+
+/// Counters and status for a run, without touching `search_run_accounts`.
+///
+/// This is the read behind every progress tick, so it must stay O(1) in the
+/// size of the candidate pool.
+pub fn get_search_run_progress(
+    connection: &Connection,
+    run_id: &str,
+) -> AppResult<SearchRunProgress> {
+    connection
+        .query_row(
+            "SELECT id,status,progress_completed,progress_total,progress_percent,progress_stage,result_limit,candidate_count,researched_count,strong_count,near_match_count
+             FROM search_runs WHERE id=?1",
+            params![run_id],
+            |row| {
+                let status: String = row.get(1)?;
+                Ok(SearchRunProgress {
+                    id: row.get(0)?,
+                    finished: matches!(status.as_str(), "complete" | "failed" | "cancelled"),
+                    status,
+                    progress_completed: row.get(2)?,
+                    progress_total: row.get(3)?,
+                    progress_percent: row.get(4)?,
+                    progress_stage: row.get(5)?,
+                    result_limit: row.get(6)?,
+                    candidate_count: row.get(7)?,
+                    researched_count: row.get(8)?,
+                    strong_count: row.get(9)?,
+                    near_match_count: row.get(10)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::Message("Search run not found.".into()))
+}
+
+pub fn set_search_run_progress(
+    connection: &Connection,
+    run_id: &str,
+    completed: i64,
+    total: i64,
+) -> AppResult<()> {
+    connection.execute(
+        "UPDATE search_runs SET progress_completed=?2,progress_total=?3 WHERE id=?1 AND status='running'",
+        params![run_id, completed, total],
+    )?;
+    Ok(())
+}
+
+pub fn set_search_run_stage(
+    connection: &Connection,
+    run_id: &str,
+    percent: i64,
+    stage: &str,
+) -> AppResult<()> {
+    connection.execute(
+        "UPDATE search_runs SET progress_percent=?2,progress_stage=?3 WHERE id=?1 AND status='running'",
+        params![
+            run_id,
+            percent.clamp(0, 99),
+            stage.chars().take(160).collect::<String>()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn finish_search_run(
+    connection: &Connection,
+    run_id: &str,
+    status: &str,
+    error: Option<&str>,
+) -> AppResult<()> {
+    if !matches!(status, "complete" | "failed" | "cancelled") {
+        return Err(AppError::Message(
+            "Invalid terminal search-run status.".into(),
+        ));
+    }
+    connection.execute(
+        "UPDATE search_runs SET status=?2,completed_at=?3,last_error=?4,
+         progress_percent=CASE WHEN ?2='complete' THEN 100 ELSE progress_percent END,
+         progress_stage=CASE WHEN ?2='complete' THEN 'Complete' WHEN ?2='failed' THEN 'Failed' ELSE progress_stage END
+         WHERE id=?1",
+        params![
+            run_id,
+            status,
+            now(),
+            error.map(|value| value.chars().take(500).collect::<String>())
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn cancel_search_run(connection: &Connection, run_id: &str) -> AppResult<SearchRun> {
+    connection.execute(
+        "UPDATE search_runs SET status='cancelled',completed_at=?2,progress_stage='Cancelled' WHERE id=?1 AND status='running'",
+        params![run_id, now()],
+    )?;
+    get_search_run(connection, run_id)
+}
+
+/// How many searches ran before this one.
+///
+/// Used to rotate which bounded regions a run samples first, so repeating a
+/// search explores new ground instead of re-reading one bounding box.
+pub fn search_rotation(connection: &Connection, run_id: &str) -> AppResult<usize> {
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM search_runs WHERE started_at < (SELECT started_at FROM search_runs WHERE id=?1)",
+        params![run_id],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as usize)
+}
+
+pub fn search_run_is_cancelled(connection: &Connection, run_id: &str) -> AppResult<bool> {
+    Ok(connection.query_row(
+        "SELECT status='cancelled' FROM search_runs WHERE id=?1",
+        params![run_id],
+        |row| row.get(0),
+    )?)
+}
+
+pub fn import_discovery_result(
+    connection: &mut Connection,
+    run_id: &str,
+    result: &DiscoveryResult,
+) -> AppResult<String> {
+    let transaction = connection.transaction()?;
+    let candidate_domain = result
+        .domain
+        .as_deref()
+        .and_then(normalize_domain)
+        .or_else(|| result.website_url.as_deref().and_then(normalize_domain));
+    let public_index = candidate_domain.as_deref().is_some_and(|domain| {
+        matches!(domain, "sec.gov" | "usaspending.gov" | "openstreetmap.org")
+    });
+    let domain = (!public_index).then_some(candidate_domain).flatten();
+    let company_website = result
+        .website_url
+        .as_deref()
+        .and_then(normalize_public_url)
+        .filter(|url| normalize_domain(url).is_some_and(|url_domain| Some(url_domain) == domain));
+    let source_name = result.source.trim();
+    let existing_by_source: Option<String> = transaction
+        .query_row(
+            "SELECT account_id FROM source_identities WHERE source_name=?1 AND source_record_url=?2",
+            params![source_name, result.source_url],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let existing_by_domain: Option<String> = domain
+        .as_ref()
+        .map(|value| {
+            transaction
+                .query_row(
+                    "SELECT id FROM accounts WHERE domain=?1",
+                    params![value],
+                    |row| row.get(0),
+                )
+                .optional()
+        })
+        .transpose()?
+        .flatten();
+    let existing_by_name: Option<String> = if domain.is_none() {
+        transaction
+            .query_row(
+                "SELECT id FROM accounts WHERE domain IS NULL AND name=?1 COLLATE NOCASE",
+                params![result.company_name],
+                |row| row.get(0),
+            )
+            .optional()?
+    } else {
+        None
+    };
+    let existing_id = existing_by_source
+        .or(existing_by_domain)
+        .or(existing_by_name);
+    let account_id = existing_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let timestamp = now();
+    if existing_id.is_some() {
+        transaction.execute(
+            "UPDATE accounts SET name=?2,domain=COALESCE(domain,?3),website_url=COALESCE(website_url,?4),location=COALESCE(location,?5),updated_at=?6 WHERE id=?1",
+            params![account_id,result.company_name,domain,company_website,result.location,timestamp],
+        )?;
+    } else {
+        transaction.execute(
+            "INSERT INTO accounts(id,name,domain,website_url,location,status,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'new',?6,?6)",
+            params![
+                account_id,
+                result.company_name,
+                domain,
+                company_website,
+                result.location,
+                timestamp
+            ],
+        )?;
+    }
+    transaction.execute(
+        "INSERT OR IGNORE INTO source_identities(id,account_id,source_name,source_external_id,source_record_url,identity_confidence,created_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![Uuid::new_v4().to_string(),account_id,source_name,result.source_external_id.as_ref().or(result.external_id.as_ref()),result.source_url,result.identity_confidence.as_deref().unwrap_or("medium"),timestamp],
+    )?;
+    let evidence_id = upsert_evidence(
+        &transaction,
+        &account_id,
+        &result.source_url,
+        &format!(
+            "{}_record",
+            source_name.to_ascii_lowercase().replace(' ', "_")
+        ),
+        &format!("{} discovery record", source_name),
+        &format!("{}: {}", result.company_name, result.reason),
+        result.identity_confidence.as_deref().unwrap_or("medium"),
+    )?;
+    if let Some(phone) = result.business_phone.as_deref() {
+        let _ = add_contact(
+            &transaction,
+            &account_id,
+            "company_main",
+            phone,
+            &evidence_id,
+            "medium",
+        );
+    }
+    transaction.execute(
+        "INSERT INTO search_run_accounts(search_run_id,account_id,state,discovery_source,discovery_reason,evidence_confidence,created_at,updated_at)
+         VALUES(?1,?2,'discovered',?3,?4,?5,?6,?6)
+         ON CONFLICT(search_run_id,account_id) DO UPDATE SET discovery_reason=excluded.discovery_reason,updated_at=excluded.updated_at",
+        params![run_id,account_id,source_name,result.reason,result.identity_confidence.as_deref().unwrap_or("medium"),timestamp],
+    )?;
+    transaction.commit()?;
+    Ok(account_id)
+}
+
+pub fn update_search_run_account(
+    connection: &Connection,
+    run_id: &str,
+    account_id: &str,
+    update: SearchRunAccountUpdate<'_>,
+) -> AppResult<()> {
+    let assessment_ok = i64::from(update.assessment.is_some_and(assessment_is_promotable));
+    connection.execute(
+        "UPDATE search_run_accounts SET state=?3,score=?4,evidence_confidence=?5,rejection_reasons_json=?6,matched_features_json=?7,assessment_json=?8,rank=?9,result_tier=?10,assessment_ok=?11,updated_at=?12
+         WHERE search_run_id=?1 AND account_id=?2",
+        params![run_id,account_id,update.state,update.score,update.confidence,serde_json::to_string(update.rejection_reasons)?,serde_json::to_string(update.features)?,update.assessment.map(serde_json::to_string).transpose()?,update.rank,update.result_tier,assessment_ok,now()],
+    )?;
+    Ok(())
+}
+
+pub fn set_search_run_counts(
+    connection: &Connection,
+    run_id: &str,
+    candidate_count: i64,
+    researched_count: i64,
+) -> AppResult<()> {
+    connection.execute(
+        "UPDATE search_runs SET candidate_count=?2,researched_count=?3 WHERE id=?1",
+        params![run_id, candidate_count, researched_count],
+    )?;
+    Ok(())
+}
+
+pub fn add_search_warning(
+    connection: &Connection,
+    run_id: &str,
+    warning: SourceWarning,
+) -> AppResult<()> {
+    let current: String = connection.query_row(
+        "SELECT warnings_json FROM search_runs WHERE id=?1",
+        params![run_id],
+        |row| row.get(0),
+    )?;
+    let mut warnings: Vec<SourceWarning> = serde_json::from_str(&current).unwrap_or_default();
+    warnings.push(warning);
+    connection.execute(
+        "UPDATE search_runs SET warnings_json=?2 WHERE id=?1",
+        params![run_id, serde_json::to_string(&warnings)?],
+    )?;
+    Ok(())
+}
+
+pub fn finalize_search_ranking(
+    connection: &Connection,
+    run_id: &str,
+    threshold: i64,
+    quality_band: i64,
+    result_limit: i64,
+) -> AppResult<(i64, i64)> {
+    // Reads only numeric and flag columns. This runs once per research batch
+    // over the entire pool, so parsing every candidate's assessment here made
+    // the total work quadratic in the candidate count.
+    let mut statement = connection.prepare(
+        "SELECT account_id,state,score,evidence_confidence,assessment_ok FROM search_run_accounts WHERE search_run_id=?1 ORDER BY COALESCE(score,-1) DESC,created_at",
+    )?;
+    let rows = statement.query_map(params![run_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)? != 0,
+        ))
+    })?;
+    let candidates = rows.collect::<Result<Vec<_>, _>>()?;
+    let eligible = candidates
+        .iter()
+        .filter(|(_, state, score, confidence, assessment_ok)| {
+            state == "qualified"
+                && score.is_some_and(|value| value >= threshold)
+                && matches!(confidence.as_str(), "medium" | "high")
+                && *assessment_ok
+        })
+        .map(|(account_id, _, _, _, _)| account_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    // The band is a window on the single best eligible score, never a
+    // candidate-to-candidate comparison. Chaining the comparison lets a long
+    // gentle slope qualify as one cluster, 95, 84, 73 would all promote under
+    // a 12-point band, a 22-point spread inside a "tight" tier. Strong Match
+    // means "within `quality_band` of the best result", and README documents
+    // that as a four-point span.
+    let best = candidates
+        .iter()
+        .filter(|(account_id, _, _, _, _)| eligible.contains(account_id))
+        .filter_map(|(_, _, score, _, _)| *score)
+        .max();
+    let mut rank = 0_i64;
+    let mut strong = 0_i64;
+    let mut near = 0_i64;
+    for (account_id, state, score, _, _) in candidates {
+        let tier = if eligible.contains(&account_id)
+            && state == "qualified"
+            && score.is_some_and(|value| value >= threshold)
+            && best.is_some_and(|top| top - score.unwrap_or_default() <= quality_band)
+            && strong < result_limit
+        {
+            strong += 1;
+            rank += 1;
+            "strong"
+        } else if matches!(state.as_str(), "qualified" | "needs_review") {
+            near += 1;
+            rank += 1;
+            "near_match"
+        } else {
+            "excluded"
+        };
+        connection.execute(
+            "UPDATE search_run_accounts SET result_tier=?3,rank=?4,updated_at=?5 WHERE search_run_id=?1 AND account_id=?2",
+            params![run_id, account_id, tier, (tier != "excluded").then_some(rank), now()],
+        )?;
+    }
+    connection.execute(
+        "UPDATE search_runs SET strong_count=?2,near_match_count=?3 WHERE id=?1",
+        params![run_id, strong, near],
+    )?;
+    Ok((strong, near))
+}

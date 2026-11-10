@@ -6,7 +6,7 @@ Prospecting Workbench accepts changes that preserve its free, local-first, evide
 
 1. Install Node.js 22+, pnpm 11+, Rust, and the Tauri prerequisites for macOS.
 2. Run `pnpm install`.
-3. Run `pnpm check` before opening a change.
+3. Run `pnpm check` before opening a change. It lints, runs both test suites and builds. `pnpm format` applies formatting.
 
 ## Non-negotiable product rules
 
@@ -18,9 +18,22 @@ Prospecting Workbench accepts changes that preserve its free, local-first, evide
 
 ## Architecture
 
-TypeScript contracts live in `src/types.ts`; their Rust equivalents live in `src-tauri/src/models.rs`. Schema changes must update both and include a migration. SQLite is accessed through one serialized writer. Crawling belongs in `safety.rs` and `research.rs`; source-specific discovery belongs in `adapters.rs`; scoring belongs in `qualification.rs`, and artifact verification in `local_model.rs`.
+TypeScript contracts live in `src/types.ts`; their Rust equivalents live in `src-tauri/src/models.rs`. A change to one must change the other.
 
-New adapters must fail independently, document rate limits, cap responses, and include recorded fixtures covering malformed, stale, duplicated, rate-limited, and injection-bearing data.
+The interface is split by screen: `src/views/` holds one file per view, `src/components/` the pieces they share, and `src/App.tsx` the state and wiring between them.
+
+The Rust core is split by responsibility:
+
+- `lib.rs`: application state, the HTTP clients and startup.
+- `commands.rs`: the commands the interface can invoke.
+- `search_run.rs`: a search from approved plan to ranked results.
+- `jobs.rs`: background research and drafting jobs.
+- `db/`: SQLite. One file per kind of record, all re-exported as `db::name`. Access goes through one serialized writer.
+- `safety.rs` and `research.rs`: fetching and crawling. `adapters.rs` and `wikidata.rs`: source-specific discovery. `qualification.rs`, `matcher.rs` and `signals.rs`: scoring. `local_model.rs`: the local model and draft verification.
+
+Schema changes are numbered migrations in `db/mod.rs`. Add a `Migration` with the next version and raise `SCHEMA_VERSION`; never edit a migration that has shipped. The version is stored in SQLite's `user_version`, each migration runs once, and a database from a newer build is refused.
+
+New adapters must fail independently, document rate limits, cap responses, and include recorded fixtures covering malformed, stale, duplicated, rate-limited, and injection-bearing data. A source that fails must say so: an empty result and a failed request are different things and are reported differently.
 
 ## Release checklist
 
