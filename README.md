@@ -6,7 +6,7 @@
 
 A desktop app that finds companies likely to need what you sell, and shows the evidence for every claim it makes about them. You describe your product in a sentence. It finds U.S. businesses that match, reads their public websites, and tells you which ones show real signs of need, with the exact line from their site that says so.
 
-It runs entirely on your own computer. There is no account, no subscription, no paid data vendor, and nothing is sent to a hosted AI service.
+It runs entirely on your own computer. There is no account, no subscription, no paid data vendor, and nothing is sent to a hosted service.
 
 ![Describing an offer, reviewing the search plan, running the search, and opening a qualified prospect](docs/screenshots/demo.gif)
 
@@ -14,7 +14,7 @@ _The recording uses the bundled evaluation companies, which are fictional. The p
 
 ## The problem
 
-Sales teams buy contact databases and point an AI writing tool at them. The result is outreach built on guesses: a contact who left two years ago, a "reason to reach out" the model invented, an email address inferred from a pattern. That wastes the seller's time, annoys the buyer, and in regulated industries creates real compliance exposure. Nobody can check the work, because nothing says where a claim came from.
+Sales teams buy contact databases and point an automated writing tool at them. The result is outreach built on guesses: a contact who left two years ago, a "reason to reach out" the model invented, an email address inferred from a pattern. That wastes the seller's time, annoys the buyer, and in regulated industries creates real compliance exposure. Nobody can check the work, because nothing says where a claim came from.
 
 This project takes the opposite position: **the app may only state what it can cite, and must say so plainly when it finds nothing.**
 
@@ -23,8 +23,8 @@ This project takes the opposite position: **the app may only state what it can c
 1. **Describe.** "I sell payroll software to restaurants with hourly staff." The app turns that into a search plan: who to look for, where, and which signs of need to check for on their websites (for payroll: "now hiring servers", "weekly pay", several locations).
 2. **Review.** You see and edit the whole plan before anything touches the network. Every assumption the app made is listed.
 3. **Search.** It discovers candidates from free public sources, then reads each company's own website, within the limits the site sets for automated readers.
-4. **Qualify.** Each company is scored by fixed rules, not by an AI. A company qualifies only on independent evidence: by default, two separate signs of need plus a way to contact the business. Each sign links to the sentence that supports it.
-5. **Draft.** If you ask, an AI model running on your machine drafts an email and call notes. A second pass deletes any sentence that does not cite stored evidence. The app never sends anything.
+4. **Qualify.** Each company is scored by fixed rules, not by a model. A company qualifies only on independent evidence: by default, two separate signs of need plus a way to contact the business. Each sign links to the sentence that supports it.
+5. **Draft.** If you ask, a model running on your machine drafts an email and call notes. A second pass deletes any sentence that does not cite stored evidence. The app never sends anything.
 
 ## Does it work?
 
@@ -48,7 +48,7 @@ It is measured two ways, and both are published in [docs/evaluation.md](docs/eva
 
 **Free and rule-abiding sources only.** OpenStreetMap and Wikidata publish usage policies, and the app follows them. It never scrapes search results or LinkedIn.
 
-**Websites are treated as untrusted.** A page can contain text written to manipulate an AI. Pages are stripped of hidden content, scanned for such instructions, and only ever quoted as data.
+**Websites are treated as untrusted.** A page can contain text written to manipulate the drafting model. Pages are stripped of hidden content, scanned for such instructions, and only ever quoted as data.
 
 ## Try it
 
