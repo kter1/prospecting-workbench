@@ -227,6 +227,21 @@ pub fn get_search_run(connection: &Connection, run_id: &str) -> AppResult<Search
                 rank,
                 result_tier,
             ) = result?;
+            let rejection_reasons = {
+                    let mut reasons: Vec<String> =
+                        serde_json::from_str(&rejection_json).unwrap_or_default();
+                    // Ranking demotes a qualified company that scores well
+                    // below the best one. That is decided after scoring, so
+                    // without this the listing gave no reason at all.
+                    if reasons.is_empty() && result_tier == "near_match" {
+                        reasons.push(if state == "qualified" {
+                            "Qualified, but scored further below the best match in this search than the quality band allows.".into()
+                        } else {
+                            "One or more checks could not be confirmed from public evidence.".into()
+                        });
+                    }
+                    reasons
+                };
             Ok(SearchRunAccount {
                 account,
                 state,
@@ -234,7 +249,7 @@ pub fn get_search_run(connection: &Connection, run_id: &str) -> AppResult<Search
                 discovery_reason,
                 score,
                 evidence_confidence,
-                rejection_reasons: serde_json::from_str(&rejection_json).unwrap_or_default(),
+                rejection_reasons,
                 matched_features: serde_json::from_str(&features_json).unwrap_or_default(),
                 assessment: assessment_json.and_then(|json| serde_json::from_str(&json).ok()),
                 rank,

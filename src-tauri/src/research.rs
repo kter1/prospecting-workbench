@@ -391,9 +391,13 @@ pub(crate) fn extract_facts(
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        let Some(index) = supporting
-            .iter()
-            .find(|index| !claimed.contains(*index))
+        // Of the lines no earlier rule claimed, quote one that reads as a
+        // sentence. A menu entry ("Testimonials ALL TESTIMONIALS") matches the
+        // same keyword and tells the reader nothing.
+        let unclaimed = || supporting.iter().filter(|index| !claimed.contains(*index));
+        let Some(index) = unclaimed()
+            .find(|index| Text::reads_as_sentence(lines[**index].0))
+            .or_else(|| unclaimed().next())
             .or(supporting.first())
             .copied()
         else {

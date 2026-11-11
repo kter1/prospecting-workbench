@@ -95,9 +95,9 @@ impl Text {
     /// Token span `[start, end)` of every place `phrase` occurs, ignoring
     /// negation.
     ///
-    /// A phrase in double quotes is compared on exact tokens, for the few
-    /// cases where the plural is the meaning: "locations" says there is more
-    /// than one, "location" does not.
+    /// A phrase in double quotes is compared on exact, adjacent tokens, for
+    /// the cases where the plural or the adjacency is the meaning: "locations"
+    /// says there is more than one, "location" does not.
     fn occurrences(&self, phrase: &str) -> Vec<(usize, usize)> {
         let trimmed = phrase.trim();
         let exact = trimmed.len() > 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
@@ -113,7 +113,14 @@ impl Text {
         let Some(first) = wanted.first() else {
             return Vec::new();
         };
-        let limit = wanted.len() + if wanted.len() > 1 { PHRASE_SLACK } else { 0 };
+        // A quoted phrase is exact in both senses: these tokens, side by side.
+        // With slack, "full time" matched "our drinks were full all the time".
+        let limit = wanted.len()
+            + if wanted.len() > 1 && !exact {
+                PHRASE_SLACK
+            } else {
+                0
+            };
         let mut found = Vec::new();
         for start in 0..haystack.len() {
             if &haystack[start] != first {
@@ -141,6 +148,44 @@ impl Text {
         self.raw[start.saturating_sub(NEGATION_REACH)..end]
             .iter()
             .any(|token| NEGATIONS.contains(&token.as_str()))
+    }
+
+    /// A cookie-consent or privacy-settings banner. These repeat on every
+    /// page and name regulations ("GDPR Cookie Settings") that say nothing
+    /// about the business. "Fresh cookies baked daily" is not one.
+    pub fn is_consent_banner(&self) -> bool {
+        const COMPANY: &[&str] = &[
+            "consent",
+            "settings",
+            "preferences",
+            "policy",
+            "gdpr",
+            "privacy",
+            "browser",
+            "browsing",
+            "accept",
+            "analytics",
+            "tracking",
+        ];
+        self.raw
+            .iter()
+            .any(|token| token == "cookie" || token == "cookies")
+            && self
+                .raw
+                .iter()
+                .any(|token| COMPANY.contains(&token.as_str()))
+    }
+
+    /// Reads as a sentence rather than a menu or heading: enough words, and
+    /// not mostly capitalised labels. Used to choose which matching line to
+    /// quote, never whether a line counts.
+    pub fn reads_as_sentence(original: &str) -> bool {
+        let words = original.split_whitespace().collect::<Vec<_>>();
+        let lowercase = words
+            .iter()
+            .filter(|word| word.chars().next().is_some_and(char::is_lowercase))
+            .count();
+        words.len() >= 7 && lowercase * 2 >= words.len()
     }
 
     /// The phrase occurs anywhere, negated or not. For identity questions such
@@ -213,6 +258,17 @@ mod tests {
         assert!(one.mentions("locations"));
         assert!(!one.mentions("\"locations\""));
         assert!(three.mentions("\"locations\""));
+    }
+
+    #[test]
+    fn menu_text_is_told_apart_from_a_sentence() {
+        assert!(!Text::reads_as_sentence("Testimonials ALL TESIMONIALS"));
+        assert!(!Text::reads_as_sentence(
+            "New Patient Form Financing & Insurance"
+        ));
+        assert!(Text::reads_as_sentence(
+            "We accept most insurance plans, and payment plans through Care Credit."
+        ));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::jobs::{create_job, execute_quick_research, fail_job};
 use crate::models::*;
 use crate::AppState;
 use crate::ProgressSink;
-use crate::{adapters, db, local_model, qualification, regions, wikidata};
+use crate::{adapters, db, local_model, photon, qualification, regions, wikidata};
 use std::time::Duration;
 
 async fn process_search_candidate(
@@ -358,18 +358,52 @@ async fn discover_candidates(
                                     },
                                 )?;
                             }
+                            // The map servers failed outright. The same
+                            // records can be read through different servers.
+                            let mut found = outcome.results;
+                            if found.is_empty() && !outcome.failures.is_empty() {
+                                let fallback = photon::discover(
+                                    &state.client,
+                                    &categories,
+                                    &brief.geography,
+                                    candidate_budget,
+                                    rotation,
+                                )
+                                .await;
+                                db::add_search_warning(
+                                    &*state.connection()?,
+                                    run_id,
+                                    SourceWarning {
+                                        source: "OpenStreetMap Overpass".into(),
+                                        message: if fallback.results.is_empty() {
+                                            format!(
+                                                "A second route to the same OpenStreetMap data (Photon and the OpenStreetMap API) was tried with {} lookups and also returned nothing.",
+                                                fallback.lookups
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} businesses were read through a second route to the same OpenStreetMap data (Photon and the OpenStreetMap API). It covers a smaller sample than the usual servers.",
+                                                fallback.results.len()
+                                            )
+                                        },
+                                        used_cached_results: false,
+                                        cache_age_hours: None,
+                                    },
+                                )?;
+                                found = fallback.results;
+                            }
                             // An empty answer is not cached: it is as likely a
                             // failed source as an empty area, and caching it
                             // would repeat the failure for a day.
-                            if !outcome.results.is_empty() {
+                            if !found.is_empty() {
                                 db::cache_discoveries(
                                     &*state.connection()?,
                                     &cache_key,
                                     "overpass",
-                                    &outcome.results,
+                                    &found,
                                 )?;
                             }
-                            Ok(outcome.results)
+                            Ok(found)
                         }
                         Err(error) => {
                             let message = error.to_string();
@@ -1046,6 +1080,7 @@ mod live_eval {
             brief.approved = true;
             let run = db::create_search_run(&state.connection().unwrap(), &brief).unwrap();
             let started = std::time::Instant::now();
+            adapters::take_overpass_trace();
             let outcome = execute_search_run(&state, &sink, &run.id).await;
             let elapsed = started.elapsed().as_secs();
             println!("\n=== {query} ({geography})");
@@ -1064,6 +1099,23 @@ mod live_eval {
             let run = db::get_search_run(&state.connection().unwrap(), &run.id).unwrap();
             for warning in &run.warnings {
                 println!("warning [{}]: {}", warning.source, warning.message);
+            }
+            // What each request to each map server did, so a slow server can
+            // be told from a refusing one.
+            let map_requests = adapters::take_overpass_trace();
+            for attempt in &map_requests {
+                println!(
+                    "map request {:<24} {:>5.1}s {} ({} businesses{})",
+                    attempt.host,
+                    attempt.seconds,
+                    attempt.outcome,
+                    attempt.businesses,
+                    if attempt.with_website {
+                        ", with website"
+                    } else {
+                        ""
+                    }
+                );
             }
             let researched = run
                 .accounts
@@ -1194,6 +1246,7 @@ mod live_eval {
                     .collect::<Vec<_>>(),
                 "error": outcome.err().map(|error| error.to_string()),
                 "warnings": run.warnings,
+                "mapRequests": map_requests,
                 "wallSeconds": elapsed,
                 "found": run.candidate_count,
                 "foundBySource": by_source,

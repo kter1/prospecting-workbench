@@ -38,7 +38,7 @@ pub const RULE_TEMPLATES: &[RuleTemplate] = &[
     RuleTemplate { id: "after_hours", label: "After-hours or emergency service", keywords: &["24/7", "24 hour", "after hours", "emergency service"], points: 55, component: "signal" },
     RuleTemplate { id: "call_first", label: "Phone-first customer intake", keywords: &["call now", "call us", "phone consultation", "speak with"], points: 35, component: "signal" },
     RuleTemplate { id: "appointment", label: "Appointment or consultation workflow", keywords: &["schedule an appointment", "book by phone", "consultation", "request service"], points: 35, component: "signal" },
-    RuleTemplate { id: "intake_hiring", label: "Intake, dispatch, or receptionist hiring", keywords: &["intake specialist", "dispatcher", "receptionist", "customer service representative"], points: 45, component: "signal" },
+    RuleTemplate { id: "intake_hiring", label: "Intake, dispatch, or receptionist hiring", keywords: &["hiring dispatcher", "hiring receptionist", "hiring intake specialist", "hiring customer service representative", "hiring call center"], points: 45, component: "signal" },
     RuleTemplate { id: "multiple_locations", label: "Multiple locations or service areas", keywords: &["\"locations\"", "service areas", "areas we serve"], points: 25, component: "icp" },
     // ---- Generic growth ----
     RuleTemplate { id: "hiring", label: "Relevant hiring activity", keywords: &["we are hiring", "open positions", "job openings"], points: 40, component: "signal" },
@@ -46,7 +46,7 @@ pub const RULE_TEMPLATES: &[RuleTemplate] = &[
     RuleTemplate { id: "recent_launch", label: "Recent product or service launch", keywords: &["launched", "introducing", "now offering"], points: 35, component: "signal" },
     // ---- Workforce ----
     RuleTemplate { id: "hourly_hiring", label: "Hiring hourly or front-line staff", keywords: &["now hiring", "we are hiring", "open positions", "job openings", "hiring servers", "hiring cooks", "hiring drivers", "hiring technicians", "apply online", "immediate openings"], points: PACK_RULE_POINTS, component: "signal" },
-    RuleTemplate { id: "shift_workforce", label: "Shift-based or hourly workforce", keywords: &["shifts", "hourly", "part time", "full time", "team members", "crew members", "weekly pay", "flexible scheduling", "tips"], points: PACK_RULE_POINTS, component: "signal" },
+    RuleTemplate { id: "shift_workforce", label: "Shift-based or hourly workforce", keywords: &["shifts", "hourly", "\"part time\"", "\"full time\"", "team members", "crew members", "weekly pay", "flexible scheduling", "tip pool"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "benefits_offered", label: "Offers employee benefits", keywords: &["health insurance", "dental insurance", "401k", "paid time off", "benefits package", "employee benefits"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "volume_hiring", label: "Hiring at volume", keywords: &["multiple positions", "hiring for all positions", "immediate openings", "hiring event", "career fair", "positions available"], points: PACK_RULE_POINTS, component: "signal" },
     // ---- Sales channels ----
@@ -62,18 +62,18 @@ pub const RULE_TEMPLATES: &[RuleTemplate] = &[
     RuleTemplate { id: "client_data_online", label: "Collects patient or client data online", keywords: &["patient portal", "client portal", "secure portal", "intake forms", "online forms", "new patient forms", "electronic health records", "electronic records", "upload documents", "pay your bill online"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "telehealth", label: "Remote or telehealth services", keywords: &["telehealth", "telemedicine", "virtual visits", "video consultations", "virtual consultation"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "insurance_billing", label: "Bills insurance", keywords: &["insurance plans", "accept insurance", "insurance accepted", "dental insurance", "medical insurance", "in network", "medicare", "medicaid"], points: PACK_RULE_POINTS, component: "signal" },
-    RuleTemplate { id: "admin_hiring", label: "Hiring office or compliance staff", keywords: &["front office", "office manager", "billing coordinator", "compliance officer", "front desk", "administrative assistant"], points: PACK_RULE_POINTS, component: "signal" },
+    RuleTemplate { id: "admin_hiring", label: "Hiring office or compliance staff", keywords: &["hiring office manager", "hiring front desk", "hiring front office", "hiring billing coordinator", "hiring compliance officer", "hiring administrative assistant"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "compliance_obligations", label: "Names a compliance obligation", keywords: &["hipaa", "pci", "soc 2", "cmmc", "gdpr", "regulatory compliance"], points: PACK_RULE_POINTS, component: "signal" },
     // ---- Technology and operations ----
-    RuleTemplate { id: "it_hiring", label: "Hiring IT staff", keywords: &["it manager", "systems administrator", "network administrator", "help desk", "it support specialist"], points: PACK_RULE_POINTS, component: "signal" },
-    RuleTemplate { id: "distributed_team", label: "Distributed or remote team", keywords: &["remote employees", "remote team", "hybrid", "\"offices\"", "work from home"], points: PACK_RULE_POINTS, component: "signal" },
+    RuleTemplate { id: "it_hiring", label: "Hiring IT staff", keywords: &["hiring it manager", "hiring systems administrator", "hiring network administrator", "hiring help desk", "hiring it support"], points: PACK_RULE_POINTS, component: "signal" },
+    RuleTemplate { id: "distributed_team", label: "Distributed or remote team", keywords: &["remote employees", "remote team", "hybrid work", "hybrid team", "work from home", "\"offices in\"", "multiple offices"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "invoicing", label: "Invoices customers or offers financing", keywords: &["pay your invoice", "invoices", "payment plans", "financing available", "net 30", "billing"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "fleet_operations", label: "Runs a vehicle fleet", keywords: &["fleet", "trucks", "vans", "service vehicles", "drivers"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "delivery_service", label: "Delivers or ships to customers", keywords: &["same day delivery", "we deliver", "local delivery", "shipping", "delivery area"], points: PACK_RULE_POINTS, component: "signal" },
-    RuleTemplate { id: "driver_hiring", label: "Hiring drivers", keywords: &["hiring drivers", "cdl", "driver positions", "delivery drivers"], points: PACK_RULE_POINTS, component: "signal" },
+    RuleTemplate { id: "driver_hiring", label: "Hiring drivers", keywords: &["hiring drivers", "cdl", "driver positions", "drivers wanted", "driver openings"], points: PACK_RULE_POINTS, component: "signal" },
     // ---- Representation (creators seeking agents) ----
-    RuleTemplate { id: "accepting_submissions", label: "Accepting submissions or queries", keywords: &["accepting submissions", "accepting query", "query letters", "submission guidelines", "submissions", "open to queries"], points: PACK_RULE_POINTS, component: "signal" },
-    RuleTemplate { id: "represents_creators", label: "Represents writers or creators", keywords: &["represent writers", "represents screenwriters", "screenwriters", "television writers", "authors", "literary clients", "literary department", "showrunners"], points: PACK_RULE_POINTS, component: "signal" },
+    RuleTemplate { id: "accepting_submissions", label: "Accepting submissions or queries", keywords: &["accepting submissions", "accepting queries", "query letters", "submission guidelines", "open to queries", "submit a query", "review submissions", "welcome submissions"], points: PACK_RULE_POINTS, component: "signal" },
+    RuleTemplate { id: "represents_creators", label: "Represents writers or creators", keywords: &["represent writers", "represent screenwriters", "represent authors", "represent playwrights", "television writers", "literary clients", "literary department", "showrunners"], points: PACK_RULE_POINTS, component: "signal" },
 ];
 
 pub fn template(id: &str) -> Option<&'static RuleTemplate> {
