@@ -1,6 +1,6 @@
 # Third-party notices
 
-Prospecting Workbench is Apache-2.0 licensed. It depends on open-source Rust and JavaScript packages whose exact versions are locked in `src-tauri/Cargo.lock` and `pnpm-lock.yaml`.
+Prospecting Workbench depends on open-source Rust and JavaScript packages whose exact versions are locked in `src-tauri/Cargo.lock` and `pnpm-lock.yaml`.
 
 Principal runtime components include Tauri, React, SQLite (bundled through rusqlite), reqwest, scraper, and their transitive dependencies. Local inference uses Ollama and the separately downloaded `qwen3.5:9b` model; their licenses remain their own. No paid prospecting data service or Apollo.io component is included.
 

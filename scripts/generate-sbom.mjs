@@ -60,8 +60,8 @@ const sbom = {
       versionInfo: rootPackage.version,
       downloadLocation: "NOASSERTION",
       filesAnalyzed: false,
-      licenseConcluded: "Apache-2.0",
-      licenseDeclared: "Apache-2.0"
+      licenseConcluded: rootPackage.license ?? "NONE",
+      licenseDeclared: rootPackage.license ?? "NONE"
     },
     ...[...packages.values()].sort(
       (a, b) => a.name.localeCompare(b.name) || a.versionInfo.localeCompare(b.versionInfo)

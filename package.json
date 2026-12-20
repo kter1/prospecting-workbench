@@ -3,7 +3,6 @@
   "version": "0.2.1",
   "private": true,
   "description": "A free, local-first, evidence-backed prospecting workbench.",
-  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -2,7 +2,6 @@
 
 [![ci](https://github.com/kter1/prospecting-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/kter1/prospecting-workbench/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/kter1/prospecting-workbench)](https://github.com/kter1/prospecting-workbench/releases/latest)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 A desktop app that finds companies likely to need what you sell, and shows the evidence for every claim it makes about them. You describe your product in a sentence. It finds U.S. businesses that match, reads their public websites, and tells you which ones show real signs of need, with the exact line from their site that says so.
 
@@ -82,5 +81,3 @@ The app does not send email, place calls, guess addresses, use paid databases or
 - [Architecture](docs/architecture.md): how the code is organized. Rust core, React interface, SQLite, local model through Ollama.
 - [Security](SECURITY.md): the threat model.
 - [Contributing](CONTRIBUTING.md): development conventions.
-
-Licensed under Apache-2.0.
