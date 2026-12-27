@@ -152,3 +152,75 @@ test copy uses an ad hoc signature and passed strict verification. It retains
 the development manifest version 0.2.1 and the original application ID.
 It has not been notarized or exercised end to end in the macOS GUI. Quit
 the older app before using it. Do not distribute this build as a release.
+
+## Follow-up on TV discovery and local drafting
+
+The annotated tag `rollback/before-discovery-qwen-69178b7` preserves the
+intelligence workspace just before this change. The search and draft changes
+require no new database migration. Use a separate checkout to inspect or
+build the earlier revision without discarding work.
+
+```sh
+git worktree add --detach ../prospector-before-discovery rollback/before-discovery-qwen-69178b7
+```
+
+The 2026-12-27 follow-up used the same live diagnostic searches in a
+disposable workspace. These were single runs, with no outreach or seller
+decisions.
+
+| Search | Found | Website | Page evidence | Strong | Near | Time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Open TV queries, US production companies | 9 | 9 | 9 | 1 | 3 | 32 s |
+| AI receptionist, Denver plumbers | 31 | 18 | 15 | 1 | 24 | 10 s |
+| AI receptionist, Phoenix HVAC | 50 | 22 | 15 | 2 | 39 | 10 s |
+
+Wikidata was unavailable. The [reviewed producer sites](tv-discovery.md)
+provided all nine TV candidates. [Zero Gravity Management](https://www.zerogravitymanagement.com/contact-us/)
+was the single verified query route. Its writer instructions called for a
+logline in the message body and no attachments. Recheck the policy before
+writing. The reviewed list is small and US-focused. Its yield cannot be
+extrapolated to the broader market.
+
+The local model now selects a source and writes short fields. The app
+inserts the citation and approved sender details. A separate review checks
+for unsupported assumptions. An early version missed invented location
+and revenue figures in the notes. The app now checks numeric tokens in
+generated suggestions against the source before model review. If either
+check fails, it withholds the draft. A human still needs to check the facts.
+
+The real `qwen3.5:9b` check passed three drafts on the same operations
+scenario. Writing and review took 18.2, 21.2 and 28.0 seconds respectively.
+The app rejected invented figures and the model rejected an invented event
+inside a question. The full check took 73 seconds including that extra
+review. These are measurements on this computer, with the local model
+already loaded. Cold starts and slower hardware may take longer.
+
+### Desktop test and recovery files
+
+At `28cab9e`, 201 Rust tests passed with four opt-in tests skipped by
+default, and all 58 frontend tests passed. The live searches and real-model
+checks ran separately. Biome, Clippy, formatting and the normal desktop
+build passed. The native test configuration omits the public network
+fetcher, so Rust warns about unused network code in that build.
+
+The isolated macOS app completed both project workflows with and without
+the local model. It used fictional websites in a temporary workspace and
+the normal React controls, Tauri commands and SQLite storage. The TV project
+required a separate logline and kept it in the body with a single question.
+The sales project preserved the notes and contact block after switching
+projects. No outreach was sent. See [the test commands](evaluation.md#local-macos-workflow-checks).
+
+The separate local build at `artifacts/Prospector Tested.app` uses the normal
+app identity and existing project storage. Quit the older app and export your
+projects before opening it. The arm64 debug build passed strict local signature
+verification with an ad hoc signature. It has no Apple notarization. The driver and fictional sites are restricted to the test bundle.
+
+The local `artifacts/prospector-tested.bundle` contains the development
+branch, main and both rollback tags. Verify and recover a separate code
+checkout with the following commands. Keep a separate backup of project data.
+
+```sh
+git bundle verify artifacts/prospector-tested.bundle
+git clone --branch codex/prospector-intelligence artifacts/prospector-tested.bundle ../prospector-tested-recovery
+git -C ../prospector-tested-recovery switch --detach rollback/before-discovery-qwen-69178b7
+```
