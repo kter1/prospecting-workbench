@@ -194,7 +194,17 @@ pub(crate) async fn start_search_run(
 }
 
 pub(crate) fn launch_search(app: AppHandle, background: AppState, run_id: String) {
+    // Project databases have independent running flags, but the public
+    // sources share one request budget. Queue manual work behind a live run.
+    static SEARCH_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     tauri::async_runtime::spawn(async move {
+        let _slot = SEARCH_SLOT.lock().await;
+        if !background
+            .connection()
+            .is_ok_and(|c| db::running_search_run_ids(&c).is_ok_and(|ids| ids.contains(&run_id)))
+        {
+            return;
+        }
         let sink = window_progress_sink(&app, &background);
         if let Err(error) = execute_search_run(&background, &sink, &run_id).await {
             if let Ok(c) = background.connection() {

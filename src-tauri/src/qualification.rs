@@ -555,6 +555,15 @@ fn signal_matches<'a>(
             // `incomplete` flag fires on any excerpt under 48 characters, which
             // silently discarded short but perfectly valid workflow evidence
             // such as "24/7 emergency service".
+            // A title and a body excerpt are separate statements. Combining
+            // "Emergency plumbing" and "Same day service" fabricated a match.
+            let quote;
+            let text = if has_synthetic_title(&item.source_kind) {
+                text
+            } else {
+                quote = Text::new(&item.excerpt);
+                &quote
+            };
             trusted_kind
                 && official(package, item)
                 && needles.iter().any(|needle| matches_keyword(text, needle))
@@ -575,7 +584,7 @@ fn matching_signal_evidence_ids(package: &ProspectPackage, keywords: &[String]) 
 ///
 /// The matcher already handles plurals, verb forms and a few words in between;
 /// this table covers genuine synonyms. A site saying "open 24 hours a day" or
-/// "call today" otherwise matches nothing, scores zero signal relevance and
+/// "call today to book" otherwise matches nothing, scores zero signal relevance and
 /// cannot qualify.
 fn keyword_variants(needle: &str) -> Vec<String> {
     let mut variants = vec![needle.to_string()];
@@ -593,13 +602,15 @@ fn keyword_variants(needle: &str) -> Vec<String> {
             "emergency service",
             "emergency services",
             "emergency repair",
-            "emergency call",
-            "same day service",
+            "emergency calls welcome",
+            "available for emergency calls",
         ],
         "call now" | "call us" => &[
             "call now",
             "call us",
-            "call today",
+            "call today to book",
+            "call today to schedule",
+            "call today for service",
             "give us a call",
             "call our office",
         ],
@@ -607,7 +618,7 @@ fn keyword_variants(needle: &str) -> Vec<String> {
             "phone consultation",
             "speak with",
             "talk to a",
-            "free consultation",
+            "free phone consultation",
         ],
         "schedule an appointment" | "appointment" => &[
             "schedule an appointment",
@@ -1412,6 +1423,9 @@ mod tests {
         };
         let mut package = package();
         for (rule, excerpt) in [
+            ("call_first", "These are the seven warnings that mean 'call today,' and the first steps to take."),
+            ("after_hours", "From a routine pumping to an emergency call in Roxborough Park."),
+            ("after_hours", "Same day service during normal business hours."),
             ("compliance_obligations", "Close GDPR Cookie Settings Privacy Overview"),
             (
                 "admin_hiring",
