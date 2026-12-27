@@ -61,6 +61,16 @@ pub struct OrganizationClass {
     pub description: String,
 }
 
+/// The curated class supplies candidate identities only. Each company must
+/// publish its own policy before it can qualify for a TV query.
+pub fn production_company_class() -> OrganizationClass {
+    OrganizationClass {
+        id: "Q10689397".into(),
+        label: "television production company".into(),
+        description: "Company that produces television programming".into(),
+    }
+}
+
 /// Entity ids are the only user-influenced part of the SPARQL template, so
 /// they are validated rather than trusted.
 fn is_entity_id(value: &str) -> bool {
@@ -381,7 +391,13 @@ async fn search_one(client: &Client, phrase: &str) -> AppResult<Vec<Organization
         ])
         .send()
         .await?;
-    let mut classes = parse_class_search(&limited_json(response, "Wikidata").await?);
+    let payload = limited_json(response, "Wikidata").await?;
+    if !payload["search"].is_array() {
+        return Err(AppError::Message(
+            "Wikidata returned no class search array.".into(),
+        ));
+    }
+    let mut classes = parse_class_search(&payload);
     classes.retain(|class| label_matches_phrase(&class.label, phrase));
     Ok(classes)
 }
@@ -396,14 +412,20 @@ pub async fn resolve_classes(
 ) -> AppResult<Vec<OrganizationClass>> {
     let mut resolved: Vec<OrganizationClass> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut failure = None;
     for phrase in phrases.iter().take(MAX_LOOKUPS) {
         let phrase = phrase.trim();
         if phrase.len() < 3 {
             continue;
         }
         // One unusable phrase must not abandon the remaining candidates.
-        let Ok(found) = search_one(client, phrase).await else {
-            continue;
+        let found = match search_one(client, phrase).await {
+            Ok(found) => found,
+            Err(error) if error.to_string().starts_with("RATE_LIMIT:") => return Err(error),
+            Err(error) => {
+                failure = Some(error);
+                continue;
+            }
         };
         for class in found {
             if seen.insert(class.id.clone()) {
@@ -415,6 +437,11 @@ pub async fn resolve_classes(
         }
     }
     resolved.truncate(MAX_CLASSES);
+    if resolved.is_empty() {
+        if let Some(error) = failure {
+            return Err(error);
+        }
+    }
     Ok(resolved)
 }
 
@@ -470,7 +497,8 @@ async fn fetch_instances(
     let rows = payload
         .pointer("/results/bindings")
         .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+        .ok_or_else(|| AppError::Message("Wikidata did not return a results array.".into()))?
+        .len();
     if let Some(scope) = scope {
         if results.is_empty() && rows > 0 {
             return Err(AppError::Message(format!(
@@ -511,6 +539,9 @@ pub async fn discover_instances(
             Some(state) => {
                 match instances_of(client, class, remaining, offset, Some(state)).await {
                     Ok(found) => Ok(found),
+                    Err(error) if error.to_string().starts_with("RATE_LIMIT:") => {
+                        return Err(error)
+                    }
                     Err(error) => {
                         warning = Some(format!(
                         "Wikidata could not be filtered to {} for \"{}\" ({}), so organizations from the whole United States were collected and checked against the geography afterwards.",
@@ -532,13 +563,24 @@ pub async fn discover_instances(
                     }
                 }
             }
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                let throttled = error.to_string().starts_with("RATE_LIMIT:");
+                last_error = Some(error);
+                if throttled {
+                    break;
+                }
+            }
         }
     }
-    // Only surface a failure when every class failed; a partial answer is
-    // still a useful answer.
     match (results.is_empty(), last_error) {
         (true, Some(error)) => Err(error),
+        (false, Some(error)) => Ok((
+            results,
+            Some(format!(
+                "{}Wikidata returned partial coverage. A lookup failed ({error}).",
+                warning.map(|text| format!("{text} ")).unwrap_or_default()
+            )),
+        )),
         _ => Ok((results, warning)),
     }
 }
@@ -549,6 +591,17 @@ mod tests {
 
     /// The hits the first live evaluation resolved audiences to. None of them
     /// is a kind of organization.
+    #[test]
+    fn tv_candidates_use_a_fixed_class_and_do_not_assert_an_open_channel() {
+        let class = production_company_class();
+        let query = instances_query(&class.id, 5, 0);
+        assert!(query.contains("wd:Q10689397"));
+        let data = json!({"results":{"bindings":[binding("Studio", "https://studio.example/")]}});
+        let rows = parse_instances(&data, &class.label);
+        assert!(rows[0].reason.contains("television production company"));
+        assert!(!rows[0].reason.contains("queries"));
+    }
+
     #[test]
     fn class_search_drops_papers_films_and_alias_only_hits() {
         let payload = serde_json::json!({"search": [

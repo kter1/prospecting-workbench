@@ -1,0 +1,339 @@
+//! The window selects a project by id on each IPC request. Background tasks receive
+//! the resolved handle by value, never a pointer to a mutable "current project".
+use crate::{
+    db,
+    error::{AppError, AppResult},
+    AppState,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tauri::{
+    ipc::{CommandArg, CommandItem, InvokeBody, InvokeError},
+    Runtime, State,
+};
+use uuid::Uuid;
+
+#[derive(Clone, Serialize)]
+pub(crate) struct ProjectInfo {
+    pub id: String,
+    pub name: String,
+}
+pub(crate) struct Workspace {
+    root: PathBuf,
+    active: Mutex<BTreeMap<String, (ProjectInfo, AppState)>>,
+}
+pub(crate) struct Project(AppState);
+impl Deref for Project {
+    type Target = AppState;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl Project {
+    pub fn inner(&self) -> &AppState {
+        &self.0
+    }
+}
+impl<'a, R: Runtime> CommandArg<'a, R> for Project {
+    fn from_command(command: CommandItem<'a, R>) -> Result<Self, InvokeError> {
+        let id = match command.message.payload() {
+            InvokeBody::Json(v) => v.get("projectId").and_then(|id| id.as_str()),
+            _ => None,
+        }
+        .ok_or_else(|| InvokeError::from("Select a project first."))?;
+        let workspace = command.message.state_ref().get::<Workspace>();
+        workspace.get(id).map(Self).map_err(Into::into)
+    }
+}
+
+fn catalog(root: &Path) -> AppResult<Connection> {
+    fs::create_dir_all(root)?;
+    let c = Connection::open(root.join("directory.sqlite3"))?;
+    c.execute_batch("PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT COLLATE NOCASE UNIQUE NOT NULL);
+        INSERT OR IGNORE INTO projects VALUES ('default','My first project');
+        CREATE TABLE IF NOT EXISTS contact_flags(identity TEXT NOT NULL,project TEXT NOT NULL,account TEXT NOT NULL,
+            blocked INTEGER NOT NULL,contacted INTEGER NOT NULL, PRIMARY KEY(project,account));
+        CREATE INDEX IF NOT EXISTS by_business ON contact_flags(identity);
+        CREATE TABLE IF NOT EXISTS pages(identity TEXT,url TEXT,final_url TEXT,title TEXT,body TEXT,links TEXT,
+            etag TEXT,modified TEXT,technologies TEXT,confirmed TEXT,form TEXT,owner TEXT,
+            PRIMARY KEY(identity,url));
+        DELETE FROM pages WHERE julianday(confirmed)<julianday('now','-7 days');")?;
+    Ok(c)
+}
+
+/// A consistent SQLite snapshot (including the WAL) keeps the old executable
+/// usable. Never migrate the original store or overwrite a newer project file.
+fn open_project(root: &Path, id: &str) -> AppResult<Connection> {
+    if id != "default" && Uuid::parse_str(id).is_err() {
+        return Err(AppError::Message("Invalid project id.".into()));
+    }
+    let folder = root.join("projects").join(id);
+    fs::create_dir_all(&folder)?;
+    let path = folder.join("prospecting.sqlite3");
+    let legacy = root.join("prospecting.sqlite3");
+    if id == "default" && !path.exists() && legacy.is_file() {
+        let staging = folder.join(format!("migrate-{}.sqlite3", Uuid::new_v4()));
+        let source =
+            Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        source.execute("VACUUM INTO ?1", [staging.to_string_lossy()])?;
+        let copy = db::open(&staging)?;
+        let integrity: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            return Err(AppError::Message(
+                "The migrated database failed its integrity check.".into(),
+            ));
+        }
+        for table in [
+            "accounts",
+            "search_runs",
+            "evidence",
+            "outcomes",
+            "draft_artifacts",
+        ] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            let count = |c: &Connection| c.query_row(&sql, [], |r| r.get::<_, i64>(0));
+            if count(&source)? != count(&copy)? {
+                return Err(AppError::Message(format!(
+                    "Migration count changed for {table}."
+                )));
+            }
+        }
+        copy.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        drop(copy);
+        fs::rename(staging, &path)?;
+    }
+    let c = db::open(&path)?;
+    c.execute(
+        "ATTACH DATABASE ?1 AS shared",
+        [root.join("directory.sqlite3").to_string_lossy()],
+    )?;
+    c.execute_batch("CREATE TEMP TABLE current_project(id TEXT NOT NULL);")?;
+    c.execute("INSERT INTO current_project VALUES(?1)", [id])?;
+    db::recover_interrupted_jobs(&c)?;
+    sync_flags(&c)?;
+    Ok(c)
+}
+impl Workspace {
+    pub fn new(root: PathBuf, template: AppState) -> AppResult<Self> {
+        let c = catalog(&root)?;
+        let mut map = BTreeMap::new();
+        let mut stmt = c.prepare("SELECT id,name FROM projects")?;
+        for item in stmt.query_map([], |r| {
+            Ok(ProjectInfo {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })? {
+            let info = item?;
+            let mut state = template.clone();
+            state.database = Arc::new(Mutex::new(open_project(&root, &info.id)?));
+            state.project_id = info.id.clone();
+            map.insert(info.id.clone(), (info, state));
+        }
+        Ok(Self {
+            root,
+            active: Mutex::new(map),
+        })
+    }
+    fn entries(
+        &self,
+    ) -> AppResult<std::sync::MutexGuard<'_, BTreeMap<String, (ProjectInfo, AppState)>>> {
+        self.active
+            .lock()
+            .map_err(|_| AppError::Message("The project directory is busy.".into()))
+    }
+    pub fn get(&self, id: &str) -> AppResult<AppState> {
+        self.entries()?
+            .get(id)
+            .map(|(_, s)| s.clone())
+            .ok_or_else(|| AppError::Message("Project not found.".into()))
+    }
+    pub fn states(&self) -> AppResult<Vec<AppState>> {
+        Ok(self.entries()?.values().map(|(_, s)| s.clone()).collect())
+    }
+    pub fn list(&self) -> AppResult<Vec<ProjectInfo>> {
+        Ok(self.entries()?.values().map(|(p, _)| p.clone()).collect())
+    }
+    fn save(&self, id: Option<String>, name: String) -> AppResult<ProjectInfo> {
+        let name = name.trim().to_owned();
+        if name.is_empty() || name.chars().count() > 72 || name.chars().any(char::is_control) {
+            return Err(AppError::Message(
+                "Use a project name of 1–72 characters.".into(),
+            ));
+        }
+        let mut state = self.get(id.as_deref().unwrap_or("default"))?;
+        let mut entries = self.entries()?;
+        if entries
+            .values()
+            .any(|(i, _)| i.name.eq_ignore_ascii_case(&name) && Some(&i.id) != id.as_ref())
+        {
+            return Err(AppError::Message(
+                "That project name is already in use.".into(),
+            ));
+        }
+        let creating = id.is_none();
+        let info = ProjectInfo {
+            id: id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            name,
+        };
+        if creating {
+            state.project_id = info.id.clone();
+            state.database = Arc::new(Mutex::new(open_project(&self.root, &info.id)?));
+        }
+        catalog(&self.root)?.execute("INSERT INTO projects(id,name) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET name=excluded.name",params![info.id,info.name])?;
+        entries.insert(info.id.clone(), (info.clone(), state));
+        Ok(info)
+    }
+}
+#[tauri::command]
+pub(crate) fn list_projects(workspace: State<'_, Workspace>) -> AppResult<Vec<ProjectInfo>> {
+    workspace.list()
+}
+#[tauri::command]
+pub(crate) fn save_project(
+    workspace: State<'_, Workspace>,
+    id: Option<String>,
+    name: String,
+) -> AppResult<ProjectInfo> {
+    workspace.save(id, name)
+}
+
+fn attached(c: &Connection) -> AppResult<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='shared')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+fn digest(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s.trim().to_lowercase().as_bytes()))
+}
+fn identity(c: &Connection, id: &str, strict: bool) -> AppResult<Option<String>> {
+    let Some((domain, name, location, site)) = c
+        .query_row(
+            "SELECT domain,name,location,website_url FROM accounts WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(domain) = domain.or_else(|| site.as_deref().and_then(db::normalize_domain)) else {
+        return Ok(None);
+    };
+    // Only published facts about the same branch can cross the project boundary.
+    // Suppression is deliberately broader so an office cannot bypass a block.
+    if !strict {
+        return Ok(Some(digest(&domain)));
+    }
+    let Some(location) = location.filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some(digest(&format!(
+        "{domain}|{name}|{location}|{}",
+        site.unwrap_or_default()
+    ))))
+}
+pub fn sync_flags(c: &Connection) -> AppResult<()> {
+    if !attached(c)? {
+        return Ok(());
+    }
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM shared.contact_flags WHERE project=(SELECT id FROM current_project)",
+        [],
+    )?;
+    let mut stmt=tx.prepare("SELECT id,EXISTS(SELECT 1 FROM suppressions WHERE account_id=a.id),
+        EXISTS(SELECT 1 FROM outcomes WHERE account_id=a.id AND outcome IN ('contacted','replied','meeting'))
+        FROM accounts a WHERE id IN (SELECT account_id FROM suppressions UNION SELECT account_id FROM outcomes)")?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, bool>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (id, blocked, contacted) = row?;
+        if let Some(key) = identity(&tx, &id, false)? {
+            tx.execute("INSERT INTO shared.contact_flags VALUES(?1,(SELECT id FROM current_project),?2,?3,?4)",params![key,id,blocked,contacted])?;
+        }
+    }
+    drop(stmt);
+    tx.commit()?;
+    Ok(())
+}
+fn flags(c: &Connection, id: &str) -> AppResult<(bool, bool)> {
+    if !attached(c)? {
+        return Ok((false, false));
+    }
+    let Some(key) = identity(c, id, false)? else {
+        return Ok((false, false));
+    };
+    Ok(c.query_row(
+        "SELECT COALESCE(MAX(blocked),0),COALESCE(MAX(contacted),0) FROM shared.contact_flags
+        WHERE identity=?1 AND (project!=(SELECT id FROM current_project) OR account!=?2)",
+        params![key, id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+pub fn blocked_elsewhere(c: &Connection, id: &str) -> AppResult<bool> {
+    Ok(flags(c, id)?.0)
+}
+pub fn previous_contact(c: &Connection, id: &str) -> AppResult<bool> {
+    Ok(flags(c, id)?.1)
+}
+
+// Reuse sanitized public pages, then extract contacts and signals again under
+// the receiving project's own rules. Never pool user imports or model output.
+pub fn share_page(c: &Connection, id: &str, url: &str) -> AppResult<()> {
+    if !attached(c)? {
+        return Ok(());
+    }
+    if let Some(key) = identity(c, id, true)? {
+        c.execute("INSERT OR REPLACE INTO shared.pages
+            SELECT ?1,url,final_url,title,text,links_json,etag,modified_at,technologies_json,fetched_at,tv_form,(SELECT id FROM current_project)
+            FROM page_cache WHERE account_id=?2 AND url=?3",params![key,id,url])?;
+    }
+    Ok(())
+}
+pub fn reuse_page(c: &Connection, id: &str, url: &str) -> AppResult<()> {
+    if !attached(c)? {
+        return Ok(());
+    }
+    if let Some(key) = identity(c, id, true)? {
+        c.execute("INSERT INTO page_cache(account_id,url,final_url,title,text,links_json,etag,modified_at,technologies_json,fetched_at,tv_form)
+            SELECT ?1,url,final_url,title,body,links,etag,modified,technologies,confirmed,form FROM shared.pages
+            WHERE identity=?2 AND url=?3 AND julianday(confirmed)>julianday('now','-1 day')
+            ON CONFLICT(account_id,url) DO UPDATE SET text=excluded.text,title=excluded.title,final_url=excluded.final_url,
+            links_json=excluded.links_json,etag=excluded.etag,modified_at=excluded.modified_at,technologies_json=excluded.technologies_json,
+            tv_form=excluded.tv_form,fetched_at=excluded.fetched_at WHERE excluded.fetched_at>page_cache.fetched_at",params![id,key,url])?;
+    }
+    Ok(())
+}
+pub fn clear_shared(c: &Connection) -> AppResult<()> {
+    c.execute(
+        "DELETE FROM shared.pages WHERE owner=(SELECT id FROM current_project)",
+        [],
+    )?;
+    sync_flags(c)
+}
+
+#[cfg(test)]
+mod tests;

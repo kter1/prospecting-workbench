@@ -230,6 +230,8 @@ pub struct SearchRun {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRunProgress {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<SearchRunAccount>,
     pub id: String,
     pub status: String,
     pub progress_completed: i64,
@@ -508,6 +510,8 @@ pub struct DraftReadiness {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftGenerationRequest {
+    #[serde(default)]
+    pub search_run_id: Option<String>,
     pub account_id: String,
     pub provider: String,
     pub kind: String,

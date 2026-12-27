@@ -279,7 +279,7 @@ fn public_record_identity_is_not_saved_as_company_website() {
     );
 }
 
-fn ranking_brief(quality_band: i64) -> SearchBrief {
+pub(crate) fn ranking_brief(quality_band: i64) -> SearchBrief {
     SearchBrief {
         id: Uuid::new_v4().to_string(),
         query: "Find plumbing companies needing better phone intake".into(),
@@ -313,7 +313,7 @@ fn ranking_brief(quality_band: i64) -> SearchBrief {
 }
 
 /// Import one discovered candidate already scored and assessed.
-fn seed_ranked_candidate(
+pub(crate) fn seed_ranked_candidate(
     connection: &mut Connection,
     run_id: &str,
     index: usize,
@@ -659,7 +659,7 @@ fn normalized_discovery_cache_round_trips_without_raw_pages() {
         std::slice::from_ref(&result),
     )
     .unwrap();
-    let (cached, age) = cached_discoveries(&connection, "overpass:us:plumber")
+    let (cached, age, _) = cached_discoveries(&connection, "overpass:us:plumber")
         .unwrap()
         .unwrap();
     assert_eq!(cached[0].company_name, "Acme");
@@ -677,15 +677,14 @@ fn normalized_discovery_cache_round_trips_without_raw_pages() {
 fn version_one_exports_remain_importable() {
     let directory = tempfile::tempdir().unwrap();
     let mut connection = open(&directory.path().join("v1.sqlite3")).unwrap();
-    let mut export = export_json(&connection).unwrap();
-    export["contractVersion"] = serde_json::json!(1);
-    export.as_object_mut().unwrap().remove("offerProfile");
-    export.as_object_mut().unwrap().remove("searchBriefs");
-    export.as_object_mut().unwrap().remove("searchRuns");
-    export.as_object_mut().unwrap().remove("sourceIdentities");
+    // The v1 format predated offer profiles, briefs and source identities.
+    let export = serde_json::json!({
+        "format":"prospecting-workbench-export","contractVersion":1,
+        "salesPlay":null,"packages":[],"accounts":[],"jobs":[]
+    });
     restore_json(&mut connection, &export.to_string()).unwrap();
     assert!(list_accounts(&connection).unwrap().is_empty());
-    assert_eq!(CONTRACT_VERSION, 3);
+    assert_eq!(export_json(&connection).unwrap()["contractVersion"], 4);
 }
 
 #[test]
@@ -705,6 +704,8 @@ fn cached_pages_are_reused_for_a_day_and_purged_with_their_account() {
         links: vec![Url::parse("https://acme.example/about").unwrap()],
         etag: None,
         modified_at: None,
+        cached_at: None,
+        tv_form: None,
         technologies: vec![],
     };
     store_page(&connection, "a", "https://acme.example/", &page).unwrap();
@@ -952,4 +953,302 @@ fn a_database_from_a_newer_build_is_refused_rather_than_misread() {
     }
     let error = open(&path).unwrap_err().to_string();
     assert!(error.contains("newer version of the app"), "{error}");
+}
+
+#[test]
+fn review_probe_backup_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open(&dir.path().join("history.sqlite3")).unwrap();
+    for _ in 0..31 {
+        let run = create_search_run(&conn, &ranking_brief(4)).unwrap();
+        finish_search_run(&conn, &run.id, "complete", None).unwrap();
+    }
+    let doc = export_json(&conn).unwrap();
+    let mut target = open(&dir.path().join("restored.sqlite3")).unwrap();
+    restore_json(&mut target, &doc.to_string()).unwrap();
+    let count = |c: &Connection| {
+        c.query_row("SELECT COUNT(*) FROM search_runs", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    println!(
+        "Backup: {} runs before, {} in JSON, {} restored",
+        count(&conn),
+        doc["searchRuns"].as_array().unwrap().len(),
+        count(&target)
+    );
+    assert_eq!(count(&conn), count(&target));
+}
+
+#[test]
+fn review_probe_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = open(&dir.path().join("fresh.sqlite3")).unwrap();
+    let run = create_search_run(&conn, &ranking_brief(4)).unwrap();
+    let id = seed_ranked_candidate(&mut conn, &run.id, 1, 74);
+    let add = || {
+        upsert_evidence(
+            &conn,
+            &id,
+            "https://company1.example/jobs",
+            "rule_excerpt",
+            "Hiring",
+            "Now hiring experienced cooks for our kitchen.",
+            "high",
+        )
+        .unwrap()
+    };
+    let old = add();
+    conn.execute(
+        "UPDATE evidence SET first_seen_at='2024-01-01',retrieved_at=datetime('now','-100 day') WHERE id=?1",
+        params![old],
+    )
+    .unwrap();
+    let cached = observe_evidence(
+        &conn,
+        &id,
+        ("https://company1.example/jobs", "rule_excerpt"),
+        "Hiring",
+        "Now hiring experienced cooks for our kitchen.",
+        "high",
+        Some(&now()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(old, cached);
+    assert!(get_package(&conn, &id)
+        .unwrap()
+        .evidence
+        .iter()
+        .any(|e| e.id == old && e.freshness == "stale"));
+    let new = add();
+    assert_eq!(new, old);
+    assert_eq!(
+        conn.query_row(
+            "SELECT first_seen_at FROM evidence WHERE id=?1",
+            [&old],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "2024-01-01"
+    );
+    update_quality_flags(&conn, &id).unwrap();
+    let item = get_package(&conn, &id)
+        .unwrap()
+        .evidence
+        .into_iter()
+        .find(|e| e.id == new)
+        .unwrap();
+    println!(
+        "Repeat observation: same ID {}, freshness {}",
+        old == new,
+        item.freshness
+    );
+    assert_eq!(item.freshness, "fresh");
+}
+
+#[test]
+fn backup_preserves_drafts_outcomes_schedules_and_watchlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = open(&dir.path().join("state.sqlite3")).unwrap();
+    let brief = ranking_brief(4);
+    let run = create_search_run(&conn, &brief).unwrap();
+    let id = seed_ranked_candidate(&mut conn, &run.id, 1, 74);
+    finish_search_run(&conn, &run.id, "complete", None).unwrap();
+    let evidence_id = get_package(&conn, &id).unwrap().evidence[0].id.clone();
+    for kind in ["initial", "follow_up"] {
+        let draft = serde_json::json!({
+            "id":kind,"kind":kind,"subject":"Hello","body":"Example",
+            "claimEvidence":[{"claim":"Example","evidenceIds":[evidence_id]}],
+            "modelTag":"local","modelDigest":"test","promptVersion":"1","verified":true,"createdAt":now()
+        });
+        conn.execute(
+            "INSERT INTO draft_artifacts(id,account_id,json,created_at) VALUES(?1,?2,?3,?4)",
+            params![kind, id, draft.to_string(), now()],
+        )
+        .unwrap();
+    }
+    for outcome in ["contacted", "replied", "do_not_contact"] {
+        set_outcome(&conn, &id, outcome).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO prospect_notes(account_id,note,updated_at) VALUES(?1,'Private',?2)",
+        params![id, now()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO search_schedules(brief_id,interval_hours,next_run_at) VALUES(?1,24,?2)",
+        params![brief.id, now()],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO watch_entries(brief_id,account_id,run_id,tier,gap) VALUES(?1,?2,?3,'near_match','policy')",params![brief.id,id,run.id]).unwrap();
+    conn.execute("INSERT INTO activity(id,account_id,run_id,detail,created_at) VALUES('event',?1,?2,'new',?3)",params![id,run.id,now()]).unwrap();
+    conn.execute("INSERT INTO jobs(id,account_id,kind,status,scheduled_at) VALUES('job',?1,'generate','pending',?2)",params![id,now()]).unwrap();
+    conn.execute("INSERT INTO draft_contexts(job_id,account_id,run_id,play_json,fingerprint) VALUES('job',?1,?2,'{}','v1')",params![id,run.id]).unwrap();
+    let doc = export_json(&conn).unwrap();
+    let mut other = open(&dir.path().join("restore.sqlite3")).unwrap();
+    restore_json(&mut other, &doc.to_string()).unwrap();
+    let copy = export_json(&other).unwrap();
+    assert_eq!(copy["outcomes"].as_array().unwrap().len(), 3);
+    assert_eq!(copy["draftArtifacts"].as_array().unwrap().len(), 2);
+    assert_eq!(copy["jobs"][0]["status"], "cancelled");
+    // The backup includes cadence. Restoring cannot grant permission to
+    // restart public-web searches on the receiving machine.
+    assert_eq!(doc["searchSchedules"][0]["interval_hours"], 24);
+    assert_eq!(copy["searchSchedules"][0]["brief_id"], brief.id);
+    assert_eq!(copy["searchSchedules"][0]["watch_enabled"], 0);
+    assert_eq!(copy["searchSchedules"][0]["interval_hours"], 0);
+    assert!(copy["searchSchedules"][0]["next_run_at"].is_null());
+    for key in [
+        "prospectNotes",
+        "watchEntries",
+        "outcomes",
+        "activity",
+        "draftArtifacts",
+        "draftContexts",
+        "searchRunAccounts",
+        "suppressions",
+        "sourceIdentities",
+        "evidence",
+    ] {
+        assert_eq!(doc[key], copy[key], "{key}");
+    }
+    assert!(get_package(&other, &id).unwrap().suppressed);
+    // A modified snapshot must roll back even after earlier sections were processed.
+    let mut damaged = doc.clone();
+    damaged["suppressions"] = serde_json::json!([]);
+    assert!(restore_json(&mut other, &damaged.to_string()).is_err());
+    assert_eq!(export_json(&other).unwrap()["digests"], copy["digests"]);
+    assert!(get_package(&other, &id).unwrap().suppressed);
+}
+
+#[test]
+fn a_backup_above_the_old_25_mib_limit_can_be_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = open(&dir.path().join("large.sqlite3")).unwrap();
+    let run = create_search_run(&source, &ranking_brief(4)).unwrap();
+    let id = seed_ranked_candidate(&mut source, &run.id, 2, 70);
+    let n = 25 * 1024 * 1024 + 1;
+    source
+        .execute(
+            "INSERT INTO prospect_notes(account_id,note,updated_at) VALUES(?1,?2,?3)",
+            params![id, "x".repeat(n), now()],
+        )
+        .unwrap();
+    let payload = export_json(&source).unwrap().to_string();
+    assert!(payload.len() > n && payload.len() < BACKUP_MAX_BYTES);
+    let mut restored = open(&dir.path().join("restored.sqlite3")).unwrap();
+    restore_json(&mut restored, &payload).unwrap();
+    assert_eq!(
+        restored
+            .query_row("SELECT length(note) FROM prospect_notes", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        n as i64
+    );
+}
+#[test]
+fn confirmed_withdrawal_retires_only_the_rechecked_page_and_keeps_history() {
+    use crate::research::{CrawlReport, ResearchFact};
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = open(&dir.path().join("withdrawn.sqlite3")).unwrap();
+    let run = create_search_run(&conn, &ranking_brief(4)).unwrap();
+    let id = seed_ranked_candidate(&mut conn, &run.id, 1, 74);
+    let page = "https://company1.example/submissions";
+    let fact = ResearchFact {
+        source_url: page.into(),
+        source_kind: "tv_policy".into(),
+        title: "Queries".into(),
+        excerpt: "We accept TV series queries at queries@company1.example.".into(),
+        confidence: "high".into(),
+        etag: None,
+        modified_at: None,
+        contacts: vec![(
+            "work_email".into(),
+            "queries@company1.example".into(),
+            "high".into(),
+        )],
+        signals: vec![(
+            "submissions".into(),
+            "Open to queries".into(),
+            "high".into(),
+        )],
+    };
+    let checked = |entry: ResearchFact| CrawlReport {
+        facts: vec![entry],
+        checked: [page.to_owned()].into(),
+        ..Default::default()
+    };
+    apply_crawl(&conn, &id, checked(fact.clone())).unwrap();
+    let original = get_package(&conn, &id).unwrap();
+    let citation = &original.contacts[0].evidence_id;
+    assert_eq!(original.signals.len(), 1);
+    apply_crawl(&conn, &id, CrawlReport::default()).unwrap();
+    assert_eq!(
+        get_package(&conn, &id).unwrap().contacts.len(),
+        1,
+        "a timeout cannot withdraw a contact"
+    );
+    let changed = ResearchFact {
+        excerpt: "Queries are closed.".into(),
+        contacts: vec![],
+        signals: vec![],
+        ..fact.clone()
+    };
+    apply_crawl(&conn, &id, checked(changed)).unwrap();
+    apply_crawl(
+        &conn,
+        &id,
+        CrawlReport {
+            facts: vec![fact],
+            cached: [(page.to_owned(), original.evidence[0].retrieved_at.clone())].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let package = get_package(&conn, &id).unwrap();
+    assert!(package.contacts.is_empty() && package.signals.is_empty());
+    assert!(!package.evidence.iter().any(|item| item.id == *citation));
+    assert!(package
+        .evidence
+        .iter()
+        .any(|item| item.source_kind == "fixture_record"));
+    assert!(conn
+        .query_row(
+            "SELECT retired_at IS NOT NULL FROM evidence WHERE id=?1",
+            [citation],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[test]
+fn branches_with_the_same_domain_remain_separate_and_each_resolves_on_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = open(&dir.path().join("branches.sqlite3")).unwrap();
+    let run = create_search_run(&conn, &ranking_brief(4)).unwrap();
+    let branch = |record: &str, city: &str| DiscoveryResult {
+        source: "OpenStreetMap".into(),
+        company_name: "Acme".into(),
+        domain: Some("acme.example".into()),
+        website_url: Some("https://acme.example/".into()),
+        external_id: Some(record.to_owned()),
+        reason: "Mapped".into(),
+        source_url: format!("https://www.openstreetmap.org/node/{record}"),
+        source_external_id: Some(record.into()),
+        business_phone: None,
+        location: Some(city.into()),
+        identity_confidence: Some("medium".into()),
+    };
+    let mut import =
+        |record, city| import_discovery_result(&mut conn, &run.id, &branch(record, city)).unwrap();
+    let one = import("1", "Portland, OR");
+    let two = import("2", "Portland, ME");
+    let three = import("3", "Portland, ME");
+    assert_ne!(one, two);
+    assert_ne!(two, three);
+    assert_eq!(one, import("1", "Portland, OR"));
+    assert_eq!(two, import("2", "Portland, ME"));
+    assert_eq!(list_accounts(&conn).unwrap().len(), 3);
 }

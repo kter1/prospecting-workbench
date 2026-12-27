@@ -77,7 +77,7 @@ pub struct SearchRunAccountUpdate<'a> {
 
 /// The schema version this build reads and writes, stored in SQLite's
 /// `user_version`. Raise it by adding a migration to [`MIGRATIONS`].
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// One step from the previous schema version to `version`.
 struct Migration {
@@ -91,11 +91,22 @@ struct Migration {
 
 /// Every schema change, in order. A database is brought forward one step at a
 /// time and its version recorded after each, so a step runs exactly once.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    transactional: false,
-    run: baseline,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        transactional: false,
+        run: baseline,
+    },
+    Migration {
+        version: 2,
+        transactional: true,
+        run: |connection| {
+            evidence::migrate_evidence_v2(connection)?;
+            connection.execute_batch(include_str!("../../migrations/004_projects.sql"))?;
+            Ok(())
+        },
+    },
+];
 
 pub fn open(path: &Path) -> AppResult<Connection> {
     let connection = Connection::open(path)?;
@@ -471,4 +482,4 @@ pub fn score_label(score: i64) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

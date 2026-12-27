@@ -17,7 +17,99 @@
 //! deterministically. The model never scores a candidate.
 
 use crate::catalog;
-use crate::models::QualificationRule;
+use crate::models::{QualificationRule, SearchBrief};
+
+/// This search is about permission to approach a producer, independent of
+/// whether the writer has, or is seeking, representation.
+pub const TV_SEGMENT: &str = "tv_production";
+
+pub fn is_tv_query(query: &str) -> bool {
+    let text = crate::matcher::Text::new(query);
+    let mentions = |terms: &[&str]| terms.iter().any(|term| text.mentions(term));
+    mentions(&[
+        "production company",
+        "production house",
+        "producer",
+        "studio",
+    ]) && mentions(&["tv", "television", "pilot", "series"])
+        && mentions(&[
+            "query",
+            "pitch",
+            "submission",
+            "submit",
+            "unsolicited",
+            "logline",
+        ])
+}
+
+pub fn is_tv_search(brief: &SearchBrief) -> bool {
+    brief.segments.iter().any(|item| item.id == TV_SEGMENT)
+}
+
+/// These terms direct the crawler to policy pages. Their presence alone
+/// never grants permission. The policy checks run in qualification/tv.rs.
+pub fn tv_rules() -> Vec<QualificationRule> {
+    [
+        (
+            "tv_queries",
+            "Open queries from writers",
+            &[
+                "queries",
+                "query letters",
+                "unsolicited",
+                "open call",
+                "accept pitches",
+            ][..],
+        ),
+        (
+            "tv_format",
+            "Television projects",
+            &[
+                "television",
+                "tv series",
+                "tv shows",
+                "tv pilots",
+                "episodic",
+            ],
+        ),
+        (
+            "tv_route",
+            "Official query email or form",
+            &[
+                "submission form",
+                "pitch form",
+                "query form",
+                "email queries",
+                "send queries",
+                "submissions",
+            ],
+        ),
+        (
+            "tv_restriction",
+            "Check for eligibility restrictions",
+            &[
+                "closed",
+                "agent only",
+                "referral",
+                "represented",
+                "deadline",
+                "invitation only",
+                "no unsolicited",
+            ],
+        ),
+    ]
+    .into_iter()
+    .map(|(id, label, terms)| QualificationRule {
+        id: id.into(),
+        label: label.into(),
+        component: "signal".into(),
+        keywords: terms.iter().map(|term| term.to_string()).collect(),
+        points: if id == "tv_restriction" { 0 } else { 1 },
+        hard_gate: id != "tv_restriction",
+        origin: "pack".into(),
+    })
+    .collect()
+}
 
 pub struct RuleTemplate {
     pub id: &'static str,

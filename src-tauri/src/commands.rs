@@ -8,6 +8,7 @@ use crate::jobs::{
     process_pending_jobs,
 };
 use crate::models::*;
+use crate::projects::Project;
 use crate::search_run::{execute_search_run, publish_search_finished};
 use crate::window_progress_sink;
 use crate::AppState;
@@ -15,10 +16,9 @@ use crate::{adapters, db, local_model, safety, signals};
 use rusqlite::params;
 use tauri::AppHandle;
 use tauri::Emitter;
-use tauri::State;
 
 #[tauri::command]
-pub(crate) fn bootstrap_app(state: State<'_, AppState>) -> AppResult<DashboardSnapshot> {
+pub(crate) fn bootstrap_app(state: Project) -> AppResult<DashboardSnapshot> {
     let connection = state.connection()?;
     // Freshness is a pure function of `retrieved_at`, so it is derived in the
     // read query rather than persisted. This used to rewrite the entire
@@ -26,7 +26,7 @@ pub(crate) fn bootstrap_app(state: State<'_, AppState>) -> AppResult<DashboardSn
     // every bootstrap, and the frontend bootstraps on mount, after each search
     // run, after each draft, after imports and deletes, and hourly. Flags are
     // recomputed on the write path, where evidence actually changes.
-    db::recover_interrupted_jobs(&connection)?;
+
     let pending_jobs = connection.query_row(
         "SELECT count(*) FROM jobs WHERE status='pending'",
         [],
@@ -44,16 +44,13 @@ pub(crate) fn bootstrap_app(state: State<'_, AppState>) -> AppResult<DashboardSn
 }
 
 #[tauri::command]
-pub(crate) fn save_sales_play(
-    state: State<'_, AppState>,
-    sales_play: SalesPlay,
-) -> AppResult<SalesPlay> {
+pub(crate) fn save_sales_play(state: Project, sales_play: SalesPlay) -> AppResult<SalesPlay> {
     db::save_sales_play(&*state.connection()?, sales_play)
 }
 
 #[tauri::command]
 pub(crate) async fn propose_sales_play(
-    state: State<'_, AppState>,
+    state: Project,
     context: String,
     current: SalesPlay,
 ) -> AppResult<SalesPlay> {
@@ -87,7 +84,7 @@ pub(crate) async fn propose_sales_play(
 
 #[tauri::command]
 pub(crate) async fn interpret_prospecting_query(
-    state: State<'_, AppState>,
+    state: Project,
     query: String,
     geography: String,
     result_limit: i64,
@@ -130,7 +127,7 @@ pub(crate) struct SignalSuggestions {
 
 #[tauri::command]
 pub(crate) async fn suggest_signal_rules(
-    state: State<'_, AppState>,
+    state: Project,
     query: String,
     segment_labels: Vec<String>,
     existing: Vec<QualificationRule>,
@@ -161,14 +158,15 @@ pub(crate) async fn suggest_signal_rules(
 #[tauri::command]
 pub(crate) async fn start_search_run(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: Project,
     mut brief: SearchBrief,
     reuse_candidates_from: Option<String>,
 ) -> AppResult<SearchRun> {
-    if !brief
-        .discovery_lanes
-        .iter()
-        .any(|lane| lane.mode == "automatic")
+    if reuse_candidates_from.is_none()
+        && !brief
+            .discovery_lanes
+            .iter()
+            .any(|lane| lane.mode == "automatic")
     {
         return Err(AppError::Message(
             "This brief has no compliant automatic discovery lane. Use its guided searches or import account seeds.".into(),
@@ -178,6 +176,8 @@ pub(crate) async fn start_search_run(
     // trusted to have bounded them.
     signals::sanitize_rules(&mut brief.positive_signals);
     brief.approved = true;
+    // Editing an approved brief creates an immutable new version.
+    brief.id = uuid::Uuid::new_v4().to_string();
     let run = {
         let connection = state.connection()?;
         let run = db::create_search_run(&connection, &brief)?;
@@ -189,63 +189,93 @@ pub(crate) async fn start_search_run(
         }
         run
     };
-    let background = state.inner().clone();
-    let run_id = run.id.clone();
+    launch_search(app, state.inner().clone(), run.id.clone());
+    Ok(run)
+}
+
+pub(crate) fn launch_search(app: AppHandle, background: AppState, run_id: String) {
     tauri::async_runtime::spawn(async move {
-        let sink = window_progress_sink(&app);
+        let sink = window_progress_sink(&app, &background);
         if let Err(error) = execute_search_run(&background, &sink, &run_id).await {
-            if let Ok(connection) = background.connection() {
-                let _ =
-                    db::finish_search_run(&connection, &run_id, "failed", Some(&error.to_string()));
+            if let Ok(c) = background.connection() {
+                if !db::search_run_is_cancelled(&c, &run_id).unwrap_or(true) {
+                    let _ = db::finish_search_run(&c, &run_id, "failed", Some(&error.to_string()));
+                }
             }
             let _ = publish_search_finished(&background, &sink, &run_id);
         }
     });
+}
+
+#[tauri::command]
+pub(crate) fn resume_search(
+    app: AppHandle,
+    state: Project,
+    run_id: String,
+) -> AppResult<SearchRun> {
+    let run = {
+        let c = state.connection()?;
+        if !db::running_search_run_ids(&c)?.is_empty() {
+            return Err(AppError::Message("A search is already running.".into()));
+        }
+        let changed=c.execute("UPDATE search_runs SET status='running',completed_at=NULL,last_error=NULL,progress_stage='Resuming'
+              WHERE id=?1 AND status IN ('complete','failed') AND EXISTS(SELECT 1 FROM search_run_accounts WHERE search_run_id=?1 AND state IN ('screening','researching','discovered'))",[&run_id])?;
+        if changed == 0 {
+            return Err(AppError::Message(
+                "No remaining checks for that search.".into(),
+            ));
+        }
+        db::get_search_run(&c, &run_id)?
+    };
+    launch_search(app, state.inner().clone(), run_id);
     Ok(run)
 }
 
 #[tauri::command]
-pub(crate) fn get_search_brief(
-    state: State<'_, AppState>,
-    brief_id: String,
-) -> AppResult<SearchBrief> {
+pub(crate) fn import_for_search(
+    app: AppHandle,
+    state: Project,
+    brief: SearchBrief,
+    seeds: Vec<AccountSeed>,
+) -> AppResult<SearchRun> {
+    let run = seed_search(&mut *state.connection()?, brief, seeds)?;
+    launch_search(app, state.inner().clone(), run.id.clone());
+    Ok(run)
+}
+
+#[tauri::command]
+pub(crate) fn get_search_brief(state: Project, brief_id: String) -> AppResult<SearchBrief> {
     db::get_search_brief(&*state.connection()?, &brief_id)
 }
 
 #[tauri::command]
-pub(crate) fn list_search_runs(state: State<'_, AppState>) -> AppResult<Vec<SearchRunSummary>> {
+pub(crate) fn list_search_runs(state: Project) -> AppResult<Vec<SearchRunSummary>> {
     db::list_search_runs(&*state.connection()?)
 }
 
 #[tauri::command]
-pub(crate) fn get_search_run(state: State<'_, AppState>, run_id: String) -> AppResult<SearchRun> {
+pub(crate) fn get_search_run(state: Project, run_id: String) -> AppResult<SearchRun> {
     db::get_search_run(&*state.connection()?, &run_id)
 }
 
 #[tauri::command]
-pub(crate) fn cancel_search_run(
-    state: State<'_, AppState>,
-    run_id: String,
-) -> AppResult<SearchRun> {
+pub(crate) fn cancel_search_run(state: Project, run_id: String) -> AppResult<SearchRun> {
     db::cancel_search_run(&*state.connection()?, &run_id)
 }
 
 #[tauri::command]
-pub(crate) fn import_accounts(
-    state: State<'_, AppState>,
-    seeds: Vec<AccountSeed>,
-) -> AppResult<Vec<Account>> {
+pub(crate) fn import_accounts(state: Project, seeds: Vec<AccountSeed>) -> AppResult<Vec<Account>> {
     db::import_accounts(&mut *state.connection()?, seeds)
 }
 
 #[tauri::command]
-pub(crate) fn list_accounts(state: State<'_, AppState>) -> AppResult<Vec<Account>> {
+pub(crate) fn list_accounts(state: Project) -> AppResult<Vec<Account>> {
     db::list_accounts(&*state.connection()?)
 }
 
 #[tauri::command]
 pub(crate) fn get_prospect_package(
-    state: State<'_, AppState>,
+    state: Project,
     account_id: String,
     search_run_id: Option<String>,
 ) -> AppResult<ProspectPackage> {
@@ -254,7 +284,7 @@ pub(crate) fn get_prospect_package(
 
 #[tauri::command]
 pub(crate) fn apply_library_action(
-    state: State<'_, AppState>,
+    state: Project,
     account_ids: Vec<String>,
     action: String,
 ) -> AppResult<Vec<Account>> {
@@ -263,15 +293,18 @@ pub(crate) fn apply_library_action(
 
 #[tauri::command]
 pub(crate) fn permanently_delete_accounts(
-    state: State<'_, AppState>,
+    state: Project,
     account_ids: Vec<String>,
 ) -> AppResult<Vec<Account>> {
-    db::permanently_delete_accounts(&mut *state.connection()?, &account_ids)
+    let mut c = state.connection()?;
+    let accounts = db::permanently_delete_accounts(&mut c, &account_ids)?;
+    crate::projects::clear_shared(&c)?;
+    Ok(accounts)
 }
 
 #[tauri::command]
 pub(crate) async fn research_account(
-    state: State<'_, AppState>,
+    state: Project,
     account_id: String,
 ) -> AppResult<ProspectPackage> {
     let app = state.inner().clone();
@@ -283,7 +316,11 @@ pub(crate) async fn research_account(
     }
     let job_id = create_job(&app, Some(&account_id), "crawl")?;
     match execute_research(&app, &account_id, &job_id).await {
-        Ok(()) => db::get_package(&*app.connection()?, &account_id),
+        Ok(()) => {
+            let c = app.connection()?;
+            crate::workflow::refresh_assessments(&c, &account_id)?;
+            db::get_package(&c, &account_id)
+        }
         Err(error) => {
             fail_job(&app, &job_id, &error.to_string())?;
             Err(error)
@@ -316,10 +353,14 @@ fn default_sales_play(package: &ProspectPackage) -> SalesPlay {
     }
 }
 
-async fn draft_readiness_for(state: &AppState, account_id: &str) -> AppResult<DraftReadiness> {
+async fn draft_readiness_for(
+    state: &AppState,
+    account_id: &str,
+    run_id: Option<&str>,
+) -> AppResult<DraftReadiness> {
     let (package, mut suggested_play, latest_state) = {
         let connection = state.connection()?;
-        let package = db::get_package(&connection, account_id)?;
+        let package = db::get_package_for_run(&connection, account_id, run_id)?;
         let mut play =
             db::load_sales_play(&connection)?.unwrap_or_else(|| default_sales_play(&package));
         if let Some(context) = &package.discovery_context {
@@ -337,7 +378,10 @@ async fn draft_readiness_for(state: &AppState, account_id: &str) -> AppResult<Dr
                 }
             }
         }
-        let latest_state = db::latest_search_state(&connection, account_id)?
+        let latest_state = package
+            .discovery_context
+            .as_ref()
+            .map(|v| v.state.clone())
             .unwrap_or_else(|| package.account.status.clone());
         (package, play, latest_state)
     };
@@ -359,6 +403,9 @@ async fn draft_readiness_for(state: &AppState, account_id: &str) -> AppResult<Dr
         }
     }
     let mut blockers = Vec::new();
+    if let Err(error) = crate::workflow::check_route(&*state.connection()?, &package, run_id) {
+        blockers.push(error.to_string());
+    }
     if package.account.trashed_at.is_some() {
         blockers.push("Restore this prospect from Trash before drafting.".into());
     }
@@ -390,19 +437,25 @@ async fn draft_readiness_for(state: &AppState, account_id: &str) -> AppResult<Dr
 
 #[tauri::command]
 pub(crate) async fn get_draft_readiness(
-    state: State<'_, AppState>,
+    state: Project,
     account_id: String,
+    search_run_id: Option<String>,
 ) -> AppResult<DraftReadiness> {
-    draft_readiness_for(state.inner(), &account_id).await
+    draft_readiness_for(state.inner(), &account_id, search_run_id.as_deref()).await
 }
 
 #[tauri::command]
 pub(crate) async fn start_draft_generation(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: Project,
     request: DraftGenerationRequest,
 ) -> AppResult<ResearchJob> {
-    let readiness = draft_readiness_for(state.inner(), &request.account_id).await?;
+    let readiness = draft_readiness_for(
+        state.inner(),
+        &request.account_id,
+        request.search_run_id.as_deref(),
+    )
+    .await?;
     if !readiness.missing_fields.is_empty() {
         return Err(AppError::Message(
             "DRAFT_SETUP_REQUIRED:Complete the highlighted offer and sender fields.".into(),
@@ -424,7 +477,7 @@ pub(crate) async fn start_draft_generation(
             let _ = fail_job(&background, &spawned_id, &error.to_string());
             if let Ok(connection) = background.connection() {
                 if let Ok(job) = db::get_job(&connection, &spawned_id) {
-                    let _ = background_app.emit("draft-job-progress", job);
+                    let _ = background_app.emit(&background.event("draft-job-progress"), job);
                 }
             }
         }
@@ -438,29 +491,33 @@ pub(crate) fn draft_status_allowed(status: &str, override_review: bool) -> bool 
 
 #[tauri::command]
 pub(crate) fn set_outcome(
-    state: State<'_, AppState>,
+    state: Project,
     account_id: String,
     outcome: String,
 ) -> AppResult<ProspectPackage> {
     let connection = state.connection()?;
     db::set_outcome(&connection, &account_id, &outcome)?;
+    crate::projects::sync_flags(&connection)?;
+    crate::workflow::refresh_assessments(&connection, &account_id)?;
     db::get_package(&connection, &account_id)
 }
 
 #[tauri::command]
 pub(crate) fn set_suppression(
-    state: State<'_, AppState>,
+    state: Project,
     account_id: String,
     suppressed: bool,
 ) -> AppResult<ProspectPackage> {
     let connection = state.connection()?;
     db::set_suppression(&connection, &account_id, suppressed)?;
+    crate::projects::sync_flags(&connection)?;
+    crate::workflow::refresh_assessments(&connection, &account_id)?;
     db::get_package(&connection, &account_id)
 }
 
 #[tauri::command]
 pub(crate) async fn discover_public(
-    state: State<'_, AppState>,
+    state: Project,
     source: String,
     query: String,
 ) -> AppResult<Vec<DiscoveryResult>> {
@@ -483,7 +540,7 @@ pub(crate) async fn discover_public(
 }
 
 #[tauri::command]
-pub(crate) fn run_daily_scan(state: State<'_, AppState>) -> AppResult<i64> {
+pub(crate) fn run_daily_scan(state: Project) -> AppResult<i64> {
     let count = db::queue_daily_scan(&*state.connection()?)?;
     let app = state.inner().clone();
     tauri::async_runtime::spawn(async move {
@@ -493,41 +550,62 @@ pub(crate) fn run_daily_scan(state: State<'_, AppState>) -> AppResult<i64> {
 }
 
 #[tauri::command]
-pub(crate) fn list_jobs(state: State<'_, AppState>) -> AppResult<Vec<ResearchJob>> {
+pub(crate) fn list_jobs(state: Project) -> AppResult<Vec<ResearchJob>> {
     db::list_jobs(&*state.connection()?)
 }
 
 #[tauri::command]
-pub(crate) async fn ollama_health(state: State<'_, AppState>) -> Result<OllamaHealth, AppError> {
+pub(crate) async fn ollama_health(state: Project) -> Result<OllamaHealth, AppError> {
     Ok(local_model::ollama_health(&state.local_client).await)
 }
 
 #[tauri::command]
-pub(crate) fn get_searxng_url(state: State<'_, AppState>) -> AppResult<String> {
+pub(crate) fn get_searxng_url(state: Project) -> AppResult<String> {
     adapters::get_searxng_url(&*state.connection()?)
 }
 
 #[tauri::command]
-pub(crate) fn set_searxng_url(state: State<'_, AppState>, url: String) -> AppResult<String> {
+pub(crate) fn set_searxng_url(state: Project, url: String) -> AppResult<String> {
     adapters::set_searxng_url(&*state.connection()?, &url)
 }
 
 #[tauri::command]
-pub(crate) fn export_data(state: State<'_, AppState>) -> AppResult<String> {
+pub(crate) fn export_data(state: Project) -> AppResult<String> {
     let payload = db::export_json(&*state.connection()?)?;
-    let export_dir = state.app_data_dir.join("exports");
+    let export_dir = state
+        .app_data_dir
+        .parent()
+        .ok_or_else(|| AppError::Message("Missing backup folder.".into()))?
+        .join("Prospecting Workbench Backups");
     std::fs::create_dir_all(&export_dir)?;
-    let filename = format!(
-        "prospecting-workbench-{}.json",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-    );
-    let path = export_dir.join(filename);
-    std::fs::write(&path, serde_json::to_vec_pretty(&payload)?)?;
+    let path = export_dir.join(format!(
+        "prospects-{}-{}-{}.json",
+        state.project_id,
+        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        uuid::Uuid::new_v4()
+    ));
+    let bytes = serde_json::to_vec(&payload)?;
+    if bytes.len() > db::BACKUP_MAX_BYTES {
+        return Err(AppError::Message(
+            "This backup exceeds the restore limit.".into(),
+        ));
+    }
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
     Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
-pub(crate) async fn export_diagnostics(state: State<'_, AppState>) -> AppResult<String> {
+pub(crate) async fn export_diagnostics(state: Project) -> AppResult<String> {
     let health = local_model::ollama_health(&state.local_client).await;
     let payload = {
         let connection = state.connection()?;
@@ -565,28 +643,34 @@ pub(crate) async fn export_diagnostics(state: State<'_, AppState>) -> AppResult<
 }
 
 #[tauri::command]
-pub(crate) fn import_data(state: State<'_, AppState>, payload: String) -> AppResult<()> {
-    db::restore_json(&mut *state.connection()?, &payload)
+pub(crate) fn import_data(state: Project, payload: String) -> AppResult<()> {
+    let mut c = state.connection()?;
+    crate::workflow::require_idle(&c)?;
+    db::restore_json(&mut c, &payload)?;
+    crate::projects::clear_shared(&c)
 }
 
 #[tauri::command]
-pub(crate) fn clear_search_history(state: State<'_, AppState>) -> AppResult<()> {
-    db::clear_search_history(&*state.connection()?)
+pub(crate) fn clear_search_history(state: Project) -> AppResult<()> {
+    let c = state.connection()?;
+    crate::workflow::require_idle(&c)?;
+    db::clear_search_history(&c)
 }
 
 #[tauri::command]
-pub(crate) fn clear_prospects(state: State<'_, AppState>) -> AppResult<()> {
-    db::clear_prospects(&*state.connection()?)
+pub(crate) fn clear_prospects(state: Project) -> AppResult<()> {
+    let c = state.connection()?;
+    crate::workflow::require_idle(&c)?;
+    db::clear_prospects(&c)?;
+    crate::projects::clear_shared(&c)
 }
 
 #[tauri::command]
-pub(crate) fn delete_all_data(state: State<'_, AppState>) -> AppResult<()> {
-    db::delete_all(&*state.connection()?)?;
-    let exports = state.app_data_dir.join("exports");
-    if exports.is_dir() {
-        std::fs::remove_dir_all(exports)?;
-    }
-    Ok(())
+pub(crate) fn delete_all_data(state: Project) -> AppResult<()> {
+    let c = state.connection()?;
+    crate::workflow::require_idle(&c)?;
+    db::delete_all(&c)?;
+    crate::projects::clear_shared(&c)
 }
 
 #[cfg(test)]
@@ -599,4 +683,37 @@ mod command_policy_tests {
         assert!(!draft_status_allowed("researched", false));
         assert!(draft_status_allowed("needs_review", true));
     }
+}
+
+pub(crate) fn seed_search(
+    c: &mut rusqlite::Connection,
+    mut brief: SearchBrief,
+    seeds: Vec<AccountSeed>,
+) -> AppResult<SearchRun> {
+    if seeds.is_empty() || seeds.len() > 100 {
+        return Err(AppError::Message(
+            "Import between 1 and 100 companies per search.".into(),
+        ));
+    }
+    brief.id = uuid::Uuid::new_v4().to_string();
+    brief.approved = true;
+    signals::sanitize_rules(&mut brief.positive_signals);
+    let run = {
+        if !db::running_search_run_ids(c)?.is_empty() {
+            return Err(AppError::Message("Finish the current search first.".into()));
+        }
+
+        let tx = c.transaction()?;
+        let run = db::create_search_run(&tx, &brief)?;
+        for seed in seeds {
+            let account_id = db::import_seed(&tx, seed)?;
+            tx.execute("INSERT OR IGNORE INTO search_run_accounts(search_run_id,account_id,state,discovery_source,discovery_reason,created_at,updated_at,result_tier)
+            VALUES(?1,?2,'screening','Import','Provided by you. Website evidence is checked separately.',?3,?3,'excluded')",params![run.id,account_id,db::now()])?;
+        }
+        let result = db::get_search_run(&tx, &run.id)?;
+        tx.commit()?;
+        result
+    };
+
+    Ok(run)
 }

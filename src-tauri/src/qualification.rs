@@ -1,12 +1,15 @@
 use std::collections::HashSet;
 
-use crate::catalog;
 use crate::matcher::{self, Text};
 use crate::models::{
     CitedReason, FitAssessment, FitFeature, HardGate, ProspectPackage, SalesPlay, SearchBrief,
     TargetSegment,
 };
 use crate::regions;
+use crate::{catalog, db, signals};
+mod size;
+mod tv;
+pub(crate) use size::requested_sizes;
 
 /// Discovery records whose source query itself proved the organization type:
 /// an OpenStreetMap element returned by a category filter, or a Wikidata item
@@ -22,7 +25,66 @@ pub struct SearchQualification {
     pub rejection_reasons: Vec<String>,
 }
 
+fn current(item: &crate::models::Evidence) -> bool {
+    item.freshness == "fresh"
+        && !item
+            .quality_flags
+            .iter()
+            .any(|flag| matches!(flag.as_str(), "stale" | "contradictory" | "retired"))
+}
+
+pub(crate) fn official(package: &ProspectPackage, row: &crate::models::Evidence) -> bool {
+    current(row)
+        && row.account_id == package.account.id
+        && package.account.domain.as_ref().is_some_and(|domain| {
+            db::normalize_domain(&row.source_url).as_ref() == Some(domain)
+                && db::normalize_public_url(&row.source_url).is_some()
+        })
+}
+
+fn published_contact(package: &ProspectPackage, contact: &crate::models::ContactPoint) -> bool {
+    contact.account_id == package.account.id
+        && match contact.kind.as_str() {
+            "company_main" | "work_direct" => db::normalize_us_phone(&contact.value).is_some(),
+            "work_email" | "role_email" => db::normalize_email(&contact.value).is_some(),
+            _ => false,
+        }
+        && package.evidence.iter().any(|item| {
+            item.id == contact.evidence_id
+                && item.account_id == package.account.id
+                && current(item)
+                && (item.source_kind == "openstreetmap_record"
+                    || (item.source_kind != "user_import" && official(package, item)))
+        })
+}
+
+pub fn has_business_contact(package: &ProspectPackage) -> bool {
+    package
+        .contacts
+        .iter()
+        .any(|contact| published_contact(package, contact))
+}
+
 pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> SearchQualification {
+    // Only currently supported evidence may affect a decision. In particular
+    // an earlier, superseded excerpt must not hide a newer page or block a
+    // match, and a policy older than a week needs to be rechecked.
+    let tv = signals::is_tv_search(brief);
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(if tv { 7 } else { 30 });
+    let eligible = |row: &crate::models::Evidence| {
+        row.account_id == package.account.id
+            && current(row)
+            && chrono::DateTime::parse_from_rfc3339(&row.retrieved_at)
+                .is_ok_and(|seen| seen >= cutoff)
+    };
+    let mut filtered;
+    let package = if package.evidence.iter().all(eligible) {
+        package
+    } else {
+        filtered = package.clone();
+        filtered.evidence.retain(eligible);
+        &filtered
+    };
     let texts = evidence_texts(package);
     let corpus = Text::new(
         &package
@@ -103,6 +165,10 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         },
     ];
 
+    if tv {
+        return tv::assess(package, brief, hard_gates);
+    }
+
     let mut features = Vec::new();
     for segment in &brief.segments {
         let (label, evidence_ids) = if segment.id == catalog::GENERAL_BUSINESS {
@@ -153,12 +219,43 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
             confidence: "medium".into(),
         });
     }
+    size::assess(package, brief, &mut hard_gates, &mut features);
+    let has_route = has_business_contact(package);
+    hard_gates.push(HardGate {
+        label: "Published business contact".into(),
+        status: if has_route { "pass" } else { "unknown" }.into(),
+        reason: if has_route {
+            "A published email address or business phone is backed by current evidence."
+        } else {
+            "No current published business email or phone was found."
+        }
+        .into(),
+    });
     // One sentence is one piece of evidence. Keyed on the excerpt text rather
     // than the row id, because the same line can be stored under two rows.
     let mut awarded_excerpts = HashSet::new();
+    let mut awarded_keywords = HashSet::new();
     for rule in &brief.positive_signals {
         let matched = signal_matches(package, &texts, &rule.keywords);
-        if matched.is_empty() && rule.hard_gate {
+        let mut available = matched
+            .into_iter()
+            .filter(|item| !awarded_excerpts.contains(&matcher::normalized(&item.excerpt)))
+            .collect::<Vec<_>>();
+        available
+            .sort_by_key(|item| !(item.source_kind == "rule_excerpt" && item.title == rule.label));
+        // Repeating a rule under a different label does not create an
+        // independent signal even when the same keyword appears twice.
+        let mut keywords = rule
+            .keywords
+            .iter()
+            .map(|k| matcher::normalized(k))
+            .collect::<Vec<_>>();
+        keywords.sort();
+        keywords.dedup();
+        if awarded_keywords.contains(&keywords) {
+            available.clear();
+        }
+        if available.is_empty() && rule.hard_gate {
             hard_gates.push(HardGate {
                 label: format!("Required signal: {}", rule.label),
                 // Absent evidence is not counter-evidence, so this is unknown
@@ -174,27 +271,16 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         // extracted for this very rule. Consuming every matching sentence
         // starved later rules: a line that mentions "literary department"
         // and "submissions" must still be available to the submissions rule.
-        let mut available = matched
-            .into_iter()
-            .filter(|item| !awarded_excerpts.contains(&matcher::normalized(&item.excerpt)))
-            .collect::<Vec<_>>();
-        available
-            .sort_by_key(|item| !(item.source_kind == "rule_excerpt" && item.title == rule.label));
         if let Some(first) = available.first() {
             awarded_excerpts.insert(matcher::normalized(&first.excerpt));
-        }
-        let evidence_ids = available
-            .into_iter()
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        if !evidence_ids.is_empty() {
+            awarded_keywords.insert(keywords);
             features.push(FitFeature {
                 rule_id: rule.id.clone(),
                 label: rule.label.clone(),
                 component: rule.component.clone(),
                 value: "present".into(),
                 points_awarded: rule.points.clamp(0, 100),
-                evidence_ids,
+                evidence_ids: vec![first.id.clone()],
                 confidence: "high".into(),
             });
         }
@@ -214,6 +300,21 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         .clamp(0, 100);
     let persona_fit = persona_score(package, &brief.target_personas);
     let evidence_contactability = evidence_score(package, identity_pass);
+    let signals = features
+        .iter()
+        .filter(|feature| {
+            feature.component == "signal"
+                && feature.points_awarded > 0
+                && !feature.evidence_ids.is_empty()
+        })
+        .map(|feature| feature.rule_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    hard_gates.push(HardGate {
+        label: "Two independent signals".into(),
+        status: if signals >= 2 { "pass" } else { "unknown" }.into(),
+        reason: format!("Found {signals} distinct product signals with separate supporting quotes. At least two are required."),
+    });
     let failed = hard_gates.iter().any(|gate| gate.status == "fail");
     let unknown = hard_gates.iter().any(|gate| gate.status == "unknown");
     let total = if failed {
@@ -226,9 +327,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
             evidence_contactability,
         )
     };
-    let direct_signal = features
-        .iter()
-        .any(|feature| feature.component == "signal" && !feature.evidence_ids.is_empty());
+    let direct_signal = signals > 0;
     let evidence_confidence = evidence_confidence(package, identity_pass);
     let mut rejection_reasons = Vec::new();
     if failed {
@@ -444,6 +543,10 @@ fn signal_matches<'a>(
         .zip(texts)
         .filter(|(item, text)| {
             let trusted_kind = !item.source_kind.ends_with("_record")
+                && !matches!(
+                    item.source_kind.as_str(),
+                    "tv_policy" | "tv_form" | "size_excerpt"
+                )
                 && item.source_kind != "user_import"
                 && item.source_kind != "persona_excerpt"
                 && (!PAGE_LEVEL_KINDS.contains(&item.source_kind.as_str())
@@ -452,12 +555,9 @@ fn signal_matches<'a>(
             // `incomplete` flag fires on any excerpt under 48 characters, which
             // silently discarded short but perfectly valid workflow evidence
             // such as "24/7 emergency service".
-            let usable = item.freshness != "stale"
-                && !item
-                    .quality_flags
-                    .iter()
-                    .any(|flag| flag == "contradictory");
-            trusted_kind && usable && needles.iter().any(|needle| matches_keyword(text, needle))
+            trusted_kind
+                && official(package, item)
+                && needles.iter().any(|needle| matches_keyword(text, needle))
         })
         .map(|(item, _)| item)
         .collect()
@@ -608,6 +708,10 @@ fn geography_matches(package: &ProspectPackage, geography: &str, corpus: &Text) 
         };
     };
     if let Some(found) = location.and_then(regions::place) {
+        if let Some(city) = regions::requested_city(requested) {
+            return found.state == wanted.state
+                && location.is_some_and(|value| Text::new(value).mentions(&format!("\"{city}\"")));
+        }
         return match (wanted.metro, found.metro) {
             (Some(metro), Some(found_metro)) => found_metro == metro,
             // A suburb the metro table does not name (Gilbert, AZ in a Phoenix
@@ -615,6 +719,9 @@ fn geography_matches(package: &ProspectPackage, geography: &str, corpus: &Text) 
             // much as its address can say; a different state is a mismatch.
             _ => found.state == wanted.state,
         };
+    }
+    if let Some(city) = regions::requested_city(requested) {
+        return corpus.mentions(&format!("\"{city}\"")) && corpus.mentions(wanted.state);
     }
     match wanted.metro {
         Some(metro) => corpus.mentions(metro.trim_end_matches(" metro")),
@@ -683,13 +790,13 @@ fn evidence_score(package: &ProspectPackage, identity_pass: bool) -> i64 {
     let contact = if package
         .contacts
         .iter()
-        .any(|item| item.kind.contains("email"))
+        .any(|item| item.kind.contains("email") && published_contact(package, item))
     {
         40
     } else if package
         .contacts
         .iter()
-        .any(|item| item.kind == "company_main")
+        .any(|item| !item.kind.contains("email") && published_contact(package, item))
     {
         25
     } else {
@@ -771,7 +878,7 @@ mod tests {
                 source_kind: "company_page".into(),
                 title: "Emergency plumbing".into(),
                 excerpt: "Acme provides 24 hour emergency plumbing. Call now for service.".into(),
-                retrieved_at: "now".into(),
+                retrieved_at: crate::db::now(),
                 published_at: None,
                 content_hash: "h".into(),
                 confidence: "high".into(),
@@ -786,6 +893,22 @@ mod tests {
             latest_outcome: None,
             discovery_context: None,
         }
+    }
+
+    fn add_second_signal(package: &mut ProspectPackage, brief: &mut SearchBrief) {
+        let mut second = package.evidence[0].clone();
+        second.id = "schedule".into();
+        second.source_kind = "company_page".into();
+        second.title = "Appointments".into();
+        second.excerpt = "Schedule an appointment at a time that works for your business.".into();
+        second.source_url = "https://acme.example/appointments".into();
+        package.evidence.push(second);
+        brief
+            .positive_signals
+            .push(crate::signals::rule_from_template(
+                crate::signals::template("appointment").unwrap(),
+                "pack",
+            ));
     }
 
     #[test]
@@ -825,7 +948,11 @@ mod tests {
             prompt_version: crate::models::SEARCH_PROMPT_VERSION.into(),
             created_at: "now".into(),
         };
-        let result = assess_for_search(&package(), &brief);
+        let mut package = package();
+        assert_eq!(assess_for_search(&package, &brief).state, "needs_review");
+        let mut brief = brief;
+        add_second_signal(&mut package, &mut brief);
+        let result = assess_for_search(&package, &brief);
         assert_eq!(result.state, "qualified");
         assert!(result.assessment.total >= 45);
         assert!(result
@@ -854,7 +981,7 @@ mod tests {
                 source_kind: "openstreetmap_record".into(),
                 title: "OpenStreetMap discovery record".into(),
                 excerpt: "Acme Plumbing: Mapped plumber in the bounded Philadelphia metro sample; location established by the bounded search area, not a published address.".into(),
-                retrieved_at: "now".into(),
+                retrieved_at: crate::db::now(),
                 published_at: None,
                 content_hash: "h2".into(),
                 confidence: "medium".into(),
@@ -899,6 +1026,8 @@ mod tests {
             created_at: "now".into(),
         };
 
+        let mut brief = brief;
+        add_second_signal(&mut package, &mut brief);
         let result = assess_for_search(&package, &brief);
         let geography_gate = result
             .assessment
@@ -1174,7 +1303,9 @@ mod tests {
                 hard_gate: false,
                 origin: "pack".into(),
             });
-        assert_eq!(assess_for_search(&package(), &brief).state, "qualified");
+        let mut package = package();
+        add_second_signal(&mut package, &mut brief);
+        assert_eq!(assess_for_search(&package, &brief).state, "qualified");
         brief
             .positive_signals
             .push(crate::models::QualificationRule {
@@ -1186,7 +1317,7 @@ mod tests {
                 hard_gate: true,
                 origin: "pack".into(),
             });
-        let result = assess_for_search(&package(), &brief);
+        let result = assess_for_search(&package, &brief);
         assert_eq!(result.state, "needs_review");
         assert!(result
             .rejection_reasons
@@ -1225,6 +1356,12 @@ mod tests {
         package.account.location = Some("United States".into());
         package.evidence[0].excerpt = "Plumbing.".into();
         assert_eq!(gate(&package, "Austin, TX, United States"), "unknown");
+        package.account.location = Some("Portland, OR, United States".into());
+        assert_eq!(gate(&package, "Portland, ME"), "fail");
+        package.account.location = Some("Augusta, ME, United States".into());
+        assert_eq!(gate(&package, "Portland, ME"), "unknown");
+        package.account.location = Some("Portland, ME, United States".into());
+        assert_eq!(gate(&package, "Portland, ME"), "pass");
     }
 
     /// Addresses as the map source writes them, from the live evaluation: a

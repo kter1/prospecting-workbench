@@ -10,6 +10,8 @@ mod local_model;
 mod matcher;
 mod models;
 mod photon;
+mod pilot;
+mod projects;
 mod qualification;
 mod regions;
 mod research;
@@ -18,6 +20,7 @@ mod search_run;
 mod signals;
 mod technology;
 mod wikidata;
+mod workflow;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -35,6 +38,7 @@ use crate::models::*;
 #[derive(Clone)]
 struct AppState {
     database: Arc<Mutex<Connection>>,
+    project_id: String,
     /// Reaches public hosts only: its resolver refuses private addresses.
     client: Client,
     /// Reaches the two services the user runs on this machine, Ollama and an
@@ -67,14 +71,18 @@ impl research::PageCache for AppState {
     }
 
     fn page(&self, account_id: &str, url: &url::Url) -> Option<safety::FetchResult> {
-        db::cached_page(&*self.connection().ok()?, account_id, url.as_str())
+        let connection = self.connection().ok()?;
+        let _ = projects::reuse_page(&connection, account_id, url.as_str());
+        db::cached_page(&connection, account_id, url.as_str())
             .ok()
             .flatten()
     }
 
     fn store_page(&self, account_id: &str, url: &url::Url, page: &safety::FetchResult) {
         if let Ok(connection) = self.connection() {
-            let _ = db::store_page(&connection, account_id, url.as_str(), page);
+            if db::store_page(&connection, account_id, url.as_str(), page).is_ok() {
+                let _ = projects::share_page(&connection, account_id, url.as_str());
+            }
         }
     }
 }
@@ -83,14 +91,42 @@ impl research::PageCache for AppState {
 /// headless evaluation records it. Searching never needs the window itself.
 type ProgressSink = Arc<dyn Fn(&SearchRunProgress) + Send + Sync>;
 
-fn window_progress_sink(app: &AppHandle) -> ProgressSink {
+fn window_progress_sink(app: &AppHandle, state: &AppState) -> ProgressSink {
+    let event = state.event("search-run-progress");
     let app = app.clone();
+    let state = state.clone();
+    let last = Mutex::new(HashMap::<String, Vec<u8>>::new());
     Arc::new(move |progress| {
-        let _ = app.emit("search-run-progress", progress);
+        let mut update = progress.clone();
+        let count = progress.researched_count;
+        // Send the first results immediately, then only changed rows on ranking
+        // boundaries. A periodic snapshot recovers from missed webview events.
+        if !progress.finished
+            && (count == 0 || (count - 1) % progress.result_limit.clamp(1, 5) == 0)
+        {
+            if let Ok(c) = state.connection() {
+                if let (Ok(run), Ok(mut previous)) =
+                    (db::get_search_run(&c, &progress.id), last.lock())
+                {
+                    for row in run.accounts {
+                        if let Ok(bytes) = serde_json::to_vec(&row) {
+                            if previous.get(&row.account.id) != Some(&bytes) {
+                                previous.insert(row.account.id.clone(), bytes);
+                                update.changed.push(row);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = app.emit(&event, &update);
     })
 }
 
 impl AppState {
+    fn event(&self, name: &str) -> String {
+        format!("{name}:{}", self.project_id)
+    }
     /// The client for a SearXNG instance: the local one only when the user
     /// configured a loopback URL, the public one for anything else.
     fn searxng_client(&self, configured: &str) -> &Client {
@@ -141,20 +177,10 @@ pub fn run() {
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&app_data_dir)?;
-            let connection = db::open(&app_data_dir.join("prospecting.sqlite3"))?;
-            let mut resumable_searches = db::running_search_run_ids(&connection)?;
-            let resumable_search = resumable_searches.pop();
-            for stale_run in resumable_searches {
-                db::finish_search_run(
-                    &connection,
-                    &stale_run,
-                    "cancelled",
-                    Some("Interrupted because a newer search was active."),
-                )?;
-            }
             let client = build_client()?;
             let state = AppState {
-                database: Arc::new(Mutex::new(connection)),
+                database: Arc::new(Mutex::new(Connection::open_in_memory()?)),
+                project_id: "default".into(),
                 fetcher: Arc::new(research::PublicFetcher {
                     client: client.clone(),
                 }),
@@ -163,40 +189,40 @@ pub fn run() {
                 app_data_dir,
                 robots: Arc::default(),
             };
-            let background = state.clone();
-            let search_background = state.clone();
-            let generation_background = state.clone();
-            let search_app = app.handle().clone();
-            let generation_app = app.handle().clone();
-            app.manage(state);
-            tauri::async_runtime::spawn(async move {
-                let _ = jobs::process_pending_jobs(background).await;
-            });
-            tauri::async_runtime::spawn(async move {
-                if let Some(run_id) = resumable_search {
-                    let sink = window_progress_sink(&search_app);
-                    if let Err(error) =
-                        search_run::execute_search_run(&search_background, &sink, &run_id).await
-                    {
-                        if let Ok(connection) = search_background.connection() {
-                            let _ = db::finish_search_run(
-                                &connection,
-                                &run_id,
-                                "failed",
-                                Some(&error.to_string()),
-                            );
-                        }
-                    }
+            let workspace = projects::Workspace::new(state.app_data_dir.clone(), state)?;
+            let handles = workspace.states()?;
+            app.manage(workspace);
+            for state in handles {
+                let resumable = db::running_search_run_ids(&*state.connection()?)?;
+                for id in resumable {
+                    commands::launch_search(app.handle().clone(), state.clone(), id);
                 }
-            });
-            tauri::async_runtime::spawn(async move {
-                let _ =
-                    jobs::process_pending_generation_jobs(generation_background, generation_app)
-                        .await;
-            });
+                let background = state.clone();
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = jobs::process_pending_jobs(background).await;
+                    let _ = jobs::process_pending_generation_jobs(state, handle).await;
+                });
+            }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.app_handle().exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            projects::list_projects,
+            projects::save_project,
+            workflow::inbox,
+            workflow::save_notes,
+            workflow::read_activity,
+            workflow::set_schedule,
+            workflow::run_due,
+            workflow::prospect_detail,
+            workflow::validate_outreach,
+            commands::resume_search,
+            commands::import_for_search,
             commands::bootstrap_app,
             commands::save_sales_play,
             commands::propose_sales_play,

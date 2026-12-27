@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -107,6 +107,8 @@ fn empty_page(url: &Url) -> FetchResult {
         links: Vec::new(),
         etag: None,
         modified_at: None,
+        cached_at: None,
+        tv_form: None,
         technologies: Vec::new(),
     }
 }
@@ -124,6 +126,34 @@ pub struct Crawl<'a> {
     pub page_budget: usize,
     /// No new fetch starts after this. Facts gathered before it are kept.
     pub deadline: Instant,
+}
+
+/// Only pages confirmed on this crawl can replace earlier observations.
+#[derive(Default)]
+pub(crate) struct CrawlReport {
+    pub facts: Vec<ResearchFact>,
+    pub checked: HashSet<String>,
+    pub cached: HashMap<String, String>,
+}
+
+fn removed(error: &AppError) -> bool {
+    let message = error.to_string();
+    message.starts_with("Source returned HTTP 404 ")
+        || message.starts_with("Source returned HTTP 410 ")
+}
+
+const TV_PATHS: &[&str] = &[
+    "submission",
+    "pitch",
+    "querie",
+    "query",
+    "writer",
+    "development",
+    "policies",
+];
+
+fn tv_requested(focus: &[QualificationRule]) -> bool {
+    focus.iter().any(|rule| rule.id.starts_with("tv_"))
 }
 
 impl Crawl<'_> {
@@ -154,9 +184,16 @@ impl Crawl<'_> {
     }
 
     /// A page from the cache, or fetched within the remaining time.
-    async fn page(&self, account_id: &str, url: &Url) -> AppResult<(FetchResult, bool)> {
-        if let Some(page) = self.cache.page(account_id, url) {
-            return Ok((page, false));
+    async fn page(
+        &self,
+        account_id: &str,
+        url: &Url,
+        force_live: bool,
+    ) -> AppResult<(FetchResult, bool)> {
+        if !force_live {
+            if let Some(page) = self.cache.page(account_id, url) {
+                return Ok((page, false));
+            }
         }
         let left = self
             .remaining()
@@ -180,7 +217,13 @@ impl Crawl<'_> {
         Ok((page, true))
     }
 
+    #[cfg(test)]
     pub async fn run(&self, account: &Account) -> AppResult<Vec<ResearchFact>> {
+        Ok(self.observe(account, false).await?.facts)
+    }
+
+    pub async fn observe(&self, account: &Account, force_live: bool) -> AppResult<CrawlReport> {
+        let mut report = CrawlReport::default();
         let root = account
             .website_url
             .as_deref()
@@ -200,7 +243,15 @@ impl Crawl<'_> {
                 "The company's robots.txt does not permit reading its homepage.".into(),
             ));
         }
-        let (homepage, _) = self.page(&account.id, &root).await?;
+        let (homepage, home_live) = match self.page(&account.id, &root, force_live).await {
+            Ok(page) => page,
+            Err(error) if removed(&error) => {
+                report.checked.insert(root.to_string());
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        };
+        let tv = tv_requested(self.focus);
         let mut urls = vec![root.clone()];
         let root_host = root
             .host_str()
@@ -238,6 +289,9 @@ impl Crawl<'_> {
                         return None;
                     }
                     let path = link.path().to_ascii_lowercase();
+                    if tv && TV_PATHS.iter().any(|part| path.contains(part)) {
+                        return Some((50, link));
+                    }
                     let slug = PAGE_SLUGS.iter().any(|part| path.contains(part));
                     let relevance = path
                         .split(|character: char| !character.is_ascii_alphanumeric())
@@ -249,7 +303,20 @@ impl Crawl<'_> {
             // Stable: equally relevant links keep the order the site lists them.
             ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
             urls.extend(ranked.into_iter().map(|(_, link)| link.clone()));
-            for path in ["/contact", "/about", "/careers", "/news"] {
+            let paths: &[&str] = if tv {
+                &[
+                    "/submissions",
+                    "/contact",
+                    "/pitch",
+                    "/queries",
+                    "/writers",
+                    "/development",
+                    "/policies",
+                ]
+            } else {
+                &["/contact", "/about", "/careers", "/news"]
+            };
+            for path in paths {
                 if let Ok(url) = root.join(path) {
                     urls.push(url);
                 }
@@ -269,8 +336,8 @@ impl Crawl<'_> {
             if !seen.insert(canonical) || attempted >= self.page_budget {
                 continue;
             }
-            let page = if url == root {
-                homepage.clone()
+            let (page, live) = if url == root {
+                (homepage.clone(), home_live)
             } else {
                 if self.remaining().is_none() {
                     break;
@@ -289,18 +356,36 @@ impl Crawl<'_> {
                     continue;
                 }
                 attempted += 1;
-                match self.page(&account.id, &url).await {
+                match self.page(&account.id, &url, force_live).await {
                     Ok((page, fetched)) => {
                         if fetched {
                             tokio::time::sleep(Duration::from_millis(150)).await;
                         }
-                        page
+                        (page, fetched)
                     }
-                    Err(_) => continue,
+                    Err(error) => {
+                        if removed(&error) {
+                            report.checked.insert(url.to_string());
+                        }
+                        continue;
+                    }
                 }
             };
             if url == root {
                 attempted += 1;
+            }
+            if !page.text.trim().is_empty()
+                || page.tv_form.is_some()
+                || !page.technologies.is_empty()
+            {
+                if live {
+                    report.checked.insert(url.to_string());
+                    report.checked.insert(page.final_url.to_string());
+                } else if let Some(timestamp) = page.cached_at.as_ref() {
+                    report
+                        .cached
+                        .insert(page.final_url.to_string(), timestamp.clone());
+                }
             }
             for id in &page.technologies {
                 if let Some(technology) = crate::technology::find(id) {
@@ -309,17 +394,18 @@ impl Crawl<'_> {
                     }
                 }
             }
-            if page.text.trim().is_empty() {
+            if page.text.trim().is_empty() && page.tv_form.is_none() {
                 continue;
             }
             results.extend(extract_facts(account, page, self.focus, self.personas));
         }
-        if results.is_empty() {
+        if results.is_empty() && report.checked.is_empty() {
             return Err(AppError::Message(
                 "No permitted, readable public pages were found.".into(),
             ));
         }
-        Ok(results)
+        report.facts = results;
+        Ok(report)
     }
 }
 
@@ -376,6 +462,92 @@ pub(crate) fn extract_facts(
                 vec![(signal.into(), excerpt, "high".into())]
             },
         };
+    // The readable page excerpt is bounded. A published address or phone
+    // outside that excerpt needs its own exact, checkable citation.
+    let published = std::mem::take(&mut facts[0].contacts);
+    for contact in published.into_iter().take(32) {
+        let value = &contact.1;
+        let contains = |text: &str| {
+            if contact.0.ends_with("email") {
+                text.to_ascii_lowercase().contains(value)
+            } else {
+                text.chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+                    .contains(value.trim_start_matches("+1"))
+            }
+        };
+        if contains(&facts[0].excerpt) {
+            facts[0].contacts.push(contact);
+        } else if let Some(line) = page
+            .text
+            .lines()
+            .find(|line| contains(line) && line.chars().count() <= 500)
+        {
+            let mut citation = line_fact("contact_record", page.title.clone(), line.to_owned(), "");
+            citation.contacts.push(contact);
+            facts.push(citation);
+        }
+    }
+    if tv_requested(focus) {
+        static POLICY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"(?i)submiss|submit|query|queries|pitch|unsolicited|represent|agent|writer|attachment|one[- ]page|bible|screenplay|logline|deadline|opening|clos(ed|ing)|television|pilot|series|script|materials|release form|@").unwrap()
+        });
+        let policy_path = TV_PATHS
+            .iter()
+            .any(|part| page.final_url.path().to_ascii_lowercase().contains(part));
+        // Keep policy context and limits next to the invitation. Never
+        // manufacture a positive statement by stripping negations or dates.
+        let mut excerpt = String::new();
+        let parts = page
+            .text
+            .lines()
+            .flat_map(|line| line.split_inclusive(". "))
+            .map(str::trim)
+            .filter(|line| {
+                !line.is_empty()
+                    && line.chars().count() <= 500
+                    && (policy_path || POLICY.is_match(line))
+            })
+            .take(80);
+        for line in parts {
+            if excerpt.chars().count() + line.chars().count() + 1 > 500 && !excerpt.is_empty() {
+                facts.push(line_fact(
+                    "tv_policy",
+                    page.title.clone(),
+                    std::mem::take(&mut excerpt),
+                    "",
+                ));
+            }
+            if !excerpt.is_empty() {
+                excerpt.push('\n');
+            }
+            excerpt.push_str(line);
+        }
+        if !excerpt.is_empty() {
+            facts.push(line_fact("tv_policy", page.title.clone(), excerpt, ""));
+        }
+        if let Some(labels) = &page.tv_form {
+            facts.push(line_fact("tv_form", page.title.clone(), labels.clone(), ""));
+        }
+    }
+    static HEADCOUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:\d[\d,]*(?:[-– ]+\d+)?\+?\s+(?:employees|technicians|staff|workers|team members|people)|(?:team|workforce|staff) of \d+)\b").unwrap()
+    });
+    for (line, _) in lines
+        .iter()
+        .filter(|(line, _)| HEADCOUNT.is_match(line))
+        .take(8)
+    {
+        facts.push(line_fact(
+            "size_excerpt",
+            page.title.clone(),
+            line.chars().take(500).collect(),
+            "",
+        ));
+    }
     // Each rule takes the first supporting line no earlier rule claimed, so a
     // page with distinct evidence for two rules yields two distinct quotes
     // rather than one line credited once.
@@ -458,17 +630,9 @@ fn technology_fact(technology: &crate::technology::Technology, page: &FetchResul
     }
 }
 
-/// The matched line, with the following line appended when the match alone is
-/// too short to read as evidence.
+/// Do not attach an unrelated next sentence to a short rule match.
 fn excerpt_around(lines: &[(&str, Text)], index: usize) -> String {
-    let mut excerpt = lines[index].0.to_string();
-    if excerpt.chars().count() < 48 {
-        if let Some((next, _)) = lines.get(index + 1) {
-            excerpt.push(' ');
-            excerpt.push_str(next);
-        }
-    }
-    excerpt.chars().take(500).collect()
+    lines[index].0.chars().take(500).collect()
 }
 
 /// Pages where a business introduces its people.
@@ -568,13 +732,7 @@ fn extract_fact(account: &Account, page: FetchResult) -> ResearchFact {
             contacts.push((kind.into(), email, "high".into()));
         }
     }
-    if matches!(source_kind.as_str(), "contact_page" | "company_page")
-        && page
-            .final_url
-            .path()
-            .to_ascii_lowercase()
-            .contains("contact")
-    {
+    if matches!(source_kind.as_str(), "contact_page" | "company_page") {
         static PHONE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
                 r"(?:\+?1[ .\-]?)?(?:\([2-9][0-9]{2}\)|[2-9][0-9]{2})[ .\-][0-9]{3}[ .\-][0-9]{4}",
@@ -689,8 +847,32 @@ mod tests {
     }
 
     #[test]
+    fn research_collects_policy_conditions_and_quotes_contacts_beyond_the_page_excerpt() {
+        let mut page = empty_page(&Url::parse("https://acme.example/submissions").unwrap());
+        page.text=format!("{}\nWe welcome queries for television pilots. No attachments.\nSend queries to queries@acme.example.\nWe are a team of 12 employees.",
+            "Background on the production company. ".repeat(24));
+        page.tv_form = Some("Pilot title\nSubmit pitch".into());
+        let mut rules = crate::signals::default_focus();
+        rules[0].id = "tv_queries".into();
+        let facts = extract_facts(&account(), page, &rules, &[]);
+        assert!(facts
+            .iter()
+            .any(|f| f.source_kind == "tv_policy" && f.excerpt.contains("No attachments.")));
+        assert!(facts
+            .iter()
+            .any(|f| f.source_kind == "tv_form" && f.excerpt.contains("Submit pitch")));
+        assert!(facts
+            .iter()
+            .any(|f| f.source_kind == "size_excerpt" && f.excerpt.contains("12 employees")));
+        assert!(facts.iter().any(|f| f
+            .contacts
+            .iter()
+            .any(|(_, value, _)| value == "queries@acme.example" && f.excerpt.contains(value))));
+    }
+
+    #[test]
     fn keeps_only_same_domain_business_email() {
-        let page = FetchResult { final_url: Url::parse("https://acme.example/contact").unwrap(), title: "Contact".into(), text: "Contact sales@acme.example or personal@gmail.com.\nCall (212) 555-0100 for our business office.".into(), links: vec![], etag: None, modified_at: None, technologies: vec![] };
+        let page = FetchResult { final_url: Url::parse("https://acme.example/contact").unwrap(), title: "Contact".into(), text: "Contact sales@acme.example or personal@gmail.com.\nCall (212) 555-0100 for our business office.".into(), links: vec![], etag: None, modified_at: None, cached_at: None, tv_form: None, technologies: vec![] };
         let fact = extract_fact(&account(), page);
         assert!(fact
             .contacts
@@ -715,6 +897,8 @@ mod tests {
             links: vec![],
             etag: None,
             modified_at: None,
+            cached_at: None,
+            tv_form: None,
             technologies: vec![],
         };
         let fact = extract_fact(&account(), page);
@@ -781,7 +965,7 @@ mod tests {
             text: "Acme provides routine maintenance for local customers.\nCall now for 24 hour emergency plumbing service.\nWe are hiring a dispatcher for our expanding service team.".into(),
             links: vec![],
             etag: None,
-            modified_at: None,
+            modified_at: None, cached_at: None, tv_form: None,
             technologies: vec![],
         };
         let facts = extract_facts(
@@ -826,7 +1010,7 @@ mod tests {
             ),
             links: vec![],
             etag: None,
-            modified_at: None,
+            modified_at: None, cached_at: None, tv_form: None,
             technologies: vec![],
         };
         let rule = crate::signals::rule_from_template(
@@ -888,6 +1072,8 @@ mod tests {
                     links: vec![Url::parse("https://acme.example/about").unwrap()],
                     etag: None,
                     modified_at: None,
+                    cached_at: None,
+                    tv_form: None,
                     // Stands in for markup detection, which has its own tests.
                     technologies: if text.contains("Book with us") {
                         vec!["calendly".into()]

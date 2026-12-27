@@ -16,10 +16,13 @@ pub fn cache_discoveries(
     Ok(())
 }
 
+/// Normalized public results, age in hours, and the original evidence time.
+pub type CachedDiscoveries = (Vec<DiscoveryResult>, i64, String);
+
 pub fn cached_discoveries(
     connection: &Connection,
     cache_key: &str,
-) -> AppResult<Option<(Vec<DiscoveryResult>, i64)>> {
+) -> AppResult<Option<CachedDiscoveries>> {
     let row: Option<(String, String)> = connection
         .query_row(
             "SELECT payload_json,fetched_at FROM discovery_cache WHERE cache_key=?1",
@@ -34,7 +37,7 @@ pub fn cached_discoveries(
             .signed_duration_since(fetched.with_timezone(&Utc))
             .num_hours()
             .max(0);
-        Ok((serde_json::from_str(&json)?, age))
+        Ok((serde_json::from_str(&json)?, age, fetched_at))
     })
     .transpose()
 }
@@ -51,7 +54,7 @@ pub fn cached_page(
 ) -> AppResult<Option<FetchResult>> {
     let row = connection
         .query_row(
-            "SELECT final_url,title,text,links_json,etag,modified_at,fetched_at,technologies_json FROM page_cache WHERE account_id=?1 AND url=?2",
+            "SELECT final_url,title,text,links_json,etag,modified_at,fetched_at,technologies_json,tv_form FROM page_cache WHERE account_id=?1 AND url=?2",
             params![account_id, url],
             |row| {
                 Ok((
@@ -63,12 +66,22 @@ pub fn cached_page(
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             },
         )
         .optional()?;
-    let Some((final_url, title, text, links_json, etag, modified_at, fetched_at, technologies)) =
-        row
+    let Some((
+        final_url,
+        title,
+        text,
+        links_json,
+        etag,
+        modified_at,
+        fetched_at,
+        technologies,
+        tv_form,
+    )) = row
     else {
         return Ok(None);
     };
@@ -97,6 +110,8 @@ pub fn cached_page(
         etag,
         modified_at,
         technologies: serde_json::from_str(&technologies).unwrap_or_default(),
+        tv_form,
+        cached_at: Some(fetched_at),
     }))
 }
 
@@ -108,11 +123,11 @@ pub fn store_page(
 ) -> AppResult<()> {
     let links = page.links.iter().map(url::Url::as_str).collect::<Vec<_>>();
     connection.execute(
-        "INSERT INTO page_cache(account_id,url,final_url,title,text,links_json,etag,modified_at,fetched_at,technologies_json)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        "INSERT INTO page_cache(account_id,url,final_url,title,text,links_json,etag,modified_at,fetched_at,technologies_json,tv_form)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
          ON CONFLICT(account_id,url) DO UPDATE SET final_url=excluded.final_url,title=excluded.title,text=excluded.text,
            links_json=excluded.links_json,etag=excluded.etag,modified_at=excluded.modified_at,fetched_at=excluded.fetched_at,
-           technologies_json=excluded.technologies_json",
+           technologies_json=excluded.technologies_json,tv_form=excluded.tv_form",
         params![
             account_id,
             url,
@@ -123,7 +138,8 @@ pub fn store_page(
             page.etag,
             page.modified_at,
             now(),
-            serde_json::to_string(&page.technologies)?
+            serde_json::to_string(&page.technologies)?,
+            page.tv_form
         ],
     )?;
     Ok(())

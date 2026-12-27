@@ -78,38 +78,53 @@ fn element_ids(payload: &Value) -> (Vec<i64>, Vec<i64>) {
     (nodes, ways)
 }
 
-async fn get_json(client: &Client, url: reqwest::Url) -> Option<Value> {
-    let response = tokio::time::timeout(
-        Duration::from_secs(REQUEST_SECONDS),
-        client.get(url).header("Accept", "application/json").send(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+async fn get_json(
+    client: &Client,
+    url: reqwest::Url,
+    source: &str,
+    key: &str,
+) -> Result<Value, String> {
+    let response = client
+        .get(url)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(REQUEST_SECONDS))
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "{source} {}",
+                if err.is_timeout() {
+                    "timed out"
+                } else {
+                    "request failed"
+                }
+            )
+        })?;
     if !response.status().is_success() {
-        return None;
+        return Err(format!("{source} HTTP {}", response.status().as_u16()));
     }
-    adapters::limited_json(response).await
+    adapters::limited_json(response)
+        .await
+        .filter(|payload| payload[key].is_array())
+        .ok_or_else(|| format!("{source} returned an unreadable or oversized response"))
 }
 
 /// Tags for a batch of nodes or ways, in Overpass's `elements` shape.
-async fn tags(client: &Client, kind: &str, ids: &[i64]) -> Option<Value> {
-    if ids.is_empty() {
-        return None;
-    }
+async fn tags(client: &Client, kind: &str, ids: &[i64]) -> Result<Value, String> {
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     let url = reqwest::Url::parse_with_params(
         &format!("{OSM_API}/{kind}.json"),
         &[(kind, list.as_str())],
     )
-    .ok()?;
-    get_json(client, url).await
+    .map_err(|_| "OpenStreetMap API URL could not be built".to_string())?;
+    get_json(client, url, "OpenStreetMap API", "elements").await
 }
 
 /// What the fallback found, and how many lookups it made.
 pub struct PhotonOutcome {
     pub results: Vec<DiscoveryResult>,
     pub lookups: usize,
+    pub failures: Vec<String>,
 }
 
 pub async fn discover(
@@ -122,6 +137,7 @@ pub async fn discover(
     let regions = regions::resolve(geography, rotation);
     let mut results = Vec::new();
     let mut lookups = 0;
+    let mut failures = Vec::new();
     'search: for region in regions.iter() {
         let Some(bbox) = photon_bbox(region.bbox) else {
             continue;
@@ -147,15 +163,33 @@ pub async fn discover(
                 ) else {
                     continue;
                 };
-                let Some(found) = get_json(client, url).await else {
-                    continue;
+                let found = match get_json(client, url, "Photon", "features").await {
+                    Ok(found) => found,
+                    Err(reason) => {
+                        let throttled = reason.ends_with("HTTP 429");
+                        failures.push(reason);
+                        if throttled {
+                            break 'search;
+                        }
+                        continue;
+                    }
                 };
                 let (nodes, ways) = element_ids(&found);
                 for (kind, ids) in [("nodes", nodes), ("ways", ways)] {
-                    if let Some(payload) = tags(client, kind, &ids).await {
-                        results.extend(adapters::parse_overpass_elements(
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    match tags(client, kind, &ids).await {
+                        Ok(payload) => results.extend(adapters::parse_overpass_elements(
                             &payload, category, region,
-                        ));
+                        )),
+                        Err(reason) => {
+                            let throttled = reason.ends_with("HTTP 429");
+                            failures.push(reason);
+                            if throttled {
+                                break 'search;
+                            }
+                        }
                     }
                 }
             }
@@ -164,6 +198,7 @@ pub async fn discover(
     PhotonOutcome {
         results: adapters::dedupe_discoveries(results, limit),
         lookups,
+        failures,
     }
 }
 

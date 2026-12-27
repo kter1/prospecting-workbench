@@ -10,6 +10,15 @@ use crate::ProgressSink;
 use crate::{adapters, db, local_model, photon, qualification, regions, wikidata};
 use std::time::Duration;
 
+struct SearchJob<'a>(&'a AppState, &'a str);
+impl Drop for SearchJob<'_> {
+    fn drop(&mut self) {
+        if let Ok(c) = self.0.connection() {
+            let _=c.execute("UPDATE jobs SET status='cancelled',completed_at=?2 WHERE id=?1 AND status IN ('pending','running')",rusqlite::params![self.1,db::now()]);
+        }
+    }
+}
+
 async fn process_search_candidate(
     state: &AppState,
     run_id: &str,
@@ -36,7 +45,10 @@ async fn process_search_candidate(
                 result_tier: "excluded",
             },
         )?;
+        // All search crawls have a durable owner. An aborted worker cannot
+        // leave a running job that prevents a restore or project reset.
         let job_id = create_job(state, Some(account_id), "quick_crawl")?;
+        let _guard = SearchJob(state, &job_id);
         execute_quick_research(state, account_id, &job_id, brief)
             .await
             .err()
@@ -52,6 +64,37 @@ async fn process_search_candidate(
     }
     let package = db::get_package(&*state.connection()?, account_id)?;
     let mut decision = qualification::assess_for_search(&package, brief);
+    // Spend the additional page budget only where a public site has
+    // already supplied a useful clue. A re-score never makes this second pass.
+    if research_error.is_none()
+        && decision.state == "needs_review"
+        && account.website_url.is_some()
+        && (crate::signals::is_tv_search(brief)
+            || decision.features.iter().any(|f| f.component == "signal"))
+        && db::search_run_reuse_source(&*state.connection()?, run_id)?.is_none()
+    {
+        let job_id = create_job(state, Some(account_id), "deep_check")?;
+        let _guard = SearchJob(state, &job_id);
+        match crate::jobs::execute_research_with_depth(
+            state,
+            account_id,
+            &job_id,
+            false,
+            &brief.positive_signals,
+            &brief.target_personas,
+        )
+        .await
+        {
+            Ok(()) => {
+                if db::search_run_is_cancelled(&*state.connection()?, run_id)? {
+                    return Ok(());
+                }
+                let updated = db::get_package(&*state.connection()?, account_id)?;
+                decision = qualification::assess_for_search(&updated, brief);
+            }
+            Err(e) => fail_job(state, &job_id, &e.to_string())?,
+        }
+    }
     if let Some(error) = research_error {
         decision.state = "failed".into();
         decision.rejection_reasons.push(format!(
@@ -90,10 +133,10 @@ async fn process_search_candidate(
 
 /// Emit a progress tick.
 ///
-/// Deliberately carries counters only. This fires once per researched
+/// The window adds changed rows at ranking boundaries. This fires once per researched
 /// candidate, so reading the full run here made the cost of each tick grow
 /// with the pool already researched, quadratic overall, and megabytes of IPC
-/// per tick at high candidate targets. The UI pages accounts in separately.
+/// per tick at high candidate targets.
 fn publish_search_progress(
     state: &AppState,
     sink: &ProgressSink,
@@ -159,13 +202,22 @@ async fn resolve_and_discover_reference_data(
     // proposes the kinds of organization that serve it, and those go first
     // because they are far likelier to be real Wikidata classes than raw
     // keywords from the sentence. Keyword pairs remain the offline fallback.
-    let mut phrases = local_model::propose_audience_types(&state.local_client, query)
-        .await
-        .unwrap_or_default();
+    let tv = crate::signals::is_tv_query(query);
+    let mut phrases = if tv {
+        Vec::new()
+    } else {
+        local_model::propose_audience_types(&state.local_client, query)
+            .await
+            .unwrap_or_default()
+    };
     let proposed = phrases.clone();
     phrases.extend(wikidata::candidate_phrases(terms));
 
-    let classes = wikidata::resolve_classes(&state.client, &phrases).await?;
+    let classes = if tv {
+        vec![wikidata::production_company_class()]
+    } else {
+        wikidata::resolve_classes(&state.client, &phrases).await?
+    };
     if classes.is_empty() {
         // Say exactly what was tried. "No usable candidates" on its own gives
         // the user nothing to act on.
@@ -255,6 +307,9 @@ async fn discover_candidates(
     // searches re-sample one bounding box and return the same companies.
     let rotation = db::search_rotation(&*state.connection()?, run_id)?;
     let mut results = Vec::new();
+    let mut early = tokio::task::JoinSet::new();
+    let mut started_ids = std::collections::HashSet::new();
+    let mut cached_records = std::collections::HashMap::new();
     let automatic_lanes = brief
         .discovery_lanes
         .iter()
@@ -270,6 +325,7 @@ async fn discover_candidates(
             lane_start,
             &format!("Searching {}", lane.label),
         )?;
+        let mut cached_at = None;
         let lane_outcome: AppResult<Vec<DiscoveryResult>> = match lane.source.as_str() {
             "overpass" => {
                 let mut categories = brief
@@ -287,10 +343,14 @@ async fn discover_candidates(
                 );
                 let cached = db::cached_discoveries(&*state.connection()?, &cache_key)?;
                 let backoff = db::source_backoff(&*state.connection()?, "overpass")?;
-                if let Some((cached_results, _age)) = cached.as_ref().filter(|(_, age)| *age < 24) {
+                if let Some((cached_results, _age, timestamp)) =
+                    cached.as_ref().filter(|(_, age, _)| *age < 24)
+                {
+                    cached_at = Some(timestamp.clone());
                     Ok(cached_results.clone())
                 } else if let Some(message) = backoff {
-                    if let Some((cached_results, age)) = cached {
+                    if let Some((cached_results, age, timestamp)) = cached {
+                        cached_at = Some(timestamp);
                         db::add_search_warning(
                             &*state.connection()?,
                             run_id,
@@ -375,7 +435,11 @@ async fn discover_candidates(
                                     run_id,
                                     SourceWarning {
                                         source: "OpenStreetMap Overpass".into(),
-                                        message: if fallback.results.is_empty() {
+                                        message: if fallback.results.is_empty()
+                                            && !fallback.failures.is_empty()
+                                        {
+                                            "Map lookups were incomplete. Retry this area.".into()
+                                        } else if fallback.results.is_empty() {
                                             format!(
                                                 "A second route to the same OpenStreetMap data (Photon and the OpenStreetMap API) was tried with {} lookups and also returned nothing.",
                                                 fallback.lookups
@@ -390,6 +454,22 @@ async fn discover_candidates(
                                         cache_age_hours: None,
                                     },
                                 )?;
+                                if !fallback.failures.is_empty() {
+                                    db::add_search_warning(
+                                        &*state.connection()?,
+                                        run_id,
+                                        SourceWarning {
+                                            source: "OpenStreetMap fallback".into(),
+                                            message: format!(
+                                                "{} lookups failed. {}",
+                                                fallback.failures.len(),
+                                                fallback.failures.join(" · ")
+                                            ),
+                                            used_cached_results: false,
+                                            cache_age_hours: None,
+                                        },
+                                    )?;
+                                }
                                 found = fallback.results;
                             }
                             // An empty answer is not cached: it is as likely a
@@ -421,7 +501,8 @@ async fn discover_candidates(
                                     detail,
                                 )?;
                             }
-                            if let Some((cached_results, age)) = cached {
+                            if let Some((cached_results, age, timestamp)) = cached {
+                                cached_at = Some(timestamp);
                                 db::add_search_warning(
                                     &*state.connection()?,
                                     run_id,
@@ -448,11 +529,15 @@ async fn discover_candidates(
                 let cache_key = format!("wikidata:{terms}:{scope}:r{rotation}");
                 let cached = db::cached_discoveries(&*state.connection()?, &cache_key)?;
                 let backoff = db::source_backoff(&*state.connection()?, "wikidata")?;
-                if let Some((cached_results, _age)) = cached.as_ref().filter(|(_, age)| *age < 24) {
+                if let Some((cached_results, _age, timestamp)) =
+                    cached.as_ref().filter(|(_, age, _)| *age < 24)
+                {
+                    cached_at = Some(timestamp.clone());
                     Ok(cached_results.clone())
                 } else if let Some(message) = backoff {
                     match cached {
-                        Some((cached_results, age)) => {
+                        Some((cached_results, age, timestamp)) => {
+                            cached_at = Some(timestamp);
                             db::add_search_warning(
                                 &*state.connection()?,
                                 run_id,
@@ -496,7 +581,18 @@ async fn discover_candidates(
                 }
             }
             source @ ("sec" | "usaspending") => {
-                adapters::discover(&state.client, None, source, &brief.query).await
+                adapters::discover(
+                    &state.client,
+                    None,
+                    source,
+                    &brief
+                        .segments
+                        .iter()
+                        .map(|s| s.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+                .await
             }
             "searxng" => {
                 let configured = adapters::get_searxng_url(&*state.connection()?)?;
@@ -506,7 +602,7 @@ async fn discover_candidates(
                         .segments
                         .first()
                         .map(|item| item.label.as_str())
-                        .unwrap_or(&brief.product_summary),
+                        .unwrap_or("company"),
                     brief
                         .positive_signals
                         .first()
@@ -525,7 +621,59 @@ async fn discover_candidates(
             _ => Ok(Vec::new()),
         };
         match lane_outcome {
-            Ok(mut lane_results) => results.append(&mut lane_results),
+            Ok(mut lane_results) => {
+                if let Some(time) = cached_at {
+                    for item in &lane_results {
+                        cached_records
+                            .insert((item.source.clone(), item.source_url.clone()), time.clone());
+                    }
+                }
+                // Check the first few sites while slower sources are still looking.
+                if started_ids.is_empty() && lane_total > 1 {
+                    lane_results.sort_by_key(|r| std::cmp::Reverse(discovery_priority(r, brief)));
+                    for item in lane_results
+                        .iter()
+                        .filter(|r| r.website_url.is_some())
+                        .take(3)
+                    {
+                        let id = db::import_discovery_result_at(
+                            &mut *state.connection()?,
+                            run_id,
+                            item,
+                            cached_records
+                                .get(&(item.source.clone(), item.source_url.clone()))
+                                .map(String::as_str),
+                        )?;
+                        if !started_ids.insert(id.clone()) {
+                            continue;
+                        }
+                        let (worker, task_id, plan, events) = (
+                            state.clone(),
+                            run_id.to_owned(),
+                            brief.clone(),
+                            sink.clone(),
+                        );
+                        early.spawn(async move {
+                            process_search_candidate(&worker, &task_id, &id, &plan).await?;
+                            db::finalize_search_ranking(
+                                &*worker.connection()?,
+                                &task_id,
+                                plan.qualification_threshold,
+                                plan.quality_band,
+                                plan.result_limit,
+                            )?;
+                            publish_search_progress(
+                                &worker,
+                                &events,
+                                &task_id,
+                                25,
+                                "First evidence ready",
+                            )
+                        });
+                    }
+                }
+                results.append(&mut lane_results)
+            }
             Err(error) => db::add_search_warning(
                 &*state.connection()?,
                 run_id,
@@ -555,13 +703,13 @@ async fn discover_candidates(
     });
     let mut seen = std::collections::HashSet::new();
     results.retain(|result| {
-        let key = result.domain.clone().unwrap_or_else(|| {
-            format!(
-                "{}|{}",
-                result.company_name.to_ascii_lowercase(),
-                result.source_url
-            )
-        });
+        let key = (
+            result.company_name.to_lowercase(),
+            result.location.clone(),
+            result.website_url.clone(),
+            result.source_external_id.clone(),
+            result.source_url.clone(),
+        );
         seen.insert(key)
     });
     results.truncate(candidate_budget);
@@ -577,16 +725,28 @@ async fn discover_candidates(
             "No usable candidates were returned by the enabled free sources. Review the source warning or use guided discovery.".into(),
         ));
     }
+    while let Some(result) = early.join_next().await {
+        result.map_err(|e| AppError::Message(e.to_string()))??;
+    }
     let total = results.len() as i64;
     db::set_search_run_counts(&*state.connection()?, run_id, total, 0)?;
     db::set_search_run_progress(&*state.connection()?, run_id, 0, total)?;
     let mut candidate_ids = Vec::with_capacity(results.len());
-    let mut seen_accounts = std::collections::HashSet::new();
+    let mut seen_accounts = started_ids;
     for result in results {
         if db::search_run_is_cancelled(&*state.connection()?, run_id)? {
             return Ok(None);
         }
-        let account_id = db::import_discovery_result(&mut *state.connection()?, run_id, &result)?;
+        let account_id = if let Some(time) =
+            cached_records.get(&(result.source.clone(), result.source_url.clone()))
+        {
+            db::import_discovery_result_at(&mut *state.connection()?, run_id, &result, Some(time))?
+        } else {
+            db::import_discovery_result(&mut *state.connection()?, run_id, &result)?
+        };
+        if !seen_accounts.insert(account_id.clone()) {
+            continue;
+        }
         db::update_search_run_account(
             &*state.connection()?,
             run_id,
@@ -602,9 +762,7 @@ async fn discover_candidates(
                 result_tier: "excluded",
             },
         )?;
-        if seen_accounts.insert(account_id.clone()) {
-            candidate_ids.push(account_id);
-        }
+        candidate_ids.push(account_id);
     }
     Ok(Some(candidate_ids))
 }
@@ -623,32 +781,47 @@ pub(crate) async fn execute_search_run(
     // discovering new ones, so edited rules can be judged against the same
     // companies, and their recently read pages come from the page cache.
     let reuse_from = db::search_run_reuse_source(&*state.connection()?, run_id)?;
-    let candidate_ids = match reuse_from {
-        Some(source) => {
-            let ids = db::copy_search_candidates(&*state.connection()?, &source, run_id)?;
-            if ids.is_empty() {
-                return Err(AppError::Message(
-                    "The earlier search has no candidates to re-score.".into(),
-                ));
+    let existing = db::get_search_run(&*state.connection()?, run_id)?;
+    let candidate_ids = if !existing.accounts.is_empty() {
+        existing
+            .accounts
+            .into_iter()
+            .filter(|r| matches!(r.state.as_str(), "discovered" | "screening" | "researching"))
+            .map(|r| r.account.id)
+            .collect()
+    } else {
+        match reuse_from {
+            Some(source) => {
+                let ids = db::copy_search_candidates(&*state.connection()?, &source, run_id)?;
+                if ids.is_empty() {
+                    return Err(AppError::Message(
+                        "The earlier search has no candidates to re-score.".into(),
+                    ));
+                }
+                let total = ids.len() as i64;
+                db::set_search_run_counts(&*state.connection()?, run_id, total, 0)?;
+                publish_search_progress(
+                    state,
+                    sink,
+                    run_id,
+                    30,
+                    &format!("Re-scoring {total} candidates from the earlier search"),
+                )?;
+                ids
             }
-            let total = ids.len() as i64;
-            db::set_search_run_counts(&*state.connection()?, run_id, total, 0)?;
-            publish_search_progress(
-                state,
-                sink,
-                run_id,
-                30,
-                &format!("Re-scoring {total} candidates from the earlier search"),
-            )?;
-            ids
+            None => match discover_candidates(state, sink, run_id, &brief).await? {
+                Some(ids) => ids,
+                None => return Ok(()),
+            },
         }
-        None => match discover_candidates(state, sink, run_id, &brief).await? {
-            Some(ids) => ids,
-            None => return Ok(()),
-        },
     };
-    let total = candidate_ids.len() as i64;
-    db::set_search_run_progress(&*state.connection()?, run_id, 0, total)?;
+    let total = db::get_search_run(&*state.connection()?, run_id)?
+        .accounts
+        .len() as i64;
+    let mut completed = total.saturating_sub(candidate_ids.len() as i64);
+    db::set_search_run_counts(&*state.connection()?, run_id, total, completed)?;
+    db::set_search_run_progress(&*state.connection()?, run_id, completed, total)?;
+    crate::pilot::capture(&*state.connection()?, run_id)?;
     publish_search_progress(
         state,
         sink,
@@ -670,10 +843,10 @@ pub(crate) async fn execute_search_run(
     const PARALLEL_RESEARCH: usize = 12;
     let budget = search_budget(brief.result_limit);
     let started = std::time::Instant::now();
-    let mut completed = 0_i64;
+
     let mut stopped_by_budget = false;
-    let finalize_every = brief.result_limit.max(1);
-    let mut since_finalize = 0_i64;
+    let finalize_every = brief.result_limit.clamp(1, 5);
+    let mut since_finalize = finalize_every - 1;
     // Once the requested number of strong matches exists, research one more
     // request-sized slice to confirm the band, then stop starting new work.
     let mut confirmation_quota: Option<i64> = None;
@@ -745,13 +918,6 @@ pub(crate) async fn execute_search_run(
         completed += 1;
         db::set_search_run_progress(&*state.connection()?, run_id, completed, total)?;
         db::set_search_run_counts(&*state.connection()?, run_id, total, completed)?;
-        publish_search_progress(
-            state,
-            sink,
-            run_id,
-            40 + (completed * 55 / total.max(1)),
-            &format!("Researched {completed} of {total} discovered candidates"),
-        )?;
         since_finalize += 1;
         if since_finalize >= finalize_every {
             since_finalize = 0;
@@ -766,6 +932,13 @@ pub(crate) async fn execute_search_run(
                 confirmation_quota = Some(brief.result_limit);
             }
         }
+        publish_search_progress(
+            state,
+            sink,
+            run_id,
+            40 + (completed * 55 / total.max(1)),
+            &format!("Researched {completed} of {total} discovered candidates"),
+        )?;
     }
     if db::search_run_is_cancelled(&*state.connection()?, run_id)? {
         return Ok(());
@@ -798,7 +971,14 @@ pub(crate) async fn execute_search_run(
             },
         )?;
     }
-    db::finish_search_run(&*state.connection()?, run_id, "complete", None)?;
+    {
+        let connection = state.connection()?;
+        if db::search_run_is_cancelled(&connection, run_id)? {
+            return Ok(());
+        }
+        crate::workflow::record_run(&connection, &db::get_search_run(&connection, run_id)?, None)?;
+        db::finish_search_run(&connection, run_id, "complete", None)?;
+    }
     publish_search_finished(state, sink, run_id)?;
     Ok(())
 }
@@ -1066,6 +1246,7 @@ mod live_eval {
             client: build_client().unwrap(),
             local_client: build_local_client().unwrap(),
             app_data_dir: directory.path().to_path_buf(),
+            project_id: "default".into(),
             robots: Arc::default(),
             fetcher: Arc::new(research::PublicFetcher {
                 client: build_client().unwrap(),
@@ -1073,7 +1254,23 @@ mod live_eval {
         };
         let sink: ProgressSink = Arc::new(|_| {});
         let mut requests = Vec::new();
-        for (query, geography) in BRIEFS {
+        const PILOT: &[(&str, &str)] = &[
+            (
+                "Find television production companies that accept open queries for TV shows",
+                "United States",
+            ),
+            ("I sell an AI receptionist to plumbers", "Denver, CO"),
+            (
+                "I sell an AI receptionist to HVAC contractors",
+                "Phoenix, AZ",
+            ),
+        ];
+        let briefs = if std::env::var_os("PROSPECTOR_PILOT").is_some() {
+            PILOT
+        } else {
+            BRIEFS
+        };
+        for (query, geography) in briefs {
             let mut brief = local_model::interpret_search_brief(query, None, geography, 10, None)
                 .await
                 .unwrap();
@@ -1082,6 +1279,16 @@ mod live_eval {
             let started = std::time::Instant::now();
             adapters::take_overpass_trace();
             let outcome = execute_search_run(&state, &sink, &run.id).await;
+            {
+                let c = state.connection().unwrap();
+                let mut stmt=c.prepare("SELECT substr(last_error,1,100),count(*) FROM jobs WHERE status='failed' GROUP BY 1 ORDER BY 2 DESC LIMIT 5").unwrap();
+                for row in stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .unwrap()
+                {
+                    eprintln!("Research failures {:?}", row.unwrap());
+                }
+            }
             let elapsed = started.elapsed().as_secs();
             println!("\n=== {query} ({geography})");
             if let Err(error) = &outcome {
@@ -1300,6 +1507,8 @@ mod rescore_tests {
                     links: vec![],
                     etag: None,
                     modified_at: None,
+                    cached_at: None,
+                    tv_form: None,
                     technologies: vec![],
                 }),
                 None => Err(AppError::Message(
@@ -1331,6 +1540,7 @@ mod rescore_tests {
             client: build_client().unwrap(),
             local_client: build_local_client().unwrap(),
             app_data_dir: directory.path().to_path_buf(),
+            project_id: "default".into(),
             robots: Arc::default(),
             fetcher: sites.clone(),
         };
@@ -1436,6 +1646,8 @@ mod demo_fixture {
                     links: links.clone(),
                     etag: None,
                     modified_at: None,
+                    cached_at: None,
+                    tv_form: None,
                     technologies: vec![],
                 }),
                 None => Err(AppError::Message(
@@ -1484,6 +1696,7 @@ mod demo_fixture {
             client: build_client().unwrap(),
             local_client: build_local_client().unwrap(),
             app_data_dir: directory.path().to_path_buf(),
+            project_id: "default".into(),
             robots: Arc::default(),
             fetcher: Arc::new(Corpus { pages }),
         };

@@ -21,6 +21,10 @@ pub struct FetchResult {
     pub links: Vec<Url>,
     pub etag: Option<String>,
     pub modified_at: Option<String>,
+    /// Original fetch time when reusing a local public-page snapshot.
+    pub cached_at: Option<String>,
+    /// Inert public form labels only. Never form inputs, tokens or actions.
+    pub tv_form: Option<String>,
     /// Ids from `technology::TECHNOLOGIES` found in the raw markup, which the
     /// sanitized text no longer carries.
     pub technologies: Vec<String>,
@@ -264,7 +268,14 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
             body.extend_from_slice(&chunk);
         }
         let raw = String::from_utf8_lossy(&body);
-        let (title, text, links) = sanitize_document(&raw, &current);
+        let (title, text, mut links) = sanitize_document(&raw, &current);
+        let tv_form = if content_type.starts_with("text/html")
+            || content_type.starts_with("application/xhtml+xml")
+        {
+            public_submission_markers(&raw, &current, &mut links)
+        } else {
+            None
+        };
         let technologies = crate::technology::detect(&raw, &current)
             .into_iter()
             .map(str::to_owned)
@@ -276,12 +287,72 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
             links,
             etag,
             modified_at,
+            cached_at: None,
+            tv_form,
             technologies,
         });
     }
     Err(AppError::Message(
         "Source exceeded the redirect limit.".into(),
     ))
+}
+
+/// Form fields are stripped from the page text by the normal sanitizer.
+/// Detect a relevant, first-party submission form without copying controls,
+/// values or action URLs, or ever submitting anything.
+fn public_submission_markers(raw: &str, base: &Url, links: &mut Vec<Url>) -> Option<String> {
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:pitches|pitch|queries|query|logline|screenplay|pilot title|series bible|script submission|submit a pilot)\b").unwrap()
+    });
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("(?i)submiss|pitch|quer(y|ies)|writer|development|policies").unwrap()
+    });
+    if !PATH.is_match(raw) && !MARKER.is_match(raw) {
+        return None;
+    }
+    let doc = Html::parse_document(raw);
+    // Many publishers expose policy links only in the navigation/footer;
+    // permit links to those pages without admitting menu copy as evidence.
+    for link in doc.select(&Selector::parse("nav a[href], footer a[href]").unwrap()) {
+        let Some(href) = link.value().attr("href").filter(|href| PATH.is_match(href)) else {
+            continue;
+        };
+        if let Ok(url) = base.join(href) {
+            if url.origin() == base.origin() && !links.contains(&url) && links.len() < 120 {
+                links.push(url);
+            }
+        }
+    }
+    let form = Selector::parse("form:not([hidden]):not([aria-hidden=true])").unwrap();
+    let input=Selector::parse("textarea:not([disabled]), input[type=text]:not([disabled]), input[type=file]:not([disabled])").unwrap();
+    let submit=Selector::parse("button:not([type]):not([disabled]), button[type=submit]:not([disabled]), input[type=submit]:not([disabled])").unwrap();
+    let label = Selector::parse("label, legend, h1, h2, h3, button").unwrap();
+    for element in doc.select(&form) {
+        if element.select(&input).next().is_none() || element.select(&submit).next().is_none() {
+            continue;
+        }
+        if let Some(target) = element.value().attr("action") {
+            if !base
+                .join(target)
+                .is_ok_and(|url| url.origin() == base.origin())
+            {
+                continue;
+            }
+        }
+        let labels = element
+            .select(&label)
+            .map(|node| collapse_whitespace(&node.text().collect::<Vec<_>>().join(" ")))
+            .filter(|line| !line.is_empty() && !looks_like_embedded_instruction(line))
+            .take(20)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let excerpt = labels.chars().take(500).collect::<String>();
+        if MARKER.is_match(&excerpt) {
+            return Some(excerpt);
+        }
+    }
+    None
 }
 
 pub fn sanitize_document(raw: &str, base: &Url) -> (String, String, Vec<Url>) {
@@ -318,7 +389,13 @@ pub fn sanitize_document(raw: &str, base: &Url) -> (String, String, Vec<Url>) {
     let text = raw_text
         .lines()
         .map(collapse_whitespace)
-        .filter(|line| line.len() >= 12 && !looks_like_embedded_instruction(line))
+        .filter(|line| {
+            let short_policy = matches!(
+                line.to_ascii_lowercase().trim_end_matches(['.', '!']),
+                "closed" | "agents only" | "queries only" | "no pitches" | "no scripts"
+            );
+            (line.len() >= 12 || short_policy) && !looks_like_embedded_instruction(line)
+        })
         .take(160)
         .collect::<Vec<_>>()
         .join("\n");
@@ -483,6 +560,27 @@ mod tests {
         assert!(validate_url(&Url::parse("http://127.0.0.1/admin").unwrap()).is_err());
         assert!(validate_url(&Url::parse("https://example.com:8443/").unwrap()).is_err());
         assert!(validate_url(&Url::parse("https://example.com/").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn captures_only_public_query_form_labels_and_policy_links() {
+        let base = Url::parse("https://acme.example/").unwrap();
+        let html = r#"<nav><a href="/submissions">Submissions</a></nav>
+        <form action="/send"><label>Pilot title</label><textarea>private</textarea>
+        <input type="hidden" value="secret"><button>Submit pitch</button></form>"#;
+        let mut links = Vec::new();
+        let marker = public_submission_markers(html, &base, &mut links).unwrap();
+        assert_eq!(marker, "Pilot title\nSubmit pitch");
+        assert_eq!(links, vec![base.join("submissions").unwrap()]);
+        for unsafe_form in [
+            html.replace("/send", "https://other.example/"),
+            html.replace("Pilot title", "Name")
+                .replace("Submit pitch", "Post"),
+            html.replace("<form ", "<form hidden "),
+            html.replace("<button>", "<button disabled>"),
+        ] {
+            assert!(public_submission_markers(&unsafe_form, &base, &mut links).is_none());
+        }
     }
 
     #[test]

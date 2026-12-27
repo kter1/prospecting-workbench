@@ -36,11 +36,38 @@ pub(crate) fn create_job_with_request(
         return Err(AppError::Message("Unknown local draft request.".into()));
     }
     let id = Uuid::new_v4().to_string();
-    state.connection()?.execute(
+    let mut c = state.connection()?;
+    let tx = c.transaction()?;
+    let package =
+        db::get_package_for_run(&tx, &request.account_id, request.search_run_id.as_deref())?;
+    crate::workflow::check_route(&tx, &package, request.search_run_id.as_deref())?;
+    let play = db::require_approved_play(&tx)?;
+    if request.kind == "follow_up" && !local_model::can_follow_up(&package) {
+        return Err(AppError::Message(
+            "Record a contact before following up.".into(),
+        ));
+    }
+    if request.provider != "ollama" {
+        return Err(AppError::Message(
+            "Choose the installed local model.".into(),
+        ));
+    }
+    tx.execute(
         "INSERT INTO jobs(id,account_id,kind,status,scheduled_at,progress_percent,progress_stage,request_json)
          VALUES(?1,?2,'generate','pending',?3,0,'Queued',?4)",
         params![id, request.account_id, db::now(), serde_json::to_string(request)?],
     )?;
+    tx.execute(
+        "INSERT INTO draft_contexts VALUES(?1,?2,?3,?4,?5)",
+        params![
+            id,
+            request.account_id,
+            package.discovery_context.as_ref().map(|v| &v.search_run_id),
+            serde_json::to_string(&play)?,
+            crate::workflow::fingerprint(&package, Some(&play))?
+        ],
+    )?;
+    tx.commit()?;
     Ok(id)
 }
 
@@ -59,7 +86,7 @@ fn publish_job_progress(
         )?;
         db::get_job(&connection, job_id)?
     };
-    let _ = app.emit("draft-job-progress", job);
+    let _ = app.emit(&state.event("draft-job-progress"), job);
     Ok(())
 }
 
@@ -76,9 +103,12 @@ pub(crate) async fn execute_generation_job(
     publish_job_progress(state, app, job_id, 10, "Preparing and validating evidence")?;
     let (package, play, latest_state) = {
         let connection = state.connection()?;
-        let package = db::get_package(&connection, &request.account_id)?;
-        let play = db::require_approved_play(&connection)?;
-        let latest_state = db::latest_search_state(&connection, &request.account_id)?
+        let (package, play) =
+            crate::workflow::validate_context(&connection, job_id, &request.account_id)?;
+        let latest_state = package
+            .discovery_context
+            .as_ref()
+            .map(|v| v.state.clone())
             .unwrap_or_else(|| package.account.status.clone());
         (package, play, latest_state)
     };
@@ -109,17 +139,21 @@ pub(crate) async fn execute_generation_job(
         .iter()
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
-    db::complete_generated_job(
-        &mut *state.connection()?,
-        job_id,
-        &request.account_id,
-        &assessment,
-        &draft,
-        &brief,
-        &evidence_ids,
-    )?;
+    {
+        let mut c = state.connection()?;
+        crate::workflow::validate_context(&c, job_id, &request.account_id)?;
+        db::complete_generated_job(
+            &mut c,
+            job_id,
+            &request.account_id,
+            &assessment,
+            &draft,
+            &brief,
+            &evidence_ids,
+        )?;
+    }
     let _ = app.emit(
-        "draft-job-progress",
+        &state.event("draft-job-progress"),
         db::get_job(&*state.connection()?, job_id)?,
     );
     Ok(())
@@ -158,7 +192,7 @@ pub(crate) async fn execute_quick_research(
     .await
 }
 
-async fn execute_research_with_depth(
+pub(crate) async fn execute_research_with_depth(
     state: &AppState,
     account_id: &str,
     job_id: &str,
@@ -166,22 +200,31 @@ async fn execute_research_with_depth(
     focus: &[QualificationRule],
     personas: &[String],
 ) -> AppResult<()> {
-    let account = {
+    let (account, manual) = {
         let connection = state.connection()?;
         connection.execute(
             "UPDATE jobs SET status='running',attempts=attempts+1 WHERE id=?1",
             params![job_id],
         )?;
-        db::get_account(&connection, account_id)?
+        (
+            db::get_account(&connection, account_id)?,
+            connection.query_row(
+                "SELECT kind IN ('crawl','public_refresh','daily_scan') FROM jobs WHERE id=?1",
+                [job_id],
+                |r| r.get::<_, bool>(0),
+            )?,
+        )
     };
     // A deadline rather than a timeout around the whole crawl: a slow site
     // still yields the pages it served in time, instead of nothing at all.
     let (page_budget, allowance) = if quick {
-        (3, Duration::from_secs(6))
-    } else {
+        (3, Duration::from_secs(12))
+    } else if manual {
         (8, Duration::from_secs(60))
+    } else {
+        (6, Duration::from_secs(18))
     };
-    let mut facts = research::Crawl {
+    let mut report = research::Crawl {
         fetcher: state.fetcher.as_ref(),
         cache: state,
         focus,
@@ -189,53 +232,17 @@ async fn execute_research_with_depth(
         page_budget,
         deadline: Instant::now() + allowance,
     }
-    .run(&account)
+    .observe(&account, !quick)
     .await?;
-    if !quick {
-        facts.extend(adapters::refresh_public_signals(&state.client, &account).await);
+    if !quick && manual {
+        report
+            .facts
+            .extend(adapters::refresh_public_signals(&state.client, &account).await);
     }
     {
         let mut connection = state.connection()?;
         let transaction = connection.transaction()?;
-        for fact in facts {
-            let evidence_id = db::upsert_evidence(
-                &transaction,
-                account_id,
-                &fact.source_url,
-                &fact.source_kind,
-                &fact.title,
-                &fact.excerpt,
-                &fact.confidence,
-            )?;
-            db::set_evidence_http_metadata(
-                &transaction,
-                &evidence_id,
-                fact.etag.as_deref(),
-                fact.modified_at.as_deref(),
-            )?;
-            for (kind, value, confidence) in fact.contacts {
-                let _ = db::add_contact(
-                    &transaction,
-                    account_id,
-                    &kind,
-                    &value,
-                    &evidence_id,
-                    &confidence,
-                );
-            }
-            for (category, summary, confidence) in fact.signals {
-                db::add_signal(
-                    &transaction,
-                    account_id,
-                    &category,
-                    &summary,
-                    &evidence_id,
-                    &confidence,
-                )?;
-            }
-        }
-        db::mark_researched(&transaction, account_id)?;
-        db::update_quality_flags(&transaction, account_id)?;
+        db::apply_crawl(&transaction, account_id, report)?;
         transaction.execute(
             "UPDATE jobs SET status='complete',completed_at=?2,last_error=NULL WHERE id=?1",
             params![job_id, db::now()],
@@ -261,7 +268,7 @@ pub(crate) async fn process_pending_jobs(state: AppState) -> AppResult<()> {
     loop {
         let jobs = {
             let connection = state.connection()?;
-            let mut statement = connection.prepare("SELECT id,account_id FROM jobs WHERE status='pending' AND kind!='generate' AND account_id IS NOT NULL ORDER BY scheduled_at LIMIT 10")?;
+            let mut statement = connection.prepare("SELECT id,account_id FROM jobs WHERE status='pending' AND kind IN ('crawl','public_refresh','daily_scan') AND julianday(scheduled_at)<=julianday('now') AND account_id IS NOT NULL ORDER BY scheduled_at LIMIT 10")?;
             let rows = statement.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -286,7 +293,7 @@ pub(crate) async fn process_pending_generation_jobs(
     let ids = {
         let connection = state.connection()?;
         let mut statement = connection.prepare(
-            "SELECT id FROM jobs WHERE status='pending' AND kind='generate' ORDER BY scheduled_at",
+            "SELECT id FROM jobs WHERE status='pending' AND kind='generate' AND julianday(scheduled_at)<=julianday('now') ORDER BY scheduled_at",
         )?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
