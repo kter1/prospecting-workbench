@@ -9,6 +9,8 @@ mod jobs;
 mod local_model;
 mod matcher;
 mod models;
+#[cfg(feature = "native-e2e")]
+mod native_test;
 mod photon;
 mod pilot;
 mod projects;
@@ -171,23 +173,31 @@ pub(crate) fn build_local_client() -> reqwest::Result<Client> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "native-e2e")]
+    let builder = native_test::configure(builder);
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            let app_data_dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&app_data_dir)?;
-            let client = build_client()?;
-            let state = AppState {
-                database: Arc::new(Mutex::new(Connection::open_in_memory()?)),
-                project_id: "default".into(),
-                fetcher: Arc::new(research::PublicFetcher {
-                    client: client.clone(),
-                }),
-                client,
-                local_client: build_local_client()?,
-                app_data_dir,
-                robots: Arc::default(),
+            #[cfg(feature = "native-e2e")]
+            let state = native_test::state(app)?;
+            #[cfg(not(feature = "native-e2e"))]
+            let state = {
+                let app_data_dir = app.path().app_data_dir()?;
+                std::fs::create_dir_all(&app_data_dir)?;
+                let client = build_client()?;
+                AppState {
+                    database: Arc::new(Mutex::new(Connection::open_in_memory()?)),
+                    project_id: "default".into(),
+                    fetcher: Arc::new(research::PublicFetcher {
+                        client: client.clone(),
+                    }),
+                    client,
+                    local_client: build_local_client()?,
+                    app_data_dir,
+                    robots: Arc::default(),
+                }
             };
             let workspace = projects::Workspace::new(state.app_data_dir.clone(), state)?;
             let handles = workspace.states()?;
@@ -212,6 +222,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(feature = "native-e2e")]
+            native_test::e2e_report,
             projects::list_projects,
             projects::save_project,
             workflow::inbox,

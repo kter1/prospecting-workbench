@@ -9,6 +9,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:native": "bash scripts/native-test.sh",
     "test:watch": "vitest",
     "generate:sbom": "node scripts/generate-sbom.mjs",
     "eval:golden": "bash scripts/real-model-golden.sh",

@@ -163,3 +163,39 @@ bash scripts/live-search-eval.sh
 ```
 
 It takes about five minutes and writes a readable log and a JSON report under `artifacts/`. The report lists every match with the sentence that qualified it and the page it came from, so each can be checked by hand.
+
+## Local macOS workflow checks
+
+Run these from the repository root on macOS with pnpm, Rust, Xcode command
+line tools, Python 3 and the project dependencies installed.
+
+```sh
+pnpm test:native
+PROSPECTOR_NATIVE_QWEN=1 pnpm test:native
+pnpm eval:golden
+```
+
+The first two commands build a debug-only Tauri app with a distinct identifier.
+They run the bundled React UI in a macOS webview with a temporary SQLite
+workspace. The runner checks the identifier and applies a local ad hoc signature
+before launch. The test feature and reporting command are absent from normal
+builds. To repeat a run without rebuilding unchanged code, use
+`bash scripts/native-test.sh --run-built`.
+
+The first run uses only fictional company websites. The second enables the
+local Ollama endpoint and requires the installed `qwen3.5:9b` model.
+Both follow approved website imports through real extraction, ranking,
+citation review, notes, a recorded contact, a due follow-up and suppression.
+They switch to a separate TV project, verify the written query restriction
+and return to the original project. The model run additionally checks draft
+sources, sender details and review controls. Neither run sends a message.
+
+The golden test independently checks three local draft generations, a
+fabricated revenue claim and a false premise in a question. Timing logs
+contain token counts and stage durations. A rejected model response leaves
+the manual starter available.
+
+For a live check of automatic discovery, use the
+[diagnostic searches](upgrade-and-rollback.md#reproduce-the-three-diagnostic-searches).
+Set `PROSPECTOR_TV_ONLY=1` to limit the check to TV producers. These searches
+use real public sources separately from the desktop fixtures.

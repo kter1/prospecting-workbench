@@ -58,11 +58,7 @@ pub fn export_json(connection: &Connection) -> AppResult<Value> {
     });
     for &(table, key) in TABLES {
         let mut stmt = tx.prepare(&format!("SELECT * FROM main.{table}"))?;
-        let names = stmt
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let names = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
         let mut records = Vec::new();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
