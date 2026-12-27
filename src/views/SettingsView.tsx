@@ -77,13 +77,13 @@ export function SettingsView({
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 if (!file) return;
-                if (file.size > 25 * 1024 * 1024) {
-                  setSourceNotice("Import exceeds the 25 MB limit.");
+                if (file.size > 256 * 1024 * 1024) {
+                  setSourceNotice("Import exceeds the 256 MiB limit.");
                   return;
                 }
                 requestConfirm({
-                  title: "Replace all local data?",
-                  body: `Importing ${file.name} replaces every prospect, evidence row and search in this app. This cannot be undone.`,
+                  title: "Replace this project?",
+                  body: `Importing ${file.name} replaces every prospect, evidence row and search in this project. This cannot be undone.`,
                   confirmLabel: "Replace everything",
                   onConfirm: () => void file.text().then(onImport)
                 });
@@ -110,14 +110,14 @@ export function SettingsView({
             className="button ghost danger-text"
             onClick={() =>
               requestConfirm({
-                title: "Delete everything?",
-                body: "All prospects, evidence, searches, drafts, your offer profile and every setting will be erased. Export first if you want a copy. This cannot be undone.",
-                confirmLabel: "Delete all data",
+                title: "Delete this project’s data?",
+                body: "This project’s records and settings will be erased. Other projects, external backups and the original database are kept. Export first if you want a copy. This cannot be undone.",
+                confirmLabel: "Delete project data",
                 onConfirm: onDelete
               })
             }
           >
-            Delete all data
+            Delete project data
           </button>
         </div>
       </section>

@@ -1,4 +1,3 @@
-import { invoke } from "@tauri-apps/api/core";
 import { buildBrowserPreviewBrief } from "./lib/search";
 import type {
   Account,
@@ -19,6 +18,7 @@ import type {
   SearchRunSummary,
   SignalSuggestions
 } from "./types";
+import { invoke } from "./workspace";
 
 export const isDesktopRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -124,8 +124,8 @@ export const api = {
     invoke<Account[]>("permanently_delete_accounts", { accountIds }),
   researchAccount: (accountId: string) =>
     invoke<ProspectPackage>("research_account", { accountId }),
-  getDraftReadiness: (accountId: string) =>
-    invoke<DraftReadiness>("get_draft_readiness", { accountId }),
+  getDraftReadiness: (accountId: string, searchRunId?: string) =>
+    invoke<DraftReadiness>("get_draft_readiness", { accountId, searchRunId }),
   startDraftGeneration: (request: DraftGenerationRequest) =>
     invoke<ResearchJob>("start_draft_generation", { request }),
   setOutcome: (accountId: string, outcome: OutcomeKind) =>

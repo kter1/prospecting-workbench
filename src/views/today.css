@@ -1,0 +1,88 @@
+.project-picker {
+  margin: 12px 0 20px;
+}
+.project-picker label {
+  color: #bad0bf;
+  font-size: 12px;
+}
+.project-picker select,
+.project-picker input {
+  background: #25372c;
+  border: 1px solid #455a4b;
+  color: #fff;
+  width: 100%;
+  padding: 9px;
+  margin: 6px 0;
+  border-radius: 8px;
+}
+.project-picker div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.project-picker button {
+  padding: 5px 0;
+  color: #c9e6d4;
+  background: transparent;
+  border: 0;
+  font-size: 12px;
+}
+.project-picker button:hover {
+  text-decoration: underline;
+}
+.today {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(310px, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+.today-tasks {
+  display: grid;
+  gap: 20px;
+}
+.today-pane {
+  border: 1px solid var(--line);
+  background: var(--paper);
+  padding: 24px;
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+}
+.today-pane h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  font-size: 18px;
+}
+.today-pane h2 span {
+  padding: 3px 8px;
+  border-radius: 20px;
+  background: var(--green-pale);
+  color: var(--green-dark);
+  font-size: 13px;
+}
+.today-pane article {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding: 15px 0 5px;
+}
+.today-pane p {
+  color: var(--muted);
+  font-size: 14px;
+  margin: 5px 0 12px;
+  line-height: 1.55;
+}
+.today-pane .link-button {
+  font-size: 15px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1150px) {
+  .today {
+    grid-template-columns: 1fr;
+  }
+}

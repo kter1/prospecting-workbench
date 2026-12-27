@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { splitList } from "../lib/format";
 import type { SalesPlay } from "../types";
 
@@ -17,7 +17,16 @@ export function SalesPlayEditor({
 }) {
   const [play, setPlay] = useState(initial);
   const [proposalContext, setProposalContext] = useState("");
-  useEffect(() => setPlay(initial), [initial]);
+  const previous = useRef(initial);
+  useEffect(() => {
+    // The dashboard polls once a minute. A fresh copy of the same saved play
+    // should leave an in-progress edit untouched.
+    if (JSON.stringify(previous.current) === JSON.stringify(initial)) return;
+    // A proposal is temporary. Retain the saved baseline so the next poll
+    // cannot replace the proposal with that same saved version.
+    if (initial.approved) previous.current = initial;
+    setPlay(initial);
+  }, [initial]);
   const update = <K extends keyof SalesPlay>(key: K, value: SalesPlay[K]) =>
     setPlay((current) => ({ ...current, [key]: value }));
 

@@ -9,10 +9,7 @@ import {
   canRunAutomatically,
   coverageLabel,
   guidedSearchQueries,
-  mergeSuggestedRules,
-  safePublicWebsite,
-  searchProgress,
-  shortfallExplanation
+  mergeSuggestedRules
 } from "../lib/search";
 import { SignalEditor } from "../SignalEditor";
 import type {
@@ -23,28 +20,7 @@ import type {
   SearchRun,
   SearchRunSummary
 } from "../types";
-
-/** Up to three signal rules a candidate matched, each with its source count. */
-function ruleChips(item: SearchRun["accounts"][number]) {
-  const signals = item.matchedFeatures.filter(
-    (feature) => feature.component === "signal" && feature.evidenceIds.length > 0
-  );
-  if (!signals.length) return null;
-  return (
-    <div className="rule-chips">
-      {signals.slice(0, 3).map((feature) => (
-        <span
-          className="chip"
-          key={feature.ruleId}
-          title={`${feature.evidenceIds.length} quoted source${feature.evidenceIds.length === 1 ? "" : "s"}; open the candidate to read them`}
-        >
-          {feature.label}
-        </span>
-      ))}
-      {signals.length > 3 && <span className="chip muted-chip">+{signals.length - 3}</span>}
-    </div>
-  );
-}
+import { type DiscoveryControls, DiscoveryResults } from "./DiscoveryResults";
 
 const RULE_VERDICT: Record<string, string> = {
   not_discriminating: "fired on almost every candidate, so it is not telling them apart",
@@ -86,8 +62,15 @@ export function DiscoverView({
   onLibraryAction,
   onImport,
   onDiscover,
-  onAddResults
-}: {
+  onAddResults,
+  onSchedule,
+  schedule,
+  onResume,
+  onImportForSearch,
+  passes = []
+}: DiscoveryControls & {
+  passes?: [string, number][];
+  onImportForSearch?: (raw: string, brief: SearchBrief) => Promise<void>;
   capabilities: DashboardSnapshot["sourceCapabilities"];
   recentRuns: SearchRunSummary[];
   activeRun?: SearchRun;
@@ -123,9 +106,19 @@ export function DiscoverView({
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [searching, setSearching] = useState(false);
   const [clock, setClock] = useState(Date.now());
-  const [selectedAccounts, setSelectedAccounts] = useState<Set<string>>(new Set());
+  const [sourceQuery, setSourceQuery] = useState("");
+  const [sizeInput, setSizeInput] = useState("");
+  const [exclusionInput, setExclusionInput] = useState("");
   const [suggestionStatus, setSuggestionStatus] = useState<string>();
-  const [rescoreFrom, setRescoreFrom] = useState<{ runId: string; candidates: number }>();
+  const [rescoreFrom, setRescoreFrom] = useState<SearchRun>();
+  const tv = brief?.segments.some((segment) => segment.id === "tv_production") ?? false;
+  const showPlan = (next: SearchBrief, previous?: SearchRun) => {
+    setRescoreFrom(previous);
+    setSuggestionStatus(undefined);
+    setSizeInput(next.companySizes.join(", "));
+    setExclusionInput(next.exclusions.join("\n"));
+    setBrief(next);
+  };
   const planRef = useRef<HTMLElement>(null);
 
   // The plan compiles instantly and offline, and renders below the prompt. On a
@@ -143,7 +136,7 @@ export function DiscoverView({
   // overwrite a rule the user has already edited.
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the plan or run identity so edits to it do not re-run this
   useEffect(() => {
-    if (!brief || brief.interpreter === "browser_preview") return;
+    if (!brief || tv || rescoreFrom || brief.interpreter === "browser_preview") return;
     const planId = brief.id;
     let current = true;
     setSuggestionStatus("Asking the local model for signals specific to your product…");
@@ -175,9 +168,6 @@ export function DiscoverView({
   }, [brief?.id]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the plan or run identity so edits to it do not re-run this
-  useEffect(() => setSelectedAccounts(new Set()), [activeRun?.id]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the plan or run identity so edits to it do not re-run this
   useEffect(() => {
     if (activeRun?.status !== "running") return;
     setClock(Date.now());
@@ -196,7 +186,7 @@ export function DiscoverView({
     setInterpreting(true);
     setLocalError(undefined);
     try {
-      setBrief(await onInterpret(query, geography, resultLimit, productWebsite || undefined));
+      showPlan(await onInterpret(query, geography, resultLimit, productWebsite || undefined));
       onClearRun();
     } catch (reason) {
       setLocalError(String(reason));
@@ -210,7 +200,8 @@ export function DiscoverView({
     setSearching(true);
     setLocalError(undefined);
     try {
-      const next = await onDiscover(source, query);
+      setSourceResults([]);
+      const next = await onDiscover(source, sourceQuery);
       setSourceResults(next);
       setSelected(new Set(next.map((_, index) => index)));
     } catch (reason) {
@@ -224,9 +215,11 @@ export function DiscoverView({
   const editAndRescore = async (finished: SearchRun) => {
     try {
       const previous = await api.getSearchBrief(finished.briefId);
-      setRescoreFrom({ runId: finished.id, candidates: finished.accounts.length });
-      setBrief({ ...previous, id: crypto.randomUUID(), approved: false });
-      setSelectedAccounts(new Set());
+      setQuery(previous.query);
+      setGeography(previous.geography);
+      setResultLimit(previous.resultLimit);
+      setProductWebsite("");
+      showPlan({ ...previous, id: crypto.randomUUID(), approved: false }, finished);
       onClearRun();
     } catch (reason) {
       setLocalError(String(reason));
@@ -234,7 +227,7 @@ export function DiscoverView({
   };
 
   const run = activeRun;
-  const progress = searchProgress(run);
+
   const elapsedSeconds = run
     ? Math.max(
         0,
@@ -252,121 +245,102 @@ export function DiscoverView({
   const runStatus = !run
     ? ""
     : run.status === "running"
-      ? run.progressStage
+      ? `${run.progressStage} · ${elapsedLabel}`
       : run.status === "complete"
         ? `Finished in ${elapsedLabel}`
         : run.status === "cancelled"
           ? `Cancelled after ${elapsedLabel}`
           : `Search stopped after ${elapsedLabel}`;
   const guidedQueries = brief ? guidedSearchQueries(brief) : [];
-  const automatic = canRunAutomatically(brief);
-  const strongMatches = run?.accounts.filter((item) => item.resultTier === "strong") ?? [];
-  const nearMatches = run?.accounts.filter((item) => item.resultTier === "near_match") ?? [];
-  const excluded = run?.accounts.filter((item) => item.resultTier === "excluded") ?? [];
-  const selectableAccounts =
-    run?.status === "running" ? run.accounts : [...strongMatches, ...nearMatches];
-  const candidateSection = (
-    title: string,
-    items: SearchRun["accounts"],
-    tone: "success" | "warning" | "neutral" = "neutral"
-  ) =>
-    items.length ? (
-      <section className="candidate-section">
-        <div className="candidate-section-heading">
-          <h3>{title}</h3>
-          <Badge tone={tone}>{items.length}</Badge>
-        </div>
-        <div className="candidate-grid">
-          {items.map((item) => (
-            <article key={item.account.id} className="candidate-card">
-              <div className="candidate-card-top">
-                <button
-                  type="button"
-                  className={
-                    selectedAccounts.has(item.account.id)
-                      ? "avatar selector selected"
-                      : "avatar selector"
-                  }
-                  aria-pressed={selectedAccounts.has(item.account.id)}
-                  aria-label={`Select ${item.account.name}`}
-                  onClick={() =>
-                    setSelectedAccounts((current) => {
-                      const next = new Set(current);
-                      next.has(item.account.id)
-                        ? next.delete(item.account.id)
-                        : next.add(item.account.id);
-                      return next;
-                    })
-                  }
-                >
-                  {selectedAccounts.has(item.account.id)
-                    ? "✓"
-                    : item.account.name.slice(0, 2).toUpperCase()}
-                </button>
-                <div className="badge-row">
-                  <Badge
-                    tone={
-                      item.resultTier === "strong"
-                        ? "success"
-                        : item.resultTier === "excluded"
-                          ? "danger"
-                          : "warning"
-                    }
-                  >
-                    {item.resultTier.replaceAll("_", " ")}
-                  </Badge>
-                  <Badge>{item.discoverySource}</Badge>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="candidate-body"
-                onClick={() => onOpenAccount(item.account.id, run!.id)}
-              >
-                <h3 title={item.account.name}>{item.account.name}</h3>
-                <p className="clamp-3" title={item.discoveryReason}>
-                  {item.discoveryReason}
-                </p>
-                {ruleChips(item)}
-                {item.rejectionReasons[0] && (
-                  <p className="candidate-caveat clamp-2" title={item.rejectionReasons[0]}>
-                    {item.rejectionReasons[0]}
-                  </p>
-                )}
-              </button>
-              {safePublicWebsite(item.account.websiteUrl) && (
-                <button
-                  type="button"
-                  className="website-link"
-                  onClick={() =>
-                    openExternal(safePublicWebsite(item.account.websiteUrl)!, setLocalError)
-                  }
-                >
-                  Website ↗
-                </button>
-              )}
-              <div className="candidate-footer">
-                <span>
-                  <b>{item.score ?? "—"}</b> fit
-                </span>
-                <span>Evidence: {item.evidenceConfidence}</span>
-              </div>
-            </article>
-          ))}
-        </div>
-      </section>
-    ) : null;
-
+  const automatic = Boolean(rescoreFrom) || canRunAutomatically(brief);
+  const sizeError = brief?.companySizes.some((item) => {
+    const match = item.match(/^([1-9]\d*)(?:[-–]([1-9]\d*)|\+)?$/);
+    return (
+      !match ||
+      Number(match[1]) > 4294967295 ||
+      (match[2] && (Number(match[2]) < Number(match[1]) || Number(match[2]) > 4294967295))
+    );
+  });
+  const invalid =
+    sizeError ||
+    !brief?.geography.trim() ||
+    brief.qualificationThreshold < 1 ||
+    brief.qualificationThreshold > 100 ||
+    brief.qualityBand < 0 ||
+    brief.qualityBand > 20;
+  const discardPlan = () => {
+    setRescoreFrom(undefined);
+    setBrief(undefined);
+    setLocalError(undefined);
+  };
+  const reset = () => {
+    discardPlan();
+    onClearRun();
+  };
+  const forTV =
+    run &&
+    (run.briefId === brief?.id
+      ? tv
+      : run.accounts.some((item) =>
+          item.matchedFeatures.some((feature) => feature.ruleId.startsWith("tv_"))
+        ) || /\b(tv|television)\b/i.test(run.query));
+  const inspectSeeds = () => {
+    if (brief && onImportForSearch) {
+      void onImportForSearch(raw, { ...brief, approved: true }).catch((reason) =>
+        setLocalError(String(reason))
+      );
+    } else onImport(raw);
+  };
   return (
     <div className="discover-workflow">
-      <section className="prompt-hero panel">
-        <span className="eyebrow">Targeting compiler</span>
-        <h2>What do you sell, and what business problem does it solve?</h2>
+      {run && (
+        <>
+          <DiscoveryResults
+            key={run.id}
+            run={run}
+            status={runStatus}
+            busy={busy}
+            tv={Boolean(forTV)}
+            schedule={schedule}
+            onSchedule={onSchedule}
+            onResume={onResume}
+            onCancel={onCancel}
+            onOpenAccount={onOpenAccount}
+            onLibraryAction={onLibraryAction}
+            onEdit={() => void editAndRescore(run)}
+            onReset={reset}
+          />
+          {!forTV && run.status !== "running" && <RuleHealth rates={run.ruleHealth ?? []} />}
+        </>
+      )}
+      <section className={run ? "prompt-hero panel discovery-next" : "prompt-hero panel"}>
+        <h2>{run ? "Plan another search" : "Which companies should we look for?"}</h2>
         <p>
-          The search plan is compiled instantly. The workbench exposes its assumptions before it
-          accesses any discovery source.
+          Describe your audience and what you need to verify. Review the plan before searching
+          public sources.
         </p>
-        <form onSubmit={interpret} className="prompt-form">
+        {!run && !brief && (
+          <div className="discovery-examples">
+            <span>Try an example</span>
+            <button
+              type="button"
+              onClick={() =>
+                setQuery("I sell an AI receptionist to small plumbing and HVAC businesses")
+              }
+            >
+              AI receptionist for trades
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setQuery("Find production companies that take open queries for TV shows")
+              }
+            >
+              Open TV queries
+            </button>
+          </div>
+        )}
+        <form onSubmit={interpret} onChange={discardPlan} className="prompt-form">
           <textarea
             aria-label="What you sell and who buys it"
             value={query}
@@ -444,13 +418,13 @@ export function DiscoverView({
               <button
                 type="button"
                 className="button primary"
-                disabled={busy === "search-run"}
-                onClick={() => void onStart({ ...brief, approved: true }, rescoreFrom?.runId)}
+                disabled={busy === "search-run" || invalid}
+                onClick={() => void onStart({ ...brief, approved: true }, rescoreFrom?.id)}
               >
                 {busy === "search-run"
                   ? "Starting…"
                   : rescoreFrom
-                    ? `Re-score ${rescoreFrom.candidates} candidates`
+                    ? `Re-score ${rescoreFrom.accounts.length} candidates`
                     : `Start search for up to ${brief.resultLimit} matches`}
               </button>
             ) : (
@@ -458,27 +432,18 @@ export function DiscoverView({
                 This plan cannot run automatically. See below.
               </strong>
             )}
-            <button
-              type="button"
-              className="button ghost"
-              onClick={() => {
-                setBrief(undefined);
-                setRescoreFrom(undefined);
-              }}
-            >
+            <button type="button" className="button ghost" onClick={discardPlan}>
               Edit the description
             </button>
           </div>
           {rescoreFrom ? (
             <p className="alert">
-              Re-scoring the {rescoreFrom.candidates} candidates from your earlier search with these
-              signals. Pages read in the last 24 hours are reused, so nothing is discovered or
-              re-downloaded.
+              Re-score the same {rescoreFrom.accounts.length} companies. Reuse available cached
+              pages and check missing or expired pages online.
             </p>
           ) : (
             <p className="muted">
-              Sources: {coverageLabel(brief)}. Searching visits public websites; reviewing this plan
-              does not.
+              {coverageLabel(brief)}. Starting a search visits public websites.
             </p>
           )}
           <div className="receipt-grid">
@@ -487,7 +452,10 @@ export function DiscoverView({
               <p>{brief.customerOutcome}</p>
             </div>
             <div>
-              <span className="eyebrow">Personas</span>
+              <span className="eyebrow">{tv ? "Audience" : "Personas"}</span>
+              {!brief.targetPersonas.length && (
+                <p>{tv ? "TV production companies" : "No role specified"}</p>
+              )}
               <div className="chip-row">
                 {brief.targetPersonas.map((item) => (
                   <span className="chip" key={item}>
@@ -511,11 +479,90 @@ export function DiscoverView({
               </div>
             </div>
           </div>
-          <SignalEditor
-            rules={brief.positiveSignals}
-            status={suggestionStatus}
-            onChange={(positiveSignals) => setBrief({ ...brief, positiveSignals })}
-          />
+          {tv ? (
+            <section className="discovery-policy">
+              <h3>TV query policy checks</h3>
+              <p>
+                Look for explicit permission to query about television projects, a published route
+                and any eligibility restrictions. An invitation to make an inquiry does not
+                authorize sending scripts or attachments.
+              </p>
+              <ul>
+                {brief.positiveSignals.map((rule) => (
+                  <li key={rule.id}>{rule.label}</li>
+                ))}
+              </ul>
+            </section>
+          ) : (
+            <>
+              <label className="discovery-size">
+                Required employee count
+                <input
+                  value={sizeInput}
+                  placeholder="Any size, or enter 1-50, 51-200 or 201+"
+                  aria-invalid={Boolean(sizeError)}
+                  onChange={(event) => {
+                    setSizeInput(event.target.value);
+                    setBrief({ ...brief, companySizes: splitList(event.target.value) });
+                  }}
+                />
+                <span>
+                  {sizeError
+                    ? "Use employee counts or ranges such as 1-50, 51-200 or 201+."
+                    : brief.companySizes.length
+                      ? "A match requires published evidence of headcount in one of these ranges."
+                      : /\bsmall\b/i.test(brief.query)
+                        ? "Small is a preference for 1–50 employees. Unknown headcounts remain eligible."
+                        : "Leave blank to allow any business size."}
+                </span>
+              </label>
+              <SignalEditor
+                rules={brief.positiveSignals}
+                status={suggestionStatus}
+                onChange={(positiveSignals) => setBrief({ ...brief, positiveSignals })}
+              />
+            </>
+          )}
+          {passes.length > 0 && (
+            <section className="discovery-policy">
+              <h3>Repeated reasons for passing in this project</h3>
+              <ul>
+                {passes.map(([reason, count]) => (
+                  <li key={reason}>
+                    {reason} · {count} passes
+                  </li>
+                ))}
+              </ul>
+              <p>
+                Review these patterns before you change signals or exclusions. They have no effect
+                on scoring by themselves.
+              </p>
+            </section>
+          )}
+          {rescoreFrom && (
+            <section className="discovery-policy">
+              <h3>Previous search</h3>
+              <p>
+                {rescoreFrom.strongCount} shortlisted · {rescoreFrom.nearMatchCount} near matches
+              </p>
+              <p>
+                {
+                  rescoreFrom.accounts.filter(
+                    (item) => item.score != null && item.score >= brief.qualificationThreshold
+                  ).length
+                }{" "}
+                of {rescoreFrom.accounts.length} companies reached the current threshold of{" "}
+                {brief.qualificationThreshold} using their previous scores. Re-score to apply your
+                edits and check all requirements.
+              </p>
+              {!tv && <RuleHealth rates={rescoreFrom.ruleHealth ?? []} />}
+            </section>
+          )}
+          {invalid && (
+            <p role="alert">
+              Review the employee count, geography, threshold and score span before starting.
+            </p>
+          )}
           <div className="lane-list">
             {brief.discoveryLanes.map((lane) => (
               <div key={lane.id}>
@@ -531,7 +578,7 @@ export function DiscoverView({
           </div>
           {brief.assumptions.length > 0 && (
             <div className="assumption-box">
-              <strong>Assumptions to review</strong>
+              <strong>Original assumptions to review</strong>
               <ul>
                 {brief.assumptions.map((item) => (
                   <li key={item}>{item}</li>
@@ -539,7 +586,7 @@ export function DiscoverView({
               </ul>
             </div>
           )}
-          <details className="advanced-brief">
+          <details className="advanced-brief" open={Boolean(rescoreFrom && tv)}>
             <summary>Edit boundaries</summary>
             <div className="form-grid">
               <label>
@@ -576,47 +623,37 @@ export function DiscoverView({
               <label className="span-2">
                 Exclusions
                 <textarea
-                  value={brief.exclusions.join("\n")}
-                  onChange={(event) =>
-                    setBrief({ ...brief, exclusions: splitList(event.target.value) })
-                  }
+                  value={exclusionInput}
+                  onChange={(event) => {
+                    setExclusionInput(event.target.value);
+                    setBrief({ ...brief, exclusions: splitList(event.target.value) });
+                  }}
                 />
               </label>
             </div>
           </details>
-          {!automatic && (
-            <div className="coverage-callout">
-              <strong>No curated directory covers this audience</strong>
+          {!rescoreFrom && (!automatic || onImportForSearch) && (
+            <details className="advanced-brief" open={!automatic}>
+              <summary>Check company websites against this plan</summary>
               <p>
-                Automatic discovery samples OpenStreetMap, which maps physical businesses, trades,
-                professional and healthcare practices, automotive, hospitality, retail and consumer
-                services. Nothing in it matches this description, and the workbench will not guess
-                at a source query rather than say so.
-              </p>
-              <p>
-                Two routes still work, and both feed the same evidence, scoring, and drafting: open
-                a guided search below and paste the company websites you pick, or import a list
-                directly. Results you add this way are researched and qualified exactly like
-                automatic ones. No search-result page is ever scraped.
+                Paste domains, URLs or a CSV with up to 100 company websites. Review the checks
+                before starting.
               </p>
               <textarea
+                aria-label="Company websites for this plan"
                 value={raw}
                 onChange={(event) => setRaw(event.target.value)}
                 placeholder={"https://company-one.example\nhttps://company-two.example"}
               />
               <button
-                type="button"
                 className="button secondary"
-                disabled={busy === "import"}
-                onClick={() => onImport(raw)}
+                type="button"
+                disabled={Boolean(busy) || invalid || !raw.trim()}
+                onClick={inspectSeeds}
               >
-                Import selected websites
+                {onImportForSearch ? "Approve plan and check websites" : "Import selected websites"}
               </button>
-              <small>
-                For automated general-web discovery, configure your own free local SearXNG instance
-                in Setup.
-              </small>
-            </div>
+            </details>
           )}
           {guidedQueries.length > 0 && (
             <div className="query-list">
@@ -640,163 +677,6 @@ export function DiscoverView({
         </section>
       )}
 
-      {run && (
-        <section className="run-panel panel">
-          <div className="section-heading">
-            <div>
-              <span className="step">{run.status}</span>
-              <h2>Quality-first results</h2>
-              <p>{run.query}</p>
-            </div>
-            <div className="run-metric">
-              <strong>{progress}%</strong>
-              <span>
-                {run.researchedCount}/{run.candidateCount || run.progressTotal} researched
-              </span>
-            </div>
-          </div>
-          <div
-            className="progress-track"
-            role="progressbar"
-            aria-label={runStatus}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={progress}
-          >
-            <span style={{ width: `${progress}%` }} />
-          </div>
-          <div className="run-status-line" role="status">
-            <span className={run.status === "running" ? "status-dot" : "status-dot stopped"} />
-            <strong>{runStatus}</strong>
-            <span>Elapsed {elapsedLabel}</span>
-          </div>
-          {run.status === "failed" && run.lastError && (
-            <div className="alert error">
-              <strong>Search failed</strong>
-              <span>{run.lastError}</span>
-            </div>
-          )}
-          {run.warnings.map((warning) => (
-            <div className="alert warning" key={`${warning.source}-${warning.message}`}>
-              <strong>{warning.source}</strong>
-              <span>
-                {warning.message}
-                {warning.usedCachedResults
-                  ? ` Cached results${warning.cacheAgeHours !== undefined ? ` (${warning.cacheAgeHours}h old)` : ""} were used.`
-                  : ""}
-              </span>
-            </div>
-          ))}
-          {run.status === "running" && (
-            <button
-              type="button"
-              className="button ghost"
-              disabled={busy === "cancel-run"}
-              onClick={onCancel}
-            >
-              Cancel search
-            </button>
-          )}
-          {selectableAccounts.length > 0 && (
-            <button
-              type="button"
-              className="select-all result-select-all"
-              onClick={() =>
-                setSelectedAccounts(
-                  selectedAccounts.size === selectableAccounts.length
-                    ? new Set()
-                    : new Set(selectableAccounts.map((item) => item.account.id))
-                )
-              }
-            >
-              {selectedAccounts.size === selectableAccounts.length
-                ? "Clear visible selection"
-                : "Select all visible matches"}
-            </button>
-          )}
-          {selectedAccounts.size > 0 && (
-            <div className="bulk-toolbar">
-              <strong>{selectedAccounts.size} selected</strong>
-              <button type="button" onClick={() => onLibraryAction([...selectedAccounts], "save")}>
-                Save
-              </button>
-              <button
-                type="button"
-                onClick={() => onLibraryAction([...selectedAccounts], "favorite")}
-              >
-                Favorite
-              </button>
-              <button
-                type="button"
-                className="danger-text"
-                onClick={() => onLibraryAction([...selectedAccounts], "trash")}
-              >
-                Move to Trash
-              </button>
-              <button type="button" onClick={() => setSelectedAccounts(new Set())}>
-                Clear
-              </button>
-            </div>
-          )}
-          {run.status === "running" ? (
-            candidateSection("Candidates being evaluated", run.accounts)
-          ) : (
-            <>
-              <div className="result-summary">
-                <strong>
-                  {run.strongCount} strong match{run.strongCount === 1 ? "" : "es"}
-                </strong>
-                <span>
-                  Discovered {run.candidateCount} · Researched {run.researchedCount} · Requested up
-                  to {run.resultLimit}
-                </span>
-                {run.strongCount < run.resultLimit && <small>{shortfallExplanation(run)}</small>}
-              </div>
-              <RuleHealth rates={run.ruleHealth ?? []} />
-              {candidateSection("Strong Matches", strongMatches, "success")}
-              {candidateSection("Near Matches", nearMatches, "warning")}
-              {excluded.length > 0 && (
-                <details className="excluded-results">
-                  <summary>Excluded or failed diagnostics ({excluded.length})</summary>
-                  {candidateSection("Excluded or Failed", excluded)}
-                </details>
-              )}
-            </>
-          )}
-          {!run.accounts.length && run.status !== "running" && (
-            <p className="muted">
-              No automatic candidates were returned. Use the guided or seeded routes; the workbench
-              will not fill the list with unsupported matches.
-            </p>
-          )}
-          {run.status !== "running" && (
-            <div className="receipt-actions">
-              <button
-                type="button"
-                className="button primary"
-                onClick={() => {
-                  setBrief(undefined);
-                  setRescoreFrom(undefined);
-                  setSelectedAccounts(new Set());
-                  onClearRun();
-                }}
-              >
-                Start another search
-              </button>
-              {run.briefId && run.accounts.length > 0 && (
-                <button
-                  type="button"
-                  className="button secondary"
-                  onClick={() => void editAndRescore(run)}
-                >
-                  Edit signals and re-score
-                </button>
-              )}
-            </div>
-          )}
-        </section>
-      )}
-
       {!run && recentRuns.length > 0 && (
         <section className="panel">
           <div className="section-heading">
@@ -809,7 +689,7 @@ export function DiscoverView({
               onClick={() =>
                 requestConfirm({
                   title: "Clear search history?",
-                  body: `This removes all ${recentRuns.length} past searches and their cached results. Saved prospects are kept.`,
+                  body: "This removes all past searches and their cached results. Saved prospects are kept.",
                   confirmLabel: "Clear history",
                   onConfirm: onClearHistory
                 })
@@ -867,8 +747,8 @@ export function DiscoverView({
                 <option value="searxng">Local SearXNG</option>
               </select>
               <input
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
+                value={sourceQuery}
+                onChange={(event) => setSourceQuery(event.target.value)}
                 required
                 placeholder="Company or recipient name"
               />

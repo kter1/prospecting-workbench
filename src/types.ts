@@ -193,6 +193,7 @@ export type SearchRunStatus = "running" | "complete" | "failed" | "cancelled";
  * fetched separately.
  */
 export interface SearchRunProgress {
+  changed?: SearchRunAccount[];
   id: string;
   status: SearchRunStatus;
   progressCompleted: number;
@@ -396,6 +397,7 @@ export interface ResearchJob {
 }
 
 export interface DraftGenerationRequest {
+  searchRunId?: string;
   accountId: string;
   provider: "ollama" | "fake";
   kind: "initial" | "follow_up";
