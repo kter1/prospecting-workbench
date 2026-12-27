@@ -405,6 +405,7 @@ export interface DraftGenerationRequest {
 }
 
 export interface DraftReadiness {
+  tvQuery: boolean;
   ready: boolean;
   missingFields: Array<"offer" | "senderName" | "senderCompany" | "postalAddress" | "optOutText">;
   blockers: string[];

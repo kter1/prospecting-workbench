@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CONTRACT_VERSION: u8 = 3;
 pub const MODEL_TAG: &str = "qwen3.5:9b";
-pub const PROMPT_VERSION: &str = "prospect-package-v1";
+pub const PROMPT_VERSION: &str = "prospect-package-v2";
 pub const SEARCH_PROMPT_VERSION: &str = "search-brief-v4";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +498,7 @@ pub struct ResearchJob {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftReadiness {
+    pub tv_query: bool,
     pub ready: bool,
     pub missing_fields: Vec<String>,
     pub blockers: Vec<String>,

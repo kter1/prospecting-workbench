@@ -353,7 +353,15 @@ fn default_sales_play(package: &ProspectPackage) -> SalesPlay {
         exclusions: Vec::new(),
         proof_points: Vec::new(),
         tone: "Concise, specific, and respectful".into(),
-        cta: "Ask for a short exploratory conversation".into(),
+        cta: if package
+            .discovery_context
+            .as_ref()
+            .is_some_and(|ctx| crate::signals::is_tv_query(&ctx.query))
+        {
+            "Ask whether the series fits the current TV brief".into()
+        } else {
+            "Ask for a short exploratory conversation".into()
+        },
         sender_name: String::new(),
         sender_company: String::new(),
         postal_address: String::new(),
@@ -400,6 +408,19 @@ async fn draft_readiness_for(
             suggested_play.offer = context.query.clone();
         }
     }
+    let tv_query = package
+        .discovery_context
+        .as_ref()
+        .is_some_and(|ctx| signals::is_tv_query(&ctx.query));
+    if tv_query
+        && package
+            .discovery_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.query.trim() == suggested_play.offer.trim())
+    {
+        // A prospecting request is private search context, never a writer's premise.
+        suggested_play.offer.clear();
+    }
     let mut missing_fields = Vec::new();
     for (name, value) in [
         ("offer", suggested_play.offer.as_str()),
@@ -432,6 +453,7 @@ async fn draft_readiness_for(
     let requires_review_override = latest_state != "qualified";
     let requires_play_approval = !suggested_play.approved;
     Ok(DraftReadiness {
+        tv_query,
         ready: missing_fields.is_empty()
             && blockers.is_empty()
             && !requires_review_override
@@ -683,18 +705,6 @@ pub(crate) fn delete_all_data(state: Project) -> AppResult<()> {
     crate::projects::clear_shared(&c)
 }
 
-#[cfg(test)]
-mod command_policy_tests {
-    use super::*;
-    #[test]
-    fn unqualified_drafts_require_an_explicit_override() {
-        assert!(draft_status_allowed("qualified", false));
-        assert!(!draft_status_allowed("needs_review", false));
-        assert!(!draft_status_allowed("researched", false));
-        assert!(draft_status_allowed("needs_review", true));
-    }
-}
-
 pub(crate) fn seed_search(
     c: &mut rusqlite::Connection,
     mut brief: SearchBrief,
@@ -726,4 +736,16 @@ pub(crate) fn seed_search(
     };
 
     Ok(run)
+}
+
+#[cfg(test)]
+mod command_policy_tests {
+    use super::*;
+    #[test]
+    fn unqualified_drafts_require_an_explicit_override() {
+        assert!(draft_status_allowed("qualified", false));
+        assert!(!draft_status_allowed("needs_review", false));
+        assert!(!draft_status_allowed("researched", false));
+        assert!(draft_status_allowed("needs_review", true));
+    }
 }
