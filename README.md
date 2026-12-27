@@ -8,6 +8,10 @@ who you want to reach, review the search criteria and check the published
 evidence behind each match. This development branch supports both selling a
 service and looking for organizations that explicitly welcome inquiries.
 
+For a TV pitch, start with [how producer policies are checked](docs/tv-discovery.md)
+and the [official source review](docs/tv-source-review.md). A verified query
+route only covers the type of inquiry the producer explicitly invites.
+
 **Before testing this branch**, read the [upgrade and rollback guide](docs/upgrade-and-rollback.md).
 The first launch migrates a copy of your original database. Older releases keep
 using the original. The screenshots and historical evaluations below cover the

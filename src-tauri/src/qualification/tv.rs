@@ -53,6 +53,9 @@ fn producer(row: &Evidence) -> bool {
         "TV producer",
         "we develop television",
         "production house",
+        "producing TV series",
+        "produces television series",
+        "television operation develops",
     ]
     .iter()
     .any(|needle| text.affirms(needle))
@@ -60,6 +63,62 @@ fn producer(row: &Evidence) -> bool {
             &row.excerpt.to_ascii_lowercase(),
             &["talent agency", "literary agency", "management agency"],
         )
+}
+
+// Some producers put a dedicated query inbox on its own line after
+// the instructions. Require an explicit TV email invitation in this
+// same citation, with no intervening department, other address or URL.
+fn section_inbox(package: &ProspectPackage, row: &Evidence) -> Option<String> {
+    if row.source_kind != "tv_policy" {
+        return None;
+    }
+    let domain = package.account.domain.as_deref()?;
+    let mut active = false;
+    for line in row.excerpt.lines() {
+        let raw = line.trim().to_ascii_lowercase();
+        let text = crate::matcher::normalized(&EMAIL.replace_all(&raw, " "));
+        if any(
+            &text,
+            &[
+                "press",
+                "publicity",
+                "talent",
+                "media inquiries",
+                "actors",
+                "casting",
+                "careers",
+                "features only",
+                "film only",
+                "legal",
+                "representation only",
+            ],
+        ) || raw.contains("://")
+        {
+            active = false;
+            continue;
+        }
+        if active && (raw.starts_with("queries@") || raw.starts_with("query@")) {
+            let address = raw.trim_end_matches('.');
+            if EMAIL.find(address).is_some_and(|m| m.as_str() == address)
+                && address.split_once('@').is_some_and(|(_, host)| {
+                    host == domain || host.ends_with(&format!(".{domain}"))
+                })
+            {
+                return Some(address.to_owned());
+            }
+        }
+        if raw.contains('@') {
+            active = false;
+        }
+        if INVITE.is_match(&text)
+            && FORMAT.is_match(&text)
+            && any(&text, &["email", "e mail"])
+            && !REFUSAL.is_match(&text)
+        {
+            active = true;
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -72,6 +131,9 @@ struct Policy<'a> {
     form_instructions: Vec<&'a str>,
     restriction: Option<(&'a Evidence, &'static str)>,
     dated: Option<&'a Evidence>,
+    alternate: Option<(&'a Evidence, &'static str)>,
+    conditions: Option<&'a Evidence>,
+    logline: Option<&'a Evidence>,
 }
 
 impl<'a> Policy<'a> {
@@ -117,6 +179,9 @@ impl<'a> Policy<'a> {
             }
             return;
         }
+        if let Some(inbox) = section_inbox(package, row) {
+            self.route = Some((row, inbox));
+        }
         // Do not combine an unrelated TV credit with a film invitation.
         // Policy checks are bounded to the original sentence, never titles.
         for sentence in row
@@ -130,6 +195,59 @@ impl<'a> Policy<'a> {
             let normalized = crate::matcher::normalized(&EMAIL.replace_all(&raw, " "));
             let text = NO_AGENT_REQUIRED.replace_all(&normalized, " ");
             let query = QUERY.is_match(&text);
+            if row.source_kind == "tv_policy" {
+                if text.contains("logline") && text.contains("body") && text.contains("email") {
+                    self.logline = Some(row);
+                }
+                if any(
+                    &text,
+                    &[
+                        "signed release",
+                        "sign a release",
+                        "release waiver",
+                        "submission agreement",
+                        "must sign",
+                        "release form required",
+                        "submission fee",
+                    ],
+                ) {
+                    self.conditions = Some(row);
+                }
+                if !query
+                    && FORMAT.is_match(&text)
+                    && any(
+                        &text,
+                        &["pitch", "submi", "pilot script", "send us", "idea"],
+                    )
+                {
+                    self.alternate = Some((
+                        row,
+                        if any(
+                            &text,
+                            &["reality tv", "unscripted only", "reality television"],
+                        ) {
+                            "Review the linked reality TV pitch requirements. No open query channel was verified."
+                        } else {
+                            "Review the linked TV submission requirements. A pitch or script process alone does not authorize a query."
+                        },
+                    ));
+                } else if self.alternate.is_none()
+                    && any(
+                        &text,
+                        &[
+                            "pitch us",
+                            "pitch your idea",
+                            "submit your pitch",
+                            "submission guidelines",
+                            "pitch form",
+                            "projects pitches",
+                            "contact form above",
+                        ],
+                    )
+                {
+                    self.alternate = Some((row, "Review the linked submission instructions for TV eligibility and query permission before contacting the producer."));
+                }
+            }
             let policy = query
                 || (row.source_kind == "tv_policy"
                     && any(
@@ -245,7 +363,9 @@ impl<'a> Policy<'a> {
             }
             let invited = INVITE.is_match(&text);
             if invited {
-                self.permission = Some(row);
+                if self.television.is_none() || FORMAT.is_match(&text) {
+                    self.permission = Some(row);
+                }
                 if FORMAT.is_match(&text) {
                     self.television = Some(row);
                 }
@@ -392,6 +512,8 @@ pub(super) fn assess(
         "No published query address or submission form was verified.",
     );
     if let Some((row, reason)) = policy.restriction.or_else(|| {
+        policy.conditions.map(|row| (row, "Review the producer's release, agreement or fee requirements on the linked page before proceeding."))
+    }).or_else(|| {
         policy.dated.map(|row| {
             (
                 row,
@@ -423,9 +545,43 @@ pub(super) fn assess(
     let mut rejection_reasons = hard_gates
         .iter()
         .filter(|gate| gate.status == "fail")
-        .chain(hard_gates.iter().filter(|gate| gate.status == "unknown"))
+        .chain(
+            hard_gates
+                .iter()
+                .rev()
+                .filter(|gate| gate.status == "unknown"),
+        )
         .map(|gate| gate.reason.clone())
         .collect::<Vec<_>>();
+    if !failed && policy.television.is_none() {
+        if let Some((row, guidance)) = policy.alternate {
+            if policy.conditions.is_none() && policy.dated.is_none() {
+                rejection_reasons.insert(0, guidance.into());
+            }
+            features.push(FitFeature {
+                rule_id: "tv_related_policy".into(),
+                label: guidance.into(),
+                component: "policy".into(),
+                value: "review".into(),
+                points_awarded: 15,
+                evidence_ids: vec![row.id.clone()],
+                confidence: "medium".into(),
+            });
+        } else if policy.permission.is_some() {
+            rejection_reasons.insert(0, "The producer invites queries. Confirm that its policy covers television before using the channel.".into());
+        }
+    }
+    if rejection_reasons.is_empty() {
+        if let (Some((route, _)), Some(row)) = (route, policy.logline) {
+            if row.source_url == route.source_url {
+                features.push(FitFeature{
+                    rule_id:"tv_body_guidance".into(), label:"Read the producer's instructions for a logline in the email body. Do not attach material.".into(),
+                    component:"policy".into(),value:"instructions".into(),points_awarded:0,
+                    evidence_ids:vec![row.id.clone()],confidence:"high".into(),
+                });
+            }
+        }
+    }
     if !rejection_reasons.is_empty() {
         // Never display an actionable channel when eligibility is unresolved.
         features.retain(|f| f.rule_id != "tv_route" && (!failed || f.rule_id != "tv_queries"));
@@ -561,6 +717,83 @@ mod tests {
         package.evidence[1].freshness = "fresh".into();
         package.evidence[1].source_url = "https://fictionalstudio.example.other.example/".into();
         assert_ne!(assess_for_search(&package, &brief).state, "qualified");
+    }
+
+    #[tokio::test]
+    async fn writers_inbox_under_a_tv_invitation_is_scoped_to_its_own_section() {
+        let (_, brief) = fixture().await;
+        let site = Site {
+            name: "Fictional Studio",
+            location: "United States",
+            record: ("producer_policy_pages_record","Reviewed website only."),
+            relevant: true,
+            pages: &[
+                ("/about-us/","About","Our development team is part of a full-service production company. We produce series and films."),
+                ("/contact-us/","Contact","WRITERS AND DIRECTORS\nQueries regarding scripts for film and television are accepted via email only.\nPlease put the logline in the body of the email. No attachments.\nA writer or director may send a query letter by email.\nQueries@fictionalstudio.example\nOther departments\nTalent@fictionalstudio.example")
+            ],
+        };
+        let mut package = package_for(&site, &brief);
+        let result = assess_for_search(&package, &brief);
+        assert_eq!(result.state, "qualified", "{:?}", result.rejection_reasons);
+        let route = result
+            .features
+            .iter()
+            .find(|f| f.rule_id == "tv_route")
+            .unwrap();
+        assert!(route.label.contains("queries@fictionalstudio.example"));
+        assert!(!route.label.contains("talent@"));
+        assert!(result
+            .features
+            .iter()
+            .any(|f| f.rule_id == "tv_body_guidance"));
+        // A departmental address or a query inbox in another section is insufficient.
+        for replacement in [
+            "Talent@fictionalstudio.example",
+            "Queries@unrelated.example",
+            "FOR PRESS ONLY\nQueries@fictionalstudio.example",
+        ] {
+            let mut changed = package.clone();
+            for row in &mut changed.evidence {
+                row.excerpt = row
+                    .excerpt
+                    .replace("Queries@fictionalstudio.example", replacement);
+            }
+            assert_ne!(
+                assess_for_search(&changed, &brief).state,
+                "qualified",
+                "{replacement}"
+            );
+        }
+        package
+            .evidence
+            .retain(|e| e.source_kind.ends_with("_record"));
+        let seed = assess_for_search(&package, &brief);
+        assert!(seed.features.is_empty());
+        assert_ne!(seed.state, "qualified");
+    }
+
+    #[tokio::test]
+    async fn alternate_submission_processes_give_cited_watch_guidance_only() {
+        let (mut package, brief) = fixture().await;
+        package.evidence.truncate(2);
+        let row = &mut package.evidence[1];
+        row.source_kind = "tv_policy".into();
+        row.excerpt =
+            "We are accepting pitches for original TV series via the submission form.".into();
+        let watch = assess_for_search(&package, &brief);
+        assert_eq!(watch.state, "needs_review");
+        assert!(watch.rejection_reasons[0].contains("TV submission"));
+        assert!(watch
+            .features
+            .iter()
+            .any(|f| f.rule_id == "tv_related_policy"
+                && f.evidence_ids == [package.evidence[1].id.clone()]));
+        assert!(!watch.features.iter().any(|f| f.rule_id == "tv_route"));
+        package.evidence[1].excerpt = format!("{INVITATION} A signed release is required.");
+        let conditions = assess_for_search(&package, &brief);
+        assert_eq!(conditions.state, "needs_review");
+        assert!(conditions.rejection_reasons[0].contains("release"));
+        assert!(!conditions.features.iter().any(|f| f.rule_id == "tv_route"));
     }
 
     #[tokio::test]

@@ -19,6 +19,9 @@
 use crate::catalog;
 use crate::models::{QualificationRule, SearchBrief};
 
+pub(crate) mod producer_sites;
+pub use producer_sites::lane as tv_policy_lane;
+
 /// This search is about permission to approach a producer, independent of
 /// whether the writer has, or is seeking, representation.
 pub const TV_SEGMENT: &str = "tv_production";

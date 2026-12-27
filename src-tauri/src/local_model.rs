@@ -362,6 +362,7 @@ pub async fn interpret_search_brief(
         .iter()
         .any(|segment| segment.id == signals::TV_SEGMENT);
     if television {
+        lanes.push(signals::tv_policy_lane());
         lanes.push(DiscoveryLane {
             id: "tv-production".into(),
             label: "Television production companies".into(),

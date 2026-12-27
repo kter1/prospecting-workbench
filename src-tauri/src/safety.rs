@@ -356,6 +356,21 @@ fn public_submission_markers(raw: &str, base: &Url, links: &mut Vec<Url>) -> Opt
 }
 
 pub fn sanitize_document(raw: &str, base: &Url) -> (String, String, Vec<Url>) {
+    // The prose filter drops short lines, including a site-wide "Disallow: /".
+    // Preserve every robots directive, even after a long sitemap listing.
+    if base.path() == "/robots.txt" {
+        let rules = raw
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.trim_start_matches('\u{feff}').split_once(':')?;
+                let key = key.trim().to_ascii_lowercase();
+                matches!(key.as_str(), "user-agent" | "allow" | "disallow")
+                    .then(|| format!("{key}: {}", value.trim()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return ("robots.txt".into(), rules, Vec::new());
+    }
     // Compiled once: this runs for every page fetched, and compiling the
     // active-content pattern cost more than applying it.
     static COMMENTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<!--.*?-->").unwrap());
@@ -595,6 +610,14 @@ mod tests {
         assert!(!text.to_ascii_lowercase().contains("ignore previous"));
         assert!(!text.contains("fabricate"));
         assert!(!text.contains("Noise"));
+    }
+
+    #[test]
+    fn short_sitewide_exclusion_survives_document_sanitization() {
+        let url = Url::parse("https://studio.example/robots.txt").unwrap();
+        let raw = "User-agent: *\nDisallow: /\n";
+        let (_, rules, _) = sanitize_document(raw, &url);
+        assert!(!robots_allows(&rules, "/contact-us/"));
     }
 
     #[test]

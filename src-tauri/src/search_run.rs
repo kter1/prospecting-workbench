@@ -5,6 +5,7 @@ use crate::error::AppError;
 use crate::error::AppResult;
 use crate::jobs::{create_job, execute_quick_research, fail_job};
 use crate::models::*;
+use crate::signals::producer_sites;
 use crate::AppState;
 use crate::ProgressSink;
 use crate::{adapters, db, local_model, photon, qualification, regions, wikidata};
@@ -29,6 +30,8 @@ async fn process_search_candidate(
         return Ok(());
     }
     let account = db::get_account(&*state.connection()?, account_id)?;
+    let tv = crate::signals::is_tv_search(brief);
+    let checked_since = chrono::Utc::now();
     let research_error = if account.website_url.is_some() || account.domain.is_some() {
         db::update_search_run_account(
             &*state.connection()?,
@@ -47,30 +50,59 @@ async fn process_search_candidate(
         )?;
         // All search crawls have a durable owner. An aborted worker cannot
         // leave a running job that prevents a restore or project reset.
-        let job_id = create_job(state, Some(account_id), "quick_crawl")?;
+        let job_id = create_job(
+            state,
+            Some(account_id),
+            if tv { "deep_check" } else { "quick_crawl" },
+        )?;
         let _guard = SearchJob(state, &job_id);
-        execute_quick_research(state, account_id, &job_id, brief)
+        // TV policy and eligibility are checked together in a single bounded
+        // live pass, including on a re-score. Do not repeat the same requests.
+        let result = if tv {
+            let mut focus = brief.positive_signals.clone();
+            if !focus.iter().any(|rule| rule.id.starts_with("tv_")) {
+                focus.extend(crate::signals::tv_rules());
+            }
+            crate::jobs::execute_research_with_depth(
+                state,
+                account_id,
+                &job_id,
+                false,
+                &focus,
+                &brief.target_personas,
+            )
             .await
-            .err()
-            .map(|error| {
-                let _ = fail_job(state, &job_id, &error.to_string());
-                error.to_string()
-            })
+        } else {
+            execute_quick_research(state, account_id, &job_id, brief).await
+        };
+        result.err().map(|error| {
+            let _ = fail_job(state, &job_id, &error.to_string());
+            error.to_string()
+        })
     } else {
         None
     };
     if db::search_run_is_cancelled(&*state.connection()?, run_id)? {
         return Ok(());
     }
-    let package = db::get_package(&*state.connection()?, account_id)?;
+    let mut package = db::get_package(&*state.connection()?, account_id)?;
+    if tv {
+        // A readable homepage alone must not make a prior permission or
+        // query address usable again after its policy page stopped responding.
+        package.evidence.retain(|item| {
+            item.source_kind.ends_with("_record")
+                || chrono::DateTime::parse_from_rfc3339(&item.retrieved_at)
+                    .is_ok_and(|at| at >= checked_since)
+        });
+    }
     let mut decision = qualification::assess_for_search(&package, brief);
     // Spend the additional page budget only where a public site has
     // already supplied a useful clue. A re-score never makes this second pass.
     if research_error.is_none()
         && decision.state == "needs_review"
         && account.website_url.is_some()
-        && (crate::signals::is_tv_search(brief)
-            || decision.features.iter().any(|f| f.component == "signal"))
+        && !tv
+        && decision.features.iter().any(|f| f.component == "signal")
         && db::search_run_reuse_source(&*state.connection()?, run_id)?.is_none()
     {
         let job_id = create_job(state, Some(account_id), "deep_check")?;
@@ -262,7 +294,7 @@ async fn resolve_and_discover_reference_data(
         SourceWarning {
             source: "Open reference data".into(),
             message: format!(
-                "\"{terms}\" was interpreted as: {summary}. Organizations were collected from Wikidata on that basis; review the match before trusting the results."
+                "\"{terms}\" was interpreted as: {summary}. This lookup checks Wikidata for matching organizations. A directory entry does not establish eligibility."
             ),
             used_cached_results: false,
             cache_age_hours: None,
@@ -521,6 +553,22 @@ async fn discover_candidates(
                     }
                 }
             }
+            producer_sites::SOURCE => {
+                let sites = producer_sites::candidates(brief);
+                if sites.is_empty() {
+                    db::add_search_warning(
+                        &*state.connection()?,
+                        run_id,
+                        SourceWarning {
+                            source: producer_sites::LABEL.into(),
+                            message: "No reviewed producer sites match this geography and the approved exclusions.".into(),
+                            used_cached_results: false,
+                            cache_age_hours: None,
+                        },
+                    )?;
+                }
+                Ok(sites)
+            }
             "wikidata" => {
                 let terms = local_model::reference_terms(&brief.query);
                 let scope = regions::wikidata_state(&brief.geography)
@@ -679,7 +727,18 @@ async fn discover_candidates(
                 run_id,
                 SourceWarning {
                     source: lane.label.clone(),
-                    message: error.to_string(),
+                    // reqwest otherwise includes the complete SPARQL query in the search UI.
+                    message: match error {
+                        AppError::Network(e) if lane.source == "wikidata" => {
+                            let detail = if e.is_timeout() {
+                                "the request timed out".to_string()
+                            } else {
+                                e.without_url().to_string()
+                            };
+                            format!("Wikidata lookup failed ({detail}). Other sources can still return results. Retry this search later.")
+                        }
+                        other => other.to_string(),
+                    },
                     used_cached_results: false,
                     cache_age_hours: None,
                 },
@@ -779,7 +838,7 @@ pub(crate) async fn execute_search_run(
     };
     // A re-score reuses the candidates of an earlier run instead of
     // discovering new ones, so edited rules can be judged against the same
-    // companies, and their recently read pages come from the page cache.
+    // companies. Sales searches may reuse pages, TV policies are checked live.
     let reuse_from = db::search_run_reuse_source(&*state.connection()?, run_id)?;
     let existing = db::get_search_run(&*state.connection()?, run_id)?;
     let candidate_ids = if !existing.accounts.is_empty() {
@@ -1004,7 +1063,15 @@ fn discovery_priority(result: &DiscoveryResult, brief: &SearchBrief) -> i64 {
             0
         }
         + if result.location.is_some() { 5 } else { 0 };
-    relevance_score(result, brief) * 4 + completeness
+    // This changes only crawl order. No score, permission or route
+    // is awarded for appearing in the reviewed list.
+    let first_party =
+        if result.source == producer_sites::LABEL && crate::signals::is_tv_search(brief) {
+            150
+        } else {
+            0
+        };
+    relevance_score(result, brief) * 4 + completeness + first_party
 }
 
 /// Whole-word overlap between a discovered record and the approved brief.
@@ -1265,7 +1332,9 @@ mod live_eval {
                 "Phoenix, AZ",
             ),
         ];
-        let briefs = if std::env::var_os("PROSPECTOR_PILOT").is_some() {
+        let briefs = if std::env::var_os("PROSPECTOR_TV_ONLY").is_some() {
+            &PILOT[..1]
+        } else if std::env::var_os("PROSPECTOR_PILOT").is_some() {
             PILOT
         } else {
             BRIEFS
@@ -1374,6 +1443,21 @@ mod live_eval {
             let mut by_source: HashMap<&str, usize> = HashMap::new();
             for item in &run.accounts {
                 *by_source.entry(item.discovery_source.as_str()).or_default() += 1;
+            }
+            for item in run
+                .accounts
+                .iter()
+                .filter(|i| i.discovery_source == producer_sites::LABEL)
+            {
+                let facts = item
+                    .matched_features
+                    .iter()
+                    .map(|f| f.rule_id.as_str())
+                    .collect::<Vec<_>>();
+                println!(
+                    "Producer check [{}] {} {facts:?}",
+                    item.result_tier, item.account.name
+                );
             }
             let mut ranked = run
                 .accounts
@@ -1516,6 +1600,79 @@ mod rescore_tests {
                 )),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn live_policy_sites_survive_reference_backoff_without_replaying_old_permission() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut brief = local_model::interpret_search_brief(
+            "Find TV production companies open to unsolicited queries for television shows",
+            None,
+            "United States",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        brief.approved = true;
+        let rows = producer_sites::candidates(&brief);
+        let first = &rows[0];
+        // All responses are fictional. Only one site supplies both producer
+        // identity and a policy. The static list must never qualify the rest.
+        let text = format!(
+            "We are a production company. We accept open TV queries at queries@{}.",
+            first.domain.as_ref().unwrap()
+        );
+        let mut state = AppState {
+            database: Arc::new(Mutex::new(
+                db::open(&directory.path().join("policy.sqlite3")).unwrap(),
+            )),
+            client: build_client().unwrap(),
+            local_client: build_local_client().unwrap(),
+            app_data_dir: directory.path().to_path_buf(),
+            project_id: "default".into(),
+            robots: Arc::default(),
+            fetcher: Arc::new(Sites {
+                homepages: HashMap::from([(first.source_url.clone(), text)]),
+                requests: AtomicUsize::new(0),
+            }),
+        };
+        db::set_source_backoff(
+            &state.connection().unwrap(),
+            "wikidata",
+            3600,
+            "Directory unavailable",
+        )
+        .unwrap();
+        let run = db::create_search_run(&state.connection().unwrap(), &brief).unwrap();
+        let sink: ProgressSink = Arc::new(|_| {});
+        execute_search_run(&state, &sink, &run.id).await.unwrap();
+        let run = db::get_search_run(&state.connection().unwrap(), &run.id).unwrap();
+        assert_eq!(run.accounts.len(), rows.len());
+        assert!(run
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("Directory unavailable")));
+        assert_eq!(run.strong_count, 1);
+        assert!(run
+            .accounts
+            .iter()
+            .any(|r| r.result_tier == "strong" && r.discovery_source == producer_sites::LABEL));
+        state.fetcher = Arc::new(Sites {
+            homepages: HashMap::new(),
+            requests: AtomicUsize::new(0),
+        });
+        brief.id = "second-tv-check".into();
+        let next = db::create_search_run(&state.connection().unwrap(), &brief).unwrap();
+        db::set_search_run_reuse(&state.connection().unwrap(), &next.id, &run.id).unwrap();
+        execute_search_run(&state, &sink, &next.id).await.unwrap();
+        let next = db::get_search_run(&state.connection().unwrap(), &next.id).unwrap();
+        assert_eq!(next.strong_count, 0);
+        assert!(!next
+            .accounts
+            .iter()
+            .flat_map(|r| &r.matched_features)
+            .any(|f| f.rule_id == "tv_route"));
     }
 
     #[tokio::test]

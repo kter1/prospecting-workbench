@@ -144,6 +144,7 @@ fn removed(error: &AppError) -> bool {
 
 const TV_PATHS: &[&str] = &[
     "submission",
+    "submit",
     "pitch",
     "querie",
     "query",
@@ -163,24 +164,32 @@ impl Crawl<'_> {
             .filter(|left| !left.is_zero())
     }
 
-    async fn robots_for(&self, url: &Url) -> String {
+    async fn robots_for(&self, url: &Url) -> AppResult<String> {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        if let Some(text) = self.cache.robots(&host) {
-            return text;
+        let live_policy = tv_requested(self.focus);
+        if !live_policy {
+            if let Some(text) = self.cache.robots(&host) {
+                return Ok(text);
+            }
         }
-        let Ok(robots_url) = url.join("/robots.txt") else {
-            return String::new();
-        };
-        let limit = self.remaining().unwrap_or_default().min(ROBOTS_TIMEOUT);
-        // A missing, failing or slow robots file allows crawling, as before;
-        // it is never skipped, and it is always read before the pages it
-        // governs.
-        let text = match tokio::time::timeout(limit, self.fetcher.fetch(robots_url)).await {
-            Ok(Ok(result)) => result.text,
-            _ => String::new(),
-        };
+        let robots_url = url.join("/robots.txt")?;
+        let limit = self.remaining().unwrap_or_default().min(if live_policy {
+            Duration::from_secs(5)
+        } else {
+            ROBOTS_TIMEOUT
+        });
+        let text =
+            match tokio::time::timeout(limit, self.fetcher.fetch(robots_url)).await {
+                Ok(Ok(result)) => result.text,
+                Ok(Err(error)) if removed(&error) => String::new(),
+                _ if live_policy => return Err(AppError::Message(
+                    "Could not verify robots.txt for this producer. Retry the policy check later."
+                        .into(),
+                )),
+                _ => String::new(),
+            };
         self.cache.store_robots(&host, &text);
-        text
+        Ok(text)
     }
 
     /// A page from the cache, or fetched within the remaining time.
@@ -237,10 +246,12 @@ impl Crawl<'_> {
             format!("https://{root}")
         };
         let root = Url::parse(&root)?;
-        let robots = self.robots_for(&root).await;
+        let tv = tv_requested(self.focus);
+        let force_live = force_live || tv;
+        let robots = self.robots_for(&root).await?;
         if !robots.is_empty() && !robots_allows(&robots, root.path()) {
             return Err(AppError::Message(
-                "The company's robots.txt does not permit reading its homepage.".into(),
+                "The company's robots.txt does not permit reading this page.".into(),
             ));
         }
         let (homepage, home_live) = match self.page(&account.id, &root, force_live).await {
@@ -251,7 +262,6 @@ impl Crawl<'_> {
             }
             Err(error) => return Err(error),
         };
-        let tv = tv_requested(self.focus);
         let mut urls = vec![root.clone()];
         let root_host = root
             .host_str()
@@ -282,15 +292,21 @@ impl Crawl<'_> {
                         .host_str()
                         .unwrap_or_default()
                         .trim_start_matches("www.");
-                    if is_public_job_board(host) {
+                    if !tv && is_public_job_board(host) {
                         return Some((3, link));
                     }
-                    if host != root_host {
+                    if host != root_host || (tv && link.origin() != root.origin()) {
                         return None;
                     }
                     let path = link.path().to_ascii_lowercase();
                     if tv && TV_PATHS.iter().any(|part| path.contains(part)) {
                         return Some((50, link));
+                    }
+                    if tv {
+                        return ["about", "who-we-are", "faq", "contact", "our-story"]
+                            .iter()
+                            .any(|part| path.contains(part))
+                            .then_some((20, link));
                     }
                     let slug = PAGE_SLUGS.iter().any(|part| path.contains(part));
                     let relevance = path
@@ -302,8 +318,18 @@ impl Crawl<'_> {
                 .collect::<Vec<_>>();
             // Stable: equally relevant links keep the order the site lists them.
             ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            if tv && root.path() != "/" {
+                // A reviewed policy URL is checked first. Its publisher must
+                // also independently identify itself as a producer.
+                if root.path().contains("contact-us") {
+                    urls.push(root.join("/about-us/")?);
+                }
+                urls.push(root.join("/")?);
+            }
             urls.extend(ranked.into_iter().map(|(_, link)| link.clone()));
-            let paths: &[&str] = if tv {
+            let paths: &[&str] = if tv && root.path() != "/" {
+                &["/about", "/faqs/", "/contact", "/submissions"]
+            } else if tv {
                 &[
                     "/submissions",
                     "/contact",
@@ -349,7 +375,7 @@ impl Crawl<'_> {
                 let allowed = if page_host == root_host {
                     robots.is_empty() || robots_allows(&robots, url.path())
                 } else {
-                    let external = self.robots_for(&url).await;
+                    let external = self.robots_for(&url).await?;
                     external.is_empty() || robots_allows(&external, url.path())
                 };
                 if !allowed {
@@ -492,7 +518,7 @@ pub(crate) fn extract_facts(
     if tv_requested(focus) {
         static POLICY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
-            r"(?i)submiss|submit|query|queries|pitch|unsolicited|represent|agent|writer|attachment|one[- ]page|bible|screenplay|logline|deadline|opening|clos(ed|ing)|television|pilot|series|script|materials|release form|@").unwrap()
+            r"(?i)submiss|submit|query|queries|pitch|unsolicited|represent|agent|writer|attachment|one[- ]page|bible|screenplay|logline|deadline|opening|clos(ed|ing)|television|pilot|series|script|materials|release form|production (company|studio)|produce TV|TV (show|idea)|@").unwrap()
         });
         let policy_path = TV_PATHS
             .iter()
@@ -1198,6 +1224,55 @@ mod tests {
             assert!(first.iter().any(|url| url.ends_with("/robots.txt")));
             crawl.run(&site()).await.unwrap();
             assert_eq!(fixture.fetched(), first, "the second crawl fetched nothing");
+        }
+
+        #[tokio::test]
+        async fn tv_policy_rechecks_robots_and_never_serves_a_cached_invitation() {
+            let fixture = Fixture::new(&[
+                (
+                    "https://acme.example/robots.txt",
+                    0,
+                    "User-agent: *\nAllow: /",
+                ),
+                (
+                    "https://acme.example/contact-us/",
+                    0,
+                    "Original TV queries are welcome.",
+                ),
+                (
+                    "https://acme.example/about-us/",
+                    0,
+                    "Acme is an independent production company.",
+                ),
+            ]);
+            let mut producer = site();
+            producer.website_url = Some("https://acme.example/contact-us/".into());
+            let cache = Memory::default();
+            let rules = crate::signals::tv_rules();
+            let crawl = Crawl {
+                fetcher: &fixture,
+                cache: &cache,
+                focus: &rules,
+                personas: &[],
+                page_budget: 2,
+                deadline: Instant::now() + Duration::from_secs(5),
+            };
+            let first = crawl.observe(&producer, false).await.unwrap();
+            assert!(first
+                .facts
+                .iter()
+                .any(|f| f.source_url.ends_with("/about-us/")));
+            let denied = Fixture::new(&[(
+                "https://acme.example/robots.txt",
+                0,
+                "User-agent: *\nDisallow: /contact-us/",
+            )]);
+            let retry = Crawl {
+                fetcher: &denied,
+                ..crawl
+            };
+            assert!(retry.observe(&producer, false).await.is_err());
+            assert_eq!(denied.fetched(), vec!["https://acme.example/robots.txt"]);
         }
 
         #[tokio::test]
