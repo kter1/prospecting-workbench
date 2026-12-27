@@ -3,9 +3,19 @@
 [![ci](https://github.com/kter1/prospecting-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/kter1/prospecting-workbench/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/kter1/prospecting-workbench)](https://github.com/kter1/prospecting-workbench/releases/latest)
 
-A desktop app that finds companies likely to need what you sell, and shows the evidence for every claim it makes about them. You describe your product in a sentence. It finds U.S. businesses that match, reads their public websites, and tells you which ones show real signs of need, with the exact line from their site that says so.
+A free desktop prospecting app for founders and independent sellers. Describe
+who you want to reach, review the search criteria and check the published
+evidence behind each match. This development branch supports both selling a
+service and looking for organizations that explicitly welcome inquiries.
 
-It runs entirely on your own computer. There is no account, no subscription, no paid data vendor, and nothing is sent to a hosted service.
+**Before testing this branch**, read the [upgrade and rollback guide](docs/upgrade-and-rollback.md).
+The first launch migrates a copy of your original database. Older releases keep
+using the original. The screenshots and historical evaluations below cover the
+previous release.
+
+Search and verification use public services and company websites. The app stores
+project records locally. Optional local drafting uses Ollama. You can review and
+edit outreach without a model. You decide what to send.
 
 ![Describing an offer, reviewing the search plan, running the search, and opening a qualified prospect](docs/screenshots/demo.gif)
 
@@ -17,15 +27,17 @@ Sales teams buy contact databases and point an automated writing tool at them. T
 
 This project takes the opposite position: **the app may only state what it can cite, and must say so plainly when it finds nothing.**
 
-## How it works
+## Using the workspace
 
-1. **Describe.** "I sell payroll software to restaurants with hourly staff." The app turns that into a search plan: who to look for, where, and which signs of need to check for on their websites (for payroll: "now hiring servers", "weekly pay", several locations).
-2. **Review.** You see and edit the whole plan before anything touches the network. Every assumption the app made is listed.
-3. **Search.** It discovers candidates from free public sources, then reads each company's own website, within the limits the site sets for automated readers.
-4. **Qualify.** Each company is scored by fixed rules, not by a model. A company qualifies only on independent evidence: by default, two separate signs of need plus a way to contact the business. Each sign links to the sentence that supports it.
-5. **Draft.** If you ask, a model running on your machine drafts an email and call notes. A second pass deletes any sentence that does not cite stored evidence. The app never sends anything.
+1. **Choose a project.** Keep the TV pilot and the receptionist offer in separate projects. Previously verified public pages can be reused for a matching company and branch. A prior contact in another project triggers a warning. Do not contact applies across projects on the same domain.
+2. **Review a search.** Try “Find television production companies that accept open queries for TV shows” or “I sell an AI receptionist to plumbers” with a supported area. Review the target, public terms, required evidence and exclusions before starting. Keep scripts and attachments private.
+3. **Review the shortlist.** Inspect the quote, date and source behind a recommendation. Compare two companies. Checking shows work in progress. Watchlist shows unresolved gaps. A public email alone cannot establish permission to submit a TV project. A query invitation does not authorize sending a pilot, one-pager or series bible.
+4. **Choose the next action.** Mark a prospect worth contacting or pass with a reason. Save private notes, prepare a message or call brief and review the destination. Record actual contact manually before scheduling a follow-up. Copying text never records contact.
+5. **Return to Today.** Review new matches, changes and due follow-ups. Recurring searches are optional. You can pause watchlist checks independently. The app must be open for checks to run. Restoring a backup pauses schedules until you opt in again.
 
-## Does it work?
+See [regional source coverage](docs/overture-evaluation.md) for the Overture sample. The shipping discovery adapters remain free and require no purchased API key.
+
+## Results on the previous releases
 
 It is measured two ways, and both are published in [docs/evaluation.md](docs/evaluation.md), including the runs that went badly.
 
@@ -39,7 +51,7 @@ It is measured two ways, and both are published in [docs/evaluation.md](docs/eva
 
 **Scores come from rules, not from the model.** A model asked for a number can be talked into any number. Fit is scored in code with fixed weights (35% fit to the target customer, 30% signs of need, 20% the right contact, 15% evidence quality), so the same company always gets the same score and anyone can audit why.
 
-**The model writes; it does not assert.** It only ever sees evidence the app already stored, and anything it writes that the evidence does not support is removed before you see it.
+**Review every draft.** The app checks generated claims against stored evidence. Manual edits still need your review.
 
 **Missing means missing.** No email address is guessed from a pattern. A company with no published contact stays a "near match" and says why.
 
