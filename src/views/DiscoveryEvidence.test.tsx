@@ -173,9 +173,50 @@ describe("Discovery evidence", () => {
     };
     detail.routeBlocker = "Required evidence is missing.";
     show();
-    expect(await screen.findByText(/Review the score range and shortlist limit/)).toBeVisible();
-    expect(screen.queryByText(/Required evidence is missing|office@company.example/)).toBeNull();
+    expect(await screen.findByText(/Required evidence is missing/)).toBeVisible();
+    expect(screen.queryByText(/office@company.example/)).toBeNull();
   });
+
+  it.each([true, false])(
+    "allows review of a qualified rank 11 with current citations (TV %s)",
+    async (tv) => {
+      const { item, data, show } = fixture(tv);
+      const tier = { resultTier: "near_match" as const, rank: 11, score: 88 };
+      Object.assign(item, tier);
+      Object.assign(data.discoveryContext!, tier);
+      show();
+      expect(await screen.findByText(/Ready to review · Rank 11/)).toBeVisible();
+      expect(
+        screen.getByText(
+          tv ? "Written query via queries@company.example" : "Email · office@company.example"
+        )
+      ).toBeVisible();
+      expect(screen.getByRole("button", { name: "Open prospect" })).toBeVisible();
+    }
+  );
+
+  it.each(["expired", "suppression", "withdrawn", "failed gate", "unqualified"])(
+    "withholds rank 11 TV instructions when held for %s",
+    async (hold) => {
+      const { item, data, detail, show } = fixture(true);
+      item.rank = 11;
+      item.resultTier = "near_match";
+      const context = data.discoveryContext!;
+      context.rank = 11;
+      context.resultTier = "near_match";
+      if (hold === "expired")
+        data.evidence[3].retrievedAt = new Date(Date.now() - 8 * 86400000).toISOString();
+      if (hold === "suppression") detail.blockedElsewhere = true;
+      if (hold === "withdrawn") data.evidence[0].qualityFlags.push("stale");
+      if (hold === "failed gate") detail.routeBlocker = "The route is no longer available.";
+      if (hold === "unqualified") context.state = "needs_review";
+      show();
+      await screen.findByText("Next check");
+      expect(
+        screen.queryByText(/Ready to review|queries@company.example|Include a logline/)
+      ).toBeNull();
+    }
+  );
 
   it("rejects an otherwise actionable package returned for another run", async () => {
     const { data, show } = fixture();

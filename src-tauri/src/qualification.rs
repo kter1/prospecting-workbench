@@ -14,7 +14,13 @@ pub(crate) use size::requested_sizes;
 /// Discovery records whose source query itself proved the organization type:
 /// an OpenStreetMap element returned by a category filter, or a Wikidata item
 /// returned as an instance of a resolved class.
-const TYPE_SCOPED_RECORDS: &[&str] = &["openstreetmap_record", "wikidata_record"];
+const TYPE_SCOPED_RECORDS: &[&str] = &[
+    "openstreetmap_record",
+    "wikidata_record",
+    "overture_places_record",
+    "ror_record",
+    "irs_record",
+];
 
 #[derive(Debug, Clone)]
 pub struct SearchQualification {
@@ -170,7 +176,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
     }
 
     let mut features = Vec::new();
-    for segment in &brief.segments {
+    for segment in brief.segments.iter().chain(&brief.related_segments) {
         let (label, evidence_ids) = if segment.id == catalog::GENERAL_BUSINESS {
             // "General private businesses" names no type a page could state.
             // Only a discovery source that searched by type can establish it.
@@ -202,7 +208,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
                 label,
                 component: "icp".into(),
                 value: "present".into(),
-                points_awarded: 70,
+                points_awarded: if features.is_empty() { 70 } else { 0 },
                 evidence_ids,
                 confidence: "high".into(),
             });
@@ -998,6 +1004,7 @@ mod tests {
     #[test]
     fn scoring_is_deterministic_and_requires_direct_signal() {
         let brief = SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "voice intake for plumbers".into(),
             product_summary: "Voice intake".into(),
@@ -1075,6 +1082,7 @@ mod tests {
         );
 
         let brief = SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "voice intake for plumbers".into(),
             product_summary: "Voice intake".into(),
@@ -1171,6 +1179,7 @@ mod tests {
             "Acme provides 24 hour emergency plumbing service to local customers.".into();
 
         let brief = SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "voice intake for plumbers".into(),
             product_summary: "Voice intake".into(),
@@ -1209,6 +1218,7 @@ mod tests {
 
     fn brief_with(segments: Vec<TargetSegment>, personas: &[&str], geography: &str) -> SearchBrief {
         SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "q".into(),
             product_summary: "p".into(),

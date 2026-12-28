@@ -230,6 +230,7 @@ fn public_record_identity_is_not_saved_as_company_website() {
         query: "Find public companies with workflow needs".into(),
         product_summary: "Workflow system".into(),
         customer_outcome: "Improve intake".into(),
+        related_segments: vec![],
         segments: vec![],
         geography: "United States".into(),
         company_sizes: vec![],
@@ -285,6 +286,7 @@ pub(crate) fn ranking_brief(quality_band: i64) -> SearchBrief {
         query: "Find plumbing companies needing better phone intake".into(),
         product_summary: "Voice intake".into(),
         customer_outcome: "Capture calls".into(),
+        related_segments: vec![],
         segments: vec![],
         geography: "United States".into(),
         company_sizes: vec![],
@@ -381,6 +383,7 @@ fn quality_first_ranking_returns_a_narrow_strong_band() {
         query: "Find plumbing companies needing better phone intake".into(),
         product_summary: "Voice intake".into(),
         customer_outcome: "Capture calls".into(),
+        related_segments: vec![],
         segments: vec![],
         geography: "United States".into(),
         company_sizes: vec![],
@@ -595,6 +598,7 @@ fn sequential_runs_are_allowed_but_overlapping_runs_are_blocked() {
         query: "Find suitable public business prospects".into(),
         product_summary: "Product".into(),
         customer_outcome: "Outcome".into(),
+        related_segments: vec![],
         segments: vec![],
         geography: "United States".into(),
         company_sizes: vec![],
@@ -684,7 +688,7 @@ fn version_one_exports_remain_importable() {
     });
     restore_json(&mut connection, &export.to_string()).unwrap();
     assert!(list_accounts(&connection).unwrap().is_empty());
-    assert_eq!(export_json(&connection).unwrap()["contractVersion"], 4);
+    assert_eq!(export_json(&connection).unwrap()["contractVersion"], 5);
 }
 
 #[test]
@@ -742,6 +746,7 @@ fn rule_health_flags_rules_that_do_not_separate_candidates() {
         origin: "pack".into(),
     };
     let candidate = |matched: &[&str]| SearchRunAccount {
+        related: false,
         account: Account {
             id: "a".into(),
             name: "A".into(),
@@ -1251,4 +1256,322 @@ fn branches_with_the_same_domain_remain_separate_and_each_resolves_on_rerun() {
     assert_eq!(one, import("1", "Portland, OR"));
     assert_eq!(two, import("2", "Portland, ME"));
     assert_eq!(list_accounts(&conn).unwrap().len(), 3);
+}
+
+fn directory_fixture(i: usize) -> DiscoveryResult {
+    DiscoveryResult {
+        source: "Overture Places".into(),
+        company_name: format!("Acme Plumbing {i}"),
+        external_id: Some(i.to_string()),
+        source_external_id: Some(i.to_string()),
+        source_url: format!("https://directory.example/{i}"),
+        website_url: Some(format!("https://acme{i}.example/")),
+        domain: Some(format!("acme{i}.example")),
+        business_phone: None,
+        reason: "Plumbing services".into(),
+        location: Some("Denver, Colorado".into()),
+        identity_confidence: Some("high".into()),
+    }
+}
+
+#[test]
+fn atomic_import_restores_cursor_and_deduplicates_original_related_and_site_less() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.sqlite3");
+    let mut c = open(&path).unwrap();
+    let id = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+    let mut other = directory_fixture(1);
+    other.website_url = None;
+    other.domain = None;
+    other.business_phone = Some("303-555-0152".into());
+    let mut row = directory_fixture(1);
+    row.source = "OpenStreetMap".into();
+    row.business_phone = Some("+13035550152".into());
+    row.source_url = "https://www.openstreetmap.org/node/42".into();
+    let page = vec![(other, true), (row, false)];
+    let failed = import_discovery_batch(&mut c, &id, &page, |tx| {
+        tx.execute("UPDATE search_runs SET source_versions_json='{}'", [])?;
+        Err(AppError::Message("simulated I/O failure".into()))
+    });
+    assert!(failed.is_err());
+    assert!(list_accounts(&c).unwrap().is_empty());
+    assert_eq!(
+        c.query_row(
+            "SELECT json_extract(source_versions_json,'$.contracts') FROM search_runs",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    let ids = import_discovery_batch(&mut c, &id, &page[..1], |_| Ok(())).unwrap();
+    assert!(
+        get_package(&c, &ids[0]).unwrap().contacts.is_empty(),
+        "unverified directory phone"
+    );
+    c.execute(
+        "UPDATE search_run_accounts SET state='needs_review',result_tier='near_match'",
+        [],
+    )
+    .unwrap();
+    let resumed = import_discovery_batch(&mut c, &id, &page, |tx| {
+        tx.execute(
+            "UPDATE search_runs SET source_versions_json=json_set(source_versions_json,'$.next',2)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(resumed, ids);
+    drop(c);
+    let mut c = open(&path).unwrap();
+    assert_eq!(
+        c.query_row(
+            "SELECT json_extract(source_versions_json,'$.next') FROM search_runs",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        import_discovery_batch(&mut c, &id, &page, |_| Ok(())).unwrap(),
+        ids
+    );
+    let account = get_search_row(&c, &id, &ids[0]).unwrap();
+    assert!(!account.related);
+    assert_eq!(account.state, "discovered");
+    assert!(account.account.website_url.is_some());
+    assert_eq!(list_source_identities(&c).unwrap().len(), 2);
+    assert_eq!(get_package(&c, &ids[0]).unwrap().contacts.len(), 1);
+    c.execute("UPDATE search_runs SET status='paused'", [])
+        .unwrap();
+    assert!(import_discovery_batch(&mut c, &id, &page, |_| Ok(())).is_err());
+    assert!(search_run_is_cancelled(&c, &id).unwrap());
+    assert_eq!(cancel_search_run(&c, &id).unwrap().status, "cancelled");
+    finish_search_run(&c, &id, "complete", None).unwrap();
+    assert_eq!(get_search_run(&c, &id).unwrap().status, "cancelled");
+}
+
+#[test]
+fn separate_ranking_and_page_filters_keep_qualified_companies_beyond_ten() {
+    let mut c = open(Path::new(":memory:")).unwrap();
+    let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+    let ids = (0..80)
+        .map(|i| seed_ranked_candidate(&mut c, &run, i, if i < 64 { 78 } else { 98 }))
+        .collect::<Vec<_>>();
+    for id in &ids[64..] {
+        c.execute(
+            "UPDATE search_run_accounts SET related=1 WHERE account_id=?1",
+            [id],
+        )
+        .unwrap();
+    }
+    set_suppression(&c, &ids[18], true).unwrap();
+    assert_eq!(
+        finalize_search_ranking(&c, &run, 70, 4, 10).unwrap(),
+        (10, 53)
+    );
+    let first = get_search_overview(&c, &run).unwrap();
+    assert_eq!(first.accounts.len(), 10);
+    let counts = first.page.unwrap();
+    assert_eq!(counts.original.qualified, 63);
+    assert_eq!(counts.original.excluded, 1);
+    assert_eq!(counts.related.qualified, 16);
+    assert_eq!(counts.related.shortlist, 10);
+    assert!(first
+        .accounts
+        .iter()
+        .all(|a| !a.related && a.score == Some(78)));
+    let mut req = SearchPageRequest {
+        limit: 10,
+        offset: 10,
+        view: "qualified".into(),
+        audience: "original".into(),
+        order: "rank".into(),
+        focus: "all".into(),
+        filter: String::new(),
+    };
+    let second = get_search_page(&c, &run, &req).unwrap();
+    for row in second.accounts {
+        assert!(is_search_eligible(&c, &run, &row.account.id).unwrap());
+        assert_eq!(row.result_tier, "near_match");
+        assert!(first
+            .accounts
+            .iter()
+            .all(|r| r.account.id != row.account.id));
+    }
+    assert!(!is_search_eligible(&c, &run, &ids[18]).unwrap());
+    req.filter = "company56.example United".into();
+    let one = get_search_page(&c, &run, &req).unwrap();
+    assert_eq!(one.page.unwrap().total, 1);
+    assert_eq!(one.accounts[0].account.id, ids[56]);
+    req.filter = String::new();
+    req.audience = "related".into();
+    req.focus = "qualified".into();
+    req.view = "watchlist".into();
+    assert_eq!(
+        get_search_page(&c, &run, &req).unwrap().page.unwrap().total,
+        6
+    );
+    req.focus = "gaps".into();
+    assert_eq!(
+        get_search_page(&c, &run, &req).unwrap().page.unwrap().total,
+        0
+    );
+}
+
+#[test]
+fn backup_accepts_v4_and_v5_and_corrupt_stream_cannot_replace_existing_rows() {
+    let mut c = open(Path::new(":memory:")).unwrap();
+    let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+    let id = seed_ranked_candidate(&mut c, &run, 2, 78);
+    let mut v4 = export_json(&c).unwrap();
+    v4["contractVersion"] = 4.into();
+    v4.as_object_mut().unwrap().remove("discoveryLocations");
+    v4["digests"]
+        .as_object_mut()
+        .unwrap()
+        .remove("discoveryLocations");
+    v4["searchRunAccounts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("related");
+    v4["digests"]["searchRunAccounts"] = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&v4["searchRunAccounts"]).unwrap())
+    )
+    .into();
+    let mut restored = open(Path::new(":memory:")).unwrap();
+    restore_json(&mut restored, &v4.to_string()).unwrap();
+    assert!(!get_search_row(&restored, &run, &id).unwrap().related);
+    c.execute(
+        "UPDATE search_run_accounts SET related=1,state='researching'",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE search_runs SET source_versions_json=json_set(source_versions_json,'$.next',4)",
+        [],
+    )
+    .unwrap();
+    let mut data = Vec::new();
+    export_stream(&c, &mut data).unwrap();
+    restore_stream(&mut restored, &data[..]).unwrap();
+    let parsed = get_search_row(&restored, &run, &id).unwrap();
+    assert!(parsed.related);
+    assert_eq!(parsed.state, "discovered");
+    assert_eq!(get_search_run(&restored, &run).unwrap().status, "paused");
+    assert_eq!(
+        restored
+            .query_row(
+                "SELECT json_extract(source_versions_json,'$.next') FROM search_runs",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        4
+    );
+    restore_json(&mut restored, std::str::from_utf8(&data).unwrap()).unwrap();
+    set_suppression(&restored, &id, true).unwrap();
+    let before = export_json(&restored).unwrap()["digests"].clone();
+    for damaged in [&data[..data.len() - 5], &[&data[..], b"trailing"].concat()] {
+        assert!(restore_stream(&mut restored, damaged).is_err());
+        assert_eq!(export_json(&restored).unwrap()["digests"], before);
+    }
+    let tampered = String::from_utf8(data)
+        .unwrap()
+        .replace("Company 2", "Company 3");
+    assert!(restore_stream(&mut restored, tampered.as_bytes()).is_err());
+    assert!(get_package(&restored, &id).unwrap().suppressed);
+}
+
+#[test]
+#[ignore = "writes a 257 MiB temporary stream and two disposable databases"]
+fn native_backup_roundtrips_above_256_mib() {
+    use std::io::{BufReader, BufWriter, Seek, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = open(&dir.path().join("source.sqlite3")).unwrap();
+    let tx = source.transaction().unwrap();
+    for n in 0..257 {
+        tx.execute(
+            "INSERT INTO settings VALUES(?1,printf('%.*c',1048576,'0'))",
+            [n.to_string()],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    let mut writer = BufWriter::new(&mut file);
+    export_stream(&source, &mut writer).unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    drop(source);
+    let size = file.metadata().unwrap().len();
+    assert!(size > BACKUP_MAX_BYTES as u64);
+    file.rewind().unwrap();
+    let mut target = open(&dir.path().join("target.sqlite3")).unwrap();
+    restore_stream(&mut target, BufReader::new(file)).unwrap();
+    let length: i64 = target
+        .query_row("SELECT sum(length(value)) FROM settings", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(length, 257 * 1024 * 1024);
+    println!("Restored {size} bytes from a private stream.");
+}
+
+#[test]
+fn ten_thousand_candidates_are_queryable_and_resume_without_reimport() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("national.sqlite3");
+    let mut c = open(&file).unwrap();
+    let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+    let start = std::time::Instant::now();
+    let batch = |c: &mut Connection, n: usize| {
+        let rows = (n * 250..(n + 1) * 250)
+            .map(|i| (directory_fixture(i), false))
+            .collect::<Vec<_>>();
+        import_discovery_batch(c,&run,&rows,|tx|{
+            tx.execute("UPDATE search_runs SET source_versions_json=json_set(source_versions_json,'$.next',?1)",[(n+1) as i64])?;
+            Ok(())
+        }).unwrap()
+    };
+    for page in 0..20 {
+        batch(&mut c, page);
+    }
+    let prior = batch(&mut c, 19);
+    drop(c);
+    let mut c = open(&file).unwrap();
+    assert_eq!(prior, batch(&mut c, 19));
+    let next: i64 = c
+        .query_row(
+            "SELECT json_extract(source_versions_json,'$.next') FROM search_runs",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(next, 20);
+    for page in next as usize..40 {
+        batch(&mut c, page);
+    }
+    let loaded = start.elapsed();
+    let mut req = SearchPageRequest {
+        limit: 50,
+        offset: 9950,
+        view: "checking".into(),
+        audience: "original".into(),
+        order: "name".into(),
+        focus: "all".into(),
+        filter: String::new(),
+    };
+    let tail = get_search_page(&c, &run, &req).unwrap();
+    assert_eq!(tail.page.unwrap().original.discovered, 10_000);
+    assert_eq!(tail.accounts.len(), 50);
+    req.filter = "Plumbing acme7834.example Colorado".into();
+    let found = get_search_page(&c, &run, &req).unwrap();
+    assert_eq!(found.page.unwrap().total, 1);
+    assert_eq!(found.accounts[0].account.name, "Acme Plumbing 7834");
+    println!(
+        "Intake and restart {loaded:?}, last page and filtered page {:?}",
+        start.elapsed() - loaded
+    );
 }

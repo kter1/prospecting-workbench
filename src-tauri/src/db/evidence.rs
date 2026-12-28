@@ -255,8 +255,16 @@ pub fn add_contact(
     }
     .ok_or_else(|| AppError::Message("Contact value failed normalization.".into()))?;
     connection.execute(
-        "INSERT OR IGNORE INTO contacts(id,account_id,kind,value,evidence_id,confidence)
-         VALUES(?1,?2,?3,?4,?5,?6)",
+        // A directory or imported value must not mask the original
+        // citation when the official website publishes the same number.
+        "INSERT INTO contacts(id,account_id,kind,value,evidence_id,confidence)
+         VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(account_id,value) DO UPDATE SET evidence_id=excluded.evidence_id,
+          confidence=excluded.confidence,kind=excluded.kind
+         WHERE EXISTS (SELECT 1 FROM evidence old JOIN evidence fresh ON fresh.id=excluded.evidence_id
+           WHERE old.id=contacts.evidence_id AND old.account_id=fresh.account_id
+             AND old.source_kind IN ('openstreetmap_record','user_import')
+             AND fresh.source_kind NOT IN ('openstreetmap_record','user_import') AND fresh.retired_at IS NULL)",
         params![
             Uuid::new_v4().to_string(),
             account_id,

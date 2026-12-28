@@ -5,10 +5,11 @@ use super::*;
 use serde_json::Value;
 
 mod snapshot;
+#[cfg(test)]
 pub use snapshot::export_json;
+pub use snapshot::{export_stream, restore_stream};
 
-/// Shared by the file reader, writer and decoder. A successful export must
-/// never be too large for this build to restore.
+/// Bound whole-document webview imports. Native v5 streams are row-bounded.
 pub const BACKUP_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()> {
@@ -17,6 +18,9 @@ pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()>
             "This backup exceeds the 256 MiB safety limit.".into(),
         ));
     }
+    if payload.starts_with(snapshot::HEADER) {
+        return restore_stream(connection, payload.as_bytes());
+    }
     let document: Value = serde_json::from_str(payload)?;
     let contract_version = document["contractVersion"].as_u64().unwrap_or(0);
     if document["format"] != "prospecting-workbench-export" {
@@ -24,7 +28,7 @@ pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()>
             "This is not a Prospecting Workbench backup.".into(),
         ));
     }
-    if contract_version == snapshot::VERSION {
+    if matches!(contract_version, 4 | snapshot::VERSION) {
         return snapshot::restore(connection, &document);
     }
     if !(1..=u64::from(CONTRACT_VERSION)).contains(&contract_version)

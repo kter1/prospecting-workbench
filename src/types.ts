@@ -95,6 +95,7 @@ export interface SearchBrief {
   productSummary: string;
   customerOutcome: string;
   segments: TargetSegment[];
+  relatedSegments?: TargetSegment[];
   geography: string;
   companySizes: string[];
   targetPersonas: string[];
@@ -126,6 +127,7 @@ export interface FitFeature {
 
 export interface SearchRunAccount {
   account: Account;
+  related?: boolean;
   state:
     | "discovered"
     | "screening"
@@ -173,6 +175,53 @@ export interface SearchRun {
   /** How often each plan rule fired across the assessed candidates. */
   ruleHealth?: RuleHitRate[];
   accounts: SearchRunAccount[];
+  /** On paged runs, accounts contains only the requested slice. */
+  page?: SearchPage;
+  coverage?: SourceCoverage[];
+}
+
+export type Audience = "original" | "related";
+export type SearchStage =
+  | "all"
+  | "checked"
+  | "qualified"
+  | "shortlist"
+  | "checking"
+  | "watchlist"
+  | "excluded";
+export interface AudienceCounts {
+  discovered: number;
+  checked: number;
+  qualified: number;
+  shortlist: number;
+  checking: number;
+  watchlist: number;
+  excluded: number;
+  failed: number;
+}
+export interface SearchPage {
+  total: number;
+  offset: number;
+  limit: number;
+  original: AudienceCounts;
+  related: AudienceCounts;
+}
+export interface PageRequest {
+  audience: Audience;
+  view: SearchStage;
+  filter: string;
+  focus: string;
+  order: string;
+  offset: number;
+  limit: number;
+}
+export interface SourceCoverage {
+  source: string;
+  area: string;
+  status: string;
+  records: number;
+  bytes: number;
+  detail: string;
 }
 
 export interface RuleHitRate {
@@ -183,7 +232,7 @@ export interface RuleHitRate {
   verdict: "ok" | "too_few" | "never_found" | "not_discriminating";
 }
 
-export type SearchRunStatus = "running" | "complete" | "failed" | "cancelled";
+export type SearchRunStatus = "running" | "paused" | "complete" | "failed" | "cancelled";
 
 /**
  * Payload of the `search-run-progress` event.

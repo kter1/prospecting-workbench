@@ -9,11 +9,34 @@ use crate::jobs::{
 };
 use crate::models::*;
 use crate::projects::Project;
+use crate::search_run::scale;
 use crate::search_run::{execute_search_run, publish_search_finished};
 use crate::window_progress_sink;
 use crate::AppState;
 use crate::{adapters, db, local_model, safety, signals};
 use rusqlite::params;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+#[derive(Default)]
+struct SearchSlot {
+    lock: tokio::sync::Mutex<()>,
+    interrupt: tokio::sync::Notify,
+}
+
+fn search_slot(id: &str) -> Arc<SearchSlot> {
+    static SLOTS: LazyLock<Mutex<HashMap<String, Weak<SearchSlot>>>> =
+        LazyLock::new(Default::default);
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    slots.retain(|_, entry| entry.strong_count() > 0);
+    if let Some(slot) = slots.get(id).and_then(Weak::upgrade) {
+        return slot;
+    }
+    let slot = Arc::new(SearchSlot::default());
+    slots.insert(id.into(), Arc::downgrade(&slot));
+    slot
+}
+
 use tauri::AppHandle;
 use tauri::Emitter;
 
@@ -194,11 +217,10 @@ pub(crate) async fn start_search_run(
 }
 
 pub(crate) fn launch_search(app: AppHandle, background: AppState, run_id: String) {
-    // Project databases have independent running flags, but the public
-    // sources share one request budget. Queue manual work behind a live run.
-    static SEARCH_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let slot = search_slot(&run_id);
     tauri::async_runtime::spawn(async move {
-        let _slot = SEARCH_SLOT.lock().await;
+        let _guard = slot.lock.lock().await;
+        let interrupted = slot.interrupt.notified();
         if !background
             .connection()
             .is_ok_and(|c| db::running_search_run_ids(&c).is_ok_and(|ids| ids.contains(&run_id)))
@@ -206,7 +228,12 @@ pub(crate) fn launch_search(app: AppHandle, background: AppState, run_id: String
             return;
         }
         let sink = window_progress_sink(&app, &background);
-        if let Err(error) = execute_search_run(&background, &sink, &run_id).await {
+        let result = tokio::select! {
+            biased;
+            _=interrupted=>return,
+            outcome=execute_search_run(&background,&sink,&run_id)=>outcome,
+        };
+        if let Err(error) = result {
             if let Ok(c) = background.connection() {
                 if !db::search_run_is_cancelled(&c, &run_id).unwrap_or(true) {
                     let _ = db::finish_search_run(&c, &run_id, "failed", Some(&error.to_string()));
@@ -229,13 +256,13 @@ pub(crate) fn resume_search(
             return Err(AppError::Message("A search is already running.".into()));
         }
         let changed=c.execute("UPDATE search_runs SET status='running',completed_at=NULL,last_error=NULL,progress_stage='Resuming'
-              WHERE id=?1 AND status IN ('complete','failed') AND EXISTS(SELECT 1 FROM search_run_accounts WHERE search_run_id=?1 AND state IN ('screening','researching','discovered'))",[&run_id])?;
+              WHERE id=?1 AND (status='paused' OR (status IN ('complete','failed') AND (EXISTS(SELECT 1 FROM search_run_accounts WHERE search_run_id=?1 AND state IN ('screening','researching','discovered')) OR json_extract(source_versions_json,'$.scale.retryable')=1)))",[&run_id])?;
         if changed == 0 {
             return Err(AppError::Message(
                 "No remaining checks for that search.".into(),
             ));
         }
-        db::get_search_run(&c, &run_id)?
+        scale::overview(&c, &run_id)?
     };
     launch_search(app, state.inner().clone(), run_id);
     Ok(run)
@@ -265,12 +292,37 @@ pub(crate) fn list_search_runs(state: Project) -> AppResult<Vec<SearchRunSummary
 
 #[tauri::command]
 pub(crate) fn get_search_run(state: Project, run_id: String) -> AppResult<SearchRun> {
-    db::get_search_run(&*state.connection()?, &run_id)
+    scale::overview(&*state.connection()?, &run_id)
+}
+
+#[tauri::command]
+pub(crate) fn get_search_page(
+    state: Project,
+    run_id: String,
+    request: SearchPageRequest,
+) -> AppResult<SearchRun> {
+    let c = state.connection()?;
+    let mut run = db::get_search_page(&c, &run_id, &request)?;
+    scale::decorate(&c, &mut run)?;
+    Ok(run)
+}
+
+#[tauri::command]
+pub(crate) fn pause_search(state: Project, run_id: String) -> AppResult<SearchRun> {
+    let c = state.connection()?;
+    if c.execute("UPDATE search_runs SET status='paused',progress_stage='Paused' WHERE id=?1 AND status='running'",[&run_id])?>0 {
+        search_slot(&run_id).interrupt.notify_waiters();
+    }
+    scale::overview(&c, &run_id)
 }
 
 #[tauri::command]
 pub(crate) fn cancel_search_run(state: Project, run_id: String) -> AppResult<SearchRun> {
-    db::cancel_search_run(&*state.connection()?, &run_id)
+    let c = state.connection()?;
+    let mut run = db::cancel_search_run(&c, &run_id)?;
+    search_slot(&run_id).interrupt.notify_waiters();
+    scale::decorate(&c, &mut run)?;
+    Ok(run)
 }
 
 #[tauri::command]
@@ -382,7 +434,7 @@ async fn draft_readiness_for(
         let mut play =
             db::load_sales_play(&connection)?.unwrap_or_else(|| default_sales_play(&package));
         if let Some(context) = &package.discovery_context {
-            if let Ok(run) = db::get_search_run(&connection, &context.search_run_id) {
+            if let Ok(run) = db::get_search_overview(&connection, &context.search_run_id) {
                 if let Ok(brief) = db::get_search_brief(&connection, &run.brief_id) {
                     if play.offer.trim().is_empty() {
                         play.offer = brief.product_summary;
@@ -603,7 +655,6 @@ pub(crate) fn set_searxng_url(state: Project, url: String) -> AppResult<String> 
 
 #[tauri::command]
 pub(crate) fn export_data(state: Project) -> AppResult<String> {
-    let payload = db::export_json(&*state.connection()?)?;
     let export_dir = state
         .app_data_dir
         .parent()
@@ -611,17 +662,11 @@ pub(crate) fn export_data(state: Project) -> AppResult<String> {
         .join("Prospecting Workbench Backups");
     std::fs::create_dir_all(&export_dir)?;
     let path = export_dir.join(format!(
-        "prospects-{}-{}-{}.json",
+        "prospects-{}-{}-{}.jsonl",
         state.project_id,
         chrono::Utc::now().format("%Y%m%d-%H%M%S"),
         uuid::Uuid::new_v4()
     ));
-    let bytes = serde_json::to_vec(&payload)?;
-    if bytes.len() > db::BACKUP_MAX_BYTES {
-        return Err(AppError::Message(
-            "This backup exceeds the restore limit.".into(),
-        ));
-    }
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -630,9 +675,12 @@ pub(crate) fn export_data(state: Project) -> AppResult<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&path)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
+    let tmp = path.with_extension("incomplete");
+    let mut file = std::io::BufWriter::new(opts.open(&tmp)?);
+    db::export_stream(&*state.connection()?, &mut file)?;
+    file.flush()?;
+    file.get_ref().sync_all()?;
+    std::fs::rename(&tmp, &path)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -672,6 +720,24 @@ pub(crate) async fn export_diagnostics(state: Project) -> AppResult<String> {
     ));
     std::fs::write(&path, serde_json::to_vec_pretty(&payload)?)?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub(crate) fn restore_backup_path(state: Project, path: String) -> AppResult<()> {
+    let path = std::path::Path::new(path.trim());
+    if !path.is_absolute()
+        || !path.is_file()
+        || path.extension().and_then(|v| v.to_str()) != Some("jsonl")
+    {
+        return Err(AppError::Message(
+            "Choose the absolute path to a Prospector .jsonl backup.".into(),
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut c = state.connection()?;
+    crate::workflow::require_idle(&c)?;
+    db::restore_stream(&mut c, std::io::BufReader::new(file))?;
+    crate::projects::clear_shared(&c)
 }
 
 #[tauri::command]

@@ -118,6 +118,12 @@ function App() {
     void listen<SearchRunProgress>(`search-run-progress:${projectId}`, ({ payload }) => {
       setActiveRun((current) => {
         if (!current || current.id !== payload.id || current.status !== "running") return current;
+        if (current.page || payload.candidateCount > 60) {
+          // Paged lists are read directly from SQLite. Never append individual
+          // progress records to a partial results page.
+          const { changed: _changed, ...counts } = payload;
+          return { ...current, ...counts };
+        }
         const changed = new Map(payload.changed?.map((row) => [row.account.id, row]));
         const accounts = current.accounts.map((row) => {
           const next = changed.get(row.account.id);
@@ -577,9 +583,10 @@ function App() {
                   setNotice(`Privacy-safe diagnostics written to ${await api.exportDiagnostics()}`)
                 )
               }
-              onImport={(payload) =>
+              onImport={(payload, fromPath) =>
                 withBusy("import-data", async () => {
-                  await api.importData(payload);
+                  if (fromPath) await api.restoreBackupPath(payload);
+                  else await api.importData(payload);
                   setSelected(undefined);
                   setSelectedId(undefined);
                   setSelectedRunId(undefined);
@@ -637,6 +644,12 @@ function App() {
                       await workspace.schedule(activeRun.briefId, hours, watch);
                       await refreshInbox();
                     })
+                : undefined
+            }
+            onPause={
+              nativeWorkspace && activeRun
+                ? () =>
+                    withBusy("pause", async () => setActiveRun(await api.pauseSearch(activeRun.id)))
                 : undefined
             }
             onResume={

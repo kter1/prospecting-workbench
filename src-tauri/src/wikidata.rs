@@ -54,7 +54,7 @@ const MAX_CLASSES_PER_PHRASE: usize = 2;
 const _: () = assert!(MAX_CLASSES_PER_PHRASE < MAX_CLASSES);
 
 /// A Wikidata class that a prospecting description resolved to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OrganizationClass {
     pub id: String,
     pub label: String,
@@ -202,12 +202,12 @@ fn instances_query(class_id: &str, limit: usize, offset: usize) -> String {
     format!(
         "SELECT ?item ?itemLabel ?site ?locLabel WHERE {{\n\
            ?item wdt:P31/wdt:P279* wd:{class_id} ;\n\
-                 wdt:P856 ?site ;\n\
                  wdt:P17 wd:Q30 .\n\
+           OPTIONAL {{ ?item wdt:P856 ?site . }}\n\
            OPTIONAL {{ ?item wdt:P131 ?loc . }}\n\
            SERVICE wikibase:label {{ bd:serviceParam wikibase:language \"en\". }}\n\
          }}\n\
-         LIMIT {limit} OFFSET {offset}"
+         ORDER BY ?item ?site ?loc LIMIT {limit} OFFSET {offset}"
     )
 }
 
@@ -218,14 +218,14 @@ fn instances_in_state_query(class_id: &str, state_id: &str, limit: usize, offset
     format!(
         "SELECT ?item ?itemLabel ?site ?locLabel ?scopeName WHERE {{\n\
            ?item wdt:P31/wdt:P279* wd:{class_id} ;\n\
-                 wdt:P856 ?site ;\n\
                  wdt:P17 wd:Q30 ;\n\
                  wdt:P131* wd:{state_id} .\n\
            wd:{state_id} rdfs:label ?scopeName . FILTER(LANG(?scopeName) = \"en\")\n\
+           OPTIONAL {{ ?item wdt:P856 ?site . }}\n\
            OPTIONAL {{ ?item wdt:P131 ?loc . }}\n\
            SERVICE wikibase:label {{ bd:serviceParam wikibase:language \"en\". }}\n\
          }}\n\
-         LIMIT {limit} OFFSET {offset}"
+         ORDER BY ?item ?site ?loc LIMIT {limit} OFFSET {offset}"
     )
 }
 
@@ -269,9 +269,11 @@ pub fn parse_scoped_instances(
             if name.is_empty() || is_entity_id(name) || looks_like_embedded_instruction(name) {
                 return None;
             }
-            let raw_site = text(binding, "site")?;
-            let website_url = db::normalize_public_url(&raw_site)?;
-            let domain = db::normalize_domain(&website_url)?;
+            let website_url=match text(binding,"site"){
+                None=>None,
+                Some(url)=>Some(db::normalize_public_url(&url)?),
+            };
+            let domain = website_url.as_deref().and_then(db::normalize_domain);
             let entity_url = text(binding, "item")?;
             let entity_id = entity_url
                 .rsplit('/')
@@ -302,8 +304,8 @@ pub fn parse_scoped_instances(
             Some(DiscoveryResult {
                 source: "Wikidata".into(),
                 company_name: name.to_string(),
-                domain: Some(domain),
-                website_url: Some(website_url),
+                domain,
+                website_url,
                 external_id: Some(entity_id.clone()),
                 reason: format!(
                     "Recorded in Wikidata as a {} operating in the United States.",
@@ -474,6 +476,19 @@ async fn fetch_instances(
     offset: usize,
     scope: Option<&regions::WikidataState>,
 ) -> AppResult<Vec<DiscoveryResult>> {
+    Ok(fetch_page(client, class, limit, offset, scope).await?.0)
+}
+
+pub(crate) async fn fetch_page(
+    client: &Client,
+    class: &OrganizationClass,
+    limit: usize,
+    offset: usize,
+    scope: Option<&regions::WikidataState>,
+) -> AppResult<(Vec<DiscoveryResult>, usize)> {
+    if !is_entity_id(&class.id) {
+        return Err(AppError::Message("Invalid organization class".into()));
+    }
     let limit = limit.clamp(1, 500);
     let (query, timeout) = match scope {
         Some(scope) if is_entity_id(scope.id) => (
@@ -507,7 +522,7 @@ async fn fetch_instances(
             )));
         }
     }
-    Ok(results)
+    Ok((results, rows))
 }
 
 /// Fetch United States organizations that are instances of the given classes.
@@ -784,6 +799,19 @@ mod tests {
         assert!(result.reason.contains("talent agency"));
     }
 
+    #[test]
+    fn missing_sites_keep_attributable_organizations(){
+        let mut item=binding("Independent Publishers","https://publisher.example");
+        item.as_object_mut().unwrap().remove("site");
+        let parsed=parse_instances(&json!({"results":{"bindings":[item]}}),"publisher");
+        assert_eq!(parsed.len(),1);
+        assert!(parsed[0].website_url.is_none() && parsed[0].domain.is_none());
+        assert!(parsed[0].source_external_id.is_some());
+        for q in [instances_query("Q12",10,20),instances_in_state_query("Q12","Q99",10,20)] {
+            assert!(q.contains("OPTIONAL { ?item wdt:P856 ?site"));
+            assert!(q.contains("ORDER BY ?item"));
+        }
+    }
     #[test]
     fn instance_parsing_rejects_unusable_and_hostile_rows() {
         let payload = json!({"results": {"bindings": [

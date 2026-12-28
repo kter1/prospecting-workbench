@@ -227,6 +227,19 @@ describe("ProspectsView", () => {
       )
     );
   });
+  it("reviews rank 11 outside the shortlist and still requires approval before copy", async () => {
+    const selected = prospect();
+    selected.discoveryContext!.resultTier = "near_match";
+    selected.discoveryContext!.rank = 11;
+    setup(selected);
+    await loaded();
+    expect(screen.getByText("Qualified outside the shortlist")).toBeVisible();
+    expect(button("Copy email")).toBeDisabled();
+    approve();
+    expect(button("Copy email")).toBeEnabled();
+    expect(workspace.validate).not.toHaveBeenCalled();
+  });
+
   it("withholds blocked drafts even if a stale artifact was marked verified", async () => {
     setup(prospect(), { draftBlocker: "The offer changed." });
     await loaded();

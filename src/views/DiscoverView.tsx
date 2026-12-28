@@ -68,6 +68,7 @@ export function DiscoverView({
   onAddResults,
   onSchedule,
   schedule,
+  onPause,
   onResume,
   onImportForSearch,
   passes = []
@@ -247,12 +248,31 @@ export function DiscoverView({
       setLocalError(undefined);
       // Start from the approved rules even if a suggestion arrived during launch.
       const saved = await api.getSearchBrief(finished.briefId);
-      const previous = mode === "expand" ? widerPlan(saved, finished.accounts) : saved;
+      // The first fifty qualified scores suffice for a preview of the
+      // largest possible shortlist. Never estimate it from an arbitrary page.
+      const eligible =
+        finished.page && mode !== "repeat"
+          ? (
+              await api.getSearchPage(finished.id, {
+                audience: "original",
+                view: "qualified",
+                filter: "",
+                focus: "all",
+                order: "rank",
+                offset: 0,
+                limit: 50
+              })
+            ).accounts
+          : finished.accounts;
+      const previous = mode === "expand" ? widerPlan(saved, eligible) : saved;
       setQuery(previous.query);
       setGeography(previous.geography);
       setResultLimit(previous.resultLimit);
       setProductWebsite("");
-      showPlan({ ...previous, id: crypto.randomUUID(), approved: false }, { mode, run: finished });
+      showPlan(
+        { ...previous, id: crypto.randomUUID(), approved: false },
+        { mode, run: { ...finished, accounts: eligible } }
+      );
       onClearRun();
     } catch (reason) {
       setLocalError(String(reason));
@@ -279,11 +299,13 @@ export function DiscoverView({
     ? ""
     : run.status === "running"
       ? `${run.progressStage} · ${elapsedLabel}`
-      : run.status === "complete"
-        ? `Finished in ${elapsedLabel}`
-        : run.status === "cancelled"
-          ? `Cancelled after ${elapsedLabel}`
-          : `Search stopped after ${elapsedLabel}`;
+      : run.status === "paused"
+        ? "Paused · Progress saved"
+        : run.status === "complete"
+          ? `Finished in ${elapsedLabel}`
+          : run.status === "cancelled"
+            ? `Cancelled after ${elapsedLabel}`
+            : `Search stopped after ${elapsedLabel}`;
   const guidedQueries = brief ? guidedSearchQueries(brief) : [];
   const automatic = Boolean(rescoreFrom) || canRunAutomatically(brief);
   const sizeError = brief?.companySizes.some((item) => {
@@ -340,6 +362,7 @@ export function DiscoverView({
             tv={Boolean(forTV)}
             schedule={schedule}
             onSchedule={onSchedule}
+            onPause={onPause}
             onResume={onResume}
             onCancel={onCancel}
             onOpenAccount={onOpenAccount}
@@ -352,7 +375,7 @@ export function DiscoverView({
           {!forTV && run.status !== "running" && <RuleHealth rates={run.ruleHealth ?? []} />}
         </>
       )}
-      {(!run || run.status === "running") && !brief && (
+      {(!run || (run.status === "running" && !isDesktopRuntime)) && !brief && (
         <section
           className={run ? "prompt-hero panel discovery-next" : "prompt-hero panel discovery-start"}
         >
@@ -435,7 +458,7 @@ export function DiscoverView({
               {[
                 [
                   "AI receptionist for trades",
-                  "I sell an AI receptionist to small plumbing and HVAC businesses"
+                  "I sell an AI receptionist to small businesses like plumbing and HVAC companies"
                 ],
                 [
                   "Open TV queries",
@@ -481,9 +504,20 @@ export function DiscoverView({
               {brief.segments.map((item) => item.label).join(", ") ||
                 "organizations matching your description"}
             </strong>{" "}
-            in <strong>{brief.geography}</strong>, and keeping up to{" "}
-            <strong>{brief.resultLimit}</strong> that public evidence actually supports.
+            in <strong>{brief.geography}</strong>. The shortlist shows up to{" "}
+            <strong>{brief.resultLimit}</strong> top matches. You can review all discoveries and
+            every qualified match.
           </p>
+          {!!brief.relatedSegments?.length && (
+            <div className="discovery-related-plan">
+              <strong>Related markets · tracked separately</strong>
+              <p>{brief.relatedSegments.map((segment) => segment.label).join(" · ")}</p>
+              <small>
+                These markets have their own totals and ranking. A company in both groups counts
+                once in your original markets.
+              </small>
+            </div>
+          )}
           <div className="discovery-rating">
             <div>
               <strong>Shortlist range</strong>
@@ -530,8 +564,8 @@ export function DiscoverView({
                 {busy === "search-run"
                   ? "Starting…"
                   : rescoreFrom
-                    ? `Re-score ${rescoreFrom.accounts.length} candidates`
-                    : `Start search for up to ${brief.resultLimit} matches`}
+                    ? `Re-score ${rescoreFrom.page ? rescoreFrom.candidateCount : rescoreFrom.accounts.length} candidates`
+                    : `Start search · ${brief.resultLimit} shortlist slots`}
               </button>
             ) : (
               <strong className="blocked-reason">
@@ -544,7 +578,9 @@ export function DiscoverView({
           </div>
           {rescoreFrom ? (
             <p className="alert">
-              Re-score the same {rescoreFrom.accounts.length} companies.{" "}
+              Re-score the same{" "}
+              {rescoreFrom.page ? rescoreFrom.candidateCount : rescoreFrom.accounts.length}{" "}
+              companies.{" "}
               {tv
                 ? "Recheck current producer policies online."
                 : "Reuse available cached pages and check missing or expired pages online."}
@@ -669,16 +705,23 @@ export function DiscoverView({
               <p>
                 {rescoreFrom.strongCount} shortlisted · {rescoreFrom.nearMatchCount} near matches
               </p>
-              <p>
-                {
-                  rescoreFrom.accounts.filter(
-                    (item) => item.score != null && item.score >= brief.qualificationThreshold
-                  ).length
-                }{" "}
-                of {rescoreFrom.accounts.length} companies reached the current threshold of{" "}
-                {brief.qualificationThreshold} using their previous scores. Re-score to apply your
-                edits and check all requirements.
-              </p>
+              {rescoreFrom.page ? (
+                <p>
+                  Estimated shortlist based on the highest previously qualified scores. All
+                  companies will be rechecked against the updated rules.
+                </p>
+              ) : (
+                <p>
+                  {
+                    rescoreFrom.accounts.filter(
+                      (item) => item.score != null && item.score >= brief.qualificationThreshold
+                    ).length
+                  }{" "}
+                  of {rescoreFrom.accounts.length} companies reached the current threshold of{" "}
+                  {brief.qualificationThreshold} using their previous scores. Re-score to apply your
+                  edits and check all requirements.
+                </p>
+              )}
               {!tv && <RuleHealth rates={rescoreFrom.ruleHealth ?? []} />}
             </section>
           )}

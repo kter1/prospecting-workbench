@@ -15,6 +15,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::*;
 use crate::signals;
 
+mod audiences;
 mod compact;
 
 const OLLAMA_URL: &str = "http://127.0.0.1:11434";
@@ -210,17 +211,26 @@ pub async fn interpret_search_brief(
     }
     // Search planning must feel interactive. The local 9B model remains available
     // for drafting and setup proposals, but it no longer blocks this first click.
-    let proposal = manual_search_proposal(query, play);
+    let (included, excluded) = audiences::split(query);
+    let mut proposal = manual_search_proposal(included, play);
+    proposal.exclusions.extend(excluded);
     let geography = if geography.trim().is_empty() {
         "United States".to_string()
     } else {
         geography.trim().chars().take(120).collect()
     };
-    let segments = proposal
+    let mut segments = proposal
         .segment_ids
         .iter()
         .filter_map(|id| segment_template(id))
         .collect::<Vec<_>>();
+    audiences::reference_targets(included, &mut segments);
+    let related_segments = audiences::related(
+        included,
+        &segments,
+        &proposal.exclusions,
+        &mut proposal.assumptions,
+    );
     let signals = proposal.rules.clone();
     let mut lanes = Vec::new();
     if segments
@@ -237,6 +247,28 @@ pub async fn interpret_search_brief(
                 .into(),
         });
     }
+    if segments
+        .iter()
+        .chain(&related_segments)
+        .any(|s| crate::overture::supports(&s.id))
+    {
+        lanes.push(DiscoveryLane{id:"places".into(),label:"Overture Places".into(),mode:"automatic".into(),source:"overture".into(),reason:"Search US business listings including companies without websites. Check promising sites while discovery continues.".into(),limitation:format!("Release {}. A national pass can download multiple GB. Pause to save your place.",crate::overture::RELEASE)});
+    }
+    if segments
+        .iter()
+        .any(|s| matches!(s.id.as_str(), "research_institute" | "university"))
+    {
+        lanes.push(DiscoveryLane {
+            id: "ror".into(),
+            label: "Research Organization Registry".into(),
+            mode: "automatic".into(),
+            source: "ror".into(),
+            reason: "Find US research organizations by type.".into(),
+            limitation:
+                "A registry record establishes identity. Sales signals need current evidence."
+                    .into(),
+        });
+    }
     let lower = query.to_ascii_lowercase();
     if lower.contains("public compan") || lower.contains("sec ") {
         lanes.push(DiscoveryLane { id:"public-companies".into(),label:"Public companies".into(),mode:"guided".into(),source:"sec".into(),reason:"SEC can resolve known registrant names but does not provide broad product-need discovery.".into(),limitation:"Registrant lookup by name only; a filing record is not a company website.".into() });
@@ -244,17 +276,6 @@ pub async fn interpret_search_brief(
     if lower.contains("government") || lower.contains("federal") || lower.contains("contractor") {
         lanes.push(DiscoveryLane { id:"award-recipients".into(),label:"Federal award recipients".into(),mode:"guided".into(),source:"usaspending".into(),reason:"USAspending can resolve recipient names but is not a general contractor-category directory.".into(),limitation:"Recipient lookup by name only; identity may require review.".into() });
     }
-    // Open reference data covers organizations that have no mapped premise,
-    // agencies, studios, publishers, firms without a storefront, so a query
-    // that matches no curated map category still has an automatic route.
-    // Resolution happens at search time; planning stays offline and instant.
-    //
-    // It is not offered for an audience the map already covers. Reference
-    // data records notable organizations, not neighbourhood businesses: in the
-    // live evaluation it answered "coffee shops in Seattle" with grocery
-    // co-operatives and an inn from other states, and "restaurants in Austin"
-    // with famous restaurants in New York. When the map lane fails, saying so
-    // is better than filling the list from the wrong source.
     let mapped_audience = segments
         .iter()
         .any(|segment| segment.discovery_category.is_some());
@@ -268,17 +289,19 @@ pub async fn interpret_search_brief(
             label: "Television production companies".into(),
             mode: "automatic".into(),
             source: "wikidata".into(),
-            reason: "Find U.S. television production companies with official websites in Wikidata.".into(),
+            reason: "Find U.S. television production companies in Wikidata, including those without websites.".into(),
             limitation: "Only the company's own submission policy can establish permission to query.".into(),
         });
-    } else if !mapped_audience && !reference_terms(query).is_empty() {
+    } else if segments.iter().any(|s| s.discovery_category.is_none())
+        && !reference_terms(included).is_empty()
+    {
         lanes.push(DiscoveryLane {
             id: "reference-data".into(),
             label: "Open reference data".into(),
             mode: "automatic".into(),
             source: "wikidata".into(),
             reason:
-                "Your description is resolved to an organization type in Wikidata, then U.S. organizations of that type with published websites are collected."
+                "Your description is resolved to an organization type in Wikidata, then U.S. organizations of that type are collected even without websites."
                     .into(),
             limitation:
                 "Covers organizations recorded as notable in open reference data, not every business that exists."
@@ -308,7 +331,7 @@ pub async fn interpret_search_brief(
     }
     if mapped_audience && geography.eq_ignore_ascii_case("United States") {
         assumptions.push(
-            "A nationwide search samples major metro areas, not every town. Naming a state or city gives fuller coverage there."
+            "US discovery includes rural areas wherever directory coverage permits. OpenStreetMap contributes a separate regional sample."
                 .into(),
         );
     }
@@ -323,7 +346,7 @@ pub async fn interpret_search_brief(
     if !company_sizes.is_empty() {
         assumptions.push(format!("Company size means {} employees. A strong match requires published size evidence. Local or family ownership alone does not establish headcount.", company_sizes.join(" or ")));
     } else if !television && crate::matcher::Text::new(query).mentions("small") {
-        assumptions.push("Small is a preference for 1–50 employees. Unknown size stays unconfirmed and does not exclude the business. Enter a range to require it.".into());
+        assumptions.push("Small is a preference for 1–50 employees. Unknown size stays unconfirmed. Verified larger employers are excluded from qualification. Enter a range to require it.".into());
     }
     if product_reference.is_some() {
         assumptions.push(
@@ -333,6 +356,7 @@ pub async fn interpret_search_brief(
     assumptions.sort();
     assumptions.dedup();
     Ok(SearchBrief {
+        related_segments,
         id: Uuid::new_v4().to_string(),
         query: query.into(),
         product_summary: proposal.product_summary.trim().chars().take(500).collect(),
@@ -351,7 +375,6 @@ pub async fn interpret_search_brief(
             .exclusions
             .into_iter()
             .filter(|value| !value.trim().is_empty())
-            .take(8)
             .collect(),
         discovery_lanes: lanes,
         result_limit: result_limit.clamp(1, 50),
@@ -448,18 +471,27 @@ fn manual_search_proposal(query: &str, play: Option<&SalesPlay>) -> SearchBriefP
         .filter(|packs| !packs.is_empty())
         .unwrap_or_else(|| signals::match_packs(query));
     let voice_related = packs.iter().any(|pack| pack.id == "voice");
-    // Whole-word matching against the curated catalog, on the audience clause
-    // when it names a catalog category, otherwise on the whole description.
-    let matched = audience_clause(query)
-        .map(catalog::match_query)
-        .filter(|matched| !matched.is_empty())
-        .unwrap_or_else(|| catalog::match_query(query));
+    let matched = audiences::mapped(query);
     let segment_ids = if !matched.is_empty() {
         matched
             .iter()
             .map(|category| category.id)
             .collect::<Vec<_>>()
-    } else if voice_related {
+    } else if voice_related
+        && [
+            "businesses with inbound calls",
+            "businesses that depend on inbound calls",
+            "small businesses",
+            "local businesses",
+            "businesses",
+        ]
+        .contains(
+            &audience_clause(query)
+                .unwrap_or_default()
+                .to_lowercase()
+                .as_str(),
+        )
+    {
         // A phone-workflow product with no named vertical: fall back to the
         // call-heavy service trades rather than giving up on automatic lanes.
         vec!["plumber", "hvac", "electrician", "car_repair"]
@@ -1372,7 +1404,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(automatic(&mapped), ["overpass"]);
+        assert_eq!(automatic(&mapped), ["overpass", "overture"]);
         let unmapped = interpret_search_brief(
             "I am a screenwriter with a pilot script looking for literary representation",
             None,
@@ -1401,7 +1433,6 @@ mod tests {
         assert!(proposal.segment_ids.contains(&"plumber".into()));
         assert!(proposal.rules.iter().any(|rule| rule.id == "after_hours"));
         assert!(proposal.rules.iter().any(|rule| rule.id == "intake_hiring"));
-        assert!(proposal.segment_ids.len() <= catalog::MAX_MATCHED_CATEGORIES);
         assert!(!proposal.segment_ids.iter().any(|value| value.contains('[')));
         // Every compiled segment must resolve to a curated catalog entry, so
         // nothing can reach Overpass as improvised tag syntax.

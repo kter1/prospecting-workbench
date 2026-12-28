@@ -544,7 +544,7 @@ describe("Shortlist review", () => {
     update({ activeRun: undefined });
     expect(suggest).not.toHaveBeenCalled();
     expect(onStart).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: /Start search for up to/ }));
+    await user.click(screen.getByRole("button", { name: /Start search · 10 shortlist slots/ }));
     expect(onStart).toHaveBeenCalledWith(
       expect.objectContaining({ query: QUERY, approved: true, geography: "Texas" }),
       undefined

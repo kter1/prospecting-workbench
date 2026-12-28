@@ -170,7 +170,7 @@ pub fn permanently_delete_accounts(
     }
     for run_id in affected_runs {
         transaction.execute(
-            "UPDATE search_runs SET candidate_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1),strong_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND result_tier='strong'),near_match_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND result_tier='near_match') WHERE id=?1",
+            "UPDATE search_runs SET candidate_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1),strong_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND result_tier='strong'),near_match_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND result_tier='near_match') WHERE id=?1",
             params![run_id],
         )?;
     }
@@ -208,7 +208,7 @@ pub(super) fn match_account(
 ) -> AppResult<Option<String>> {
     let (source, record, url) = identity.unwrap_or_default();
     let record = record.filter(|id| !id.is_empty());
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT a.id,a.name,a.domain,a.website_url,a.location,
             EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id
               AND s.source_name=?2 AND s.source_external_id=?3),
@@ -219,8 +219,8 @@ pub(super) fn match_account(
               AND s.source_name=?2 AND s.source_external_id<>?3)
          FROM accounts a WHERE a.id IN (
             SELECT id FROM accounts WHERE domain=?1
-            UNION SELECT account_id FROM source_identities WHERE source_name=?2
-                 AND (source_external_id=?3 OR (source_record_url=?4 AND ?4<>'')))",
+            UNION SELECT account_id FROM source_identities WHERE source_name=?2 AND source_external_id=?3
+            UNION SELECT account_id FROM source_identities WHERE source_name=?2 AND source_record_url=?4 AND ?4<>'')",
     )?;
     let mut rows = statement.query(params![domain, source, record, url])?;
     let mut best = None;

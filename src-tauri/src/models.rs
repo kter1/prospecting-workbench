@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 pub const CONTRACT_VERSION: u8 = 3;
 pub const MODEL_TAG: &str = "qwen3.5:9b";
 pub const PROMPT_VERSION: &str = "prospect-package-v2";
-pub const SEARCH_PROMPT_VERSION: &str = "search-brief-v4";
+pub const SEARCH_PROMPT_VERSION: &str = "search-brief-v5";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +100,8 @@ pub struct DiscoveryLane {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchBrief {
+    #[serde(default)]
+    pub related_segments: Vec<TargetSegment>,
     pub id: String,
     pub query: String,
     pub product_summary: String,
@@ -151,6 +153,8 @@ pub struct SourceIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRunAccount {
+    #[serde(default)]
+    pub related: bool,
     pub account: Account,
     pub state: String,
     pub discovery_source: String,
@@ -190,6 +194,10 @@ pub struct SourceWarning {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<SearchPage>,
+    #[serde(default)]
+    pub coverage: Vec<Coverage>,
     pub id: String,
     pub query: String,
     pub brief_id: String,
@@ -559,4 +567,50 @@ pub struct DraftPackageOutput {
     pub body: String,
     pub claim_evidence: Vec<ClaimEvidence>,
     pub call_brief: CallBrief,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchPageRequest {
+    pub limit: i64,
+    pub offset: i64,
+    pub audience: String,
+    pub filter: String,
+    pub focus: String,
+    pub view: String,
+    pub order: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchPage {
+    pub total: i64,
+    pub offset: i64,
+    pub limit: i64,
+    pub original: AudienceCounts,
+    pub related: AudienceCounts,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AudienceCounts {
+    pub discovered: i64,
+    pub checked: i64,
+    pub qualified: i64,
+    pub shortlist: i64,
+    pub checking: i64,
+    pub watchlist: i64,
+    pub excluded: i64,
+    pub failed: i64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Coverage {
+    pub source: String,
+    pub area: String,
+    pub status: String,
+    pub records: i64,
+    pub bytes: u64,
+    pub detail: String,
 }

@@ -4,7 +4,7 @@ import { openExternal } from "../lib/external";
 import { safePublicWebsite } from "../lib/search";
 import type { Evidence, ProspectPackage, SalesPlay } from "../types";
 import { type Detail, workspace } from "../workspace";
-import { isCurrent, Quotes } from "./EvidenceSources";
+import { isCurrent, needsCitation, Quotes } from "./EvidenceSources";
 
 type Channel = "Email" | "Form" | "Call";
 interface Route {
@@ -37,7 +37,8 @@ function routesFor(selected: ProspectPackage, evidence: Map<string, Evidence>, t
       !row ||
       required.some(
         (f) =>
-          !f?.evidenceIds.some((id) => {
+          !f?.evidenceIds.length ||
+          !f.evidenceIds.every((id) => {
             const source = evidence.get(id);
             return (
               source &&
@@ -99,7 +100,15 @@ export function outreachState(selected: ProspectPackage, detail?: Detail) {
       : detail.routeBlocker ||
         (detail.notes.decision === "pass"
           ? "Reopen this passed prospect before outreach."
-          : context && (context.resultTier !== "strong" || context.state !== "qualified")
+          : context &&
+              (context.state !== "qualified" ||
+                context.resultTier === "excluded" ||
+                context.assessment?.hardGates.some((gate) => gate.status !== "pass") ||
+                context.matchedFeatures.some(
+                  (feature) =>
+                    needsCitation(feature) && (!feature.evidenceIds.length ||
+                    feature.evidenceIds.some((id) => !isCurrent(evidence.get(id))))
+                ))
             ? "Resolve the qualification gaps before outreach."
             : !routes.length
               ? tv

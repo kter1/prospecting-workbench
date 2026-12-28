@@ -387,7 +387,14 @@ export function ProspectsView({
                   <div className="section-heading">
                     <div>
                       <span className="step">Discovery context</span>
-                      <h3>{selected.discoveryContext.resultTier.replaceAll("_", " ")}</h3>
+                      <h3>
+                        {selected.discoveryContext.state === "qualified" &&
+                        selected.discoveryContext.resultTier !== "excluded"
+                          ? selected.discoveryContext.resultTier === "strong"
+                            ? "Shortlisted"
+                            : "Qualified outside the shortlist"
+                          : selected.discoveryContext.resultTier.replaceAll("_", " ")}
+                      </h3>
                     </div>
                     <Badge>{selected.discoveryContext.evidenceConfidence} confidence</Badge>
                   </div>

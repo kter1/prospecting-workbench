@@ -187,3 +187,96 @@ fn cross_project_contact_warning_and_block_do_not_copy_private_outcomes() {
     assert!(!blocked_elsewhere(&b, "b").unwrap());
     assert!(previous_contact(&b, "b").unwrap());
 }
+
+#[test]
+fn workspace_moves_all_projects_together_and_keeps_wal_rollback_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let id = new_project(base);
+    let old = open_project(base, "default").unwrap();
+    let sibling = open_project(base, &id).unwrap();
+    // Place schema-2 edits in the write-ahead log.
+    for c in [&old, &sibling] {
+        c.execute_batch(
+            "DROP TABLE discovery_locations;
+            DROP INDEX run_tier; DROP INDEX run_ranking; DROP INDEX worker_queue;
+            DROP INDEX account_runs; DROP INDEX company_phone; DROP INDEX company_name;
+            ALTER TABLE search_run_accounts DROP COLUMN related;
+            PRAGMA user_version=2; PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    branch(&old, "old", "Austin, TX");
+    branch(&sibling, "other", "Austin, TX");
+    db::set_suppression(&old, "old", true).unwrap();
+    sync_flags(&old).unwrap();
+    let saved = base.join("projects/default/prospecting.sqlite3");
+    let old_bytes = fs::read(&saved).unwrap();
+    let wal = base.join("projects/default/prospecting.sqlite3-wal");
+    let wal_bytes = fs::read(&wal).unwrap();
+    assert!(!wal_bytes.is_empty());
+    let (upgraded, lock) = upgrade::activate(base).unwrap();
+    assert!(
+        upgrade::activate(base).is_err(),
+        "only one owner may run the scheduler"
+    );
+    let a = open_project(&upgraded, "default").unwrap();
+    let b = open_project(&upgraded, &id).unwrap();
+    assert!(blocked_elsewhere(&b, "other").unwrap());
+    assert_eq!(
+        a.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(fs::read(saved).unwrap(), old_bytes);
+    assert_eq!(fs::read(wal).unwrap(), wal_bytes);
+    db::set_outcome(&a, "old", "replied").unwrap();
+    assert_eq!(
+        old.query_row("SELECT count(*) FROM outcomes", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop((lock, a, b));
+    let (again, _lease) = upgrade::activate(base).unwrap();
+    assert_eq!(again, upgraded);
+    assert_eq!(
+        db::get_package(&open_project(&again, "default").unwrap(), "old")
+            .unwrap()
+            .latest_outcome
+            .as_deref(),
+        Some("replied")
+    );
+}
+
+#[test]
+fn incomplete_workspace_and_interrupted_stage_never_replace_a_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let staging = base.join("upgrade-interrupted");
+    fs::create_dir(&staging).unwrap();
+    assert!(upgrade::stage(base, &staging, Some(0)).is_err());
+    let id = new_project(base);
+    let c = open_project(base, "default").unwrap();
+    branch(&c, "kept", "Denver, CO");
+    assert!(
+        upgrade::activate(base).is_err(),
+        "refuse to initialize a missing catalog member"
+    );
+    assert!(!base.join("workspace-v3").exists());
+    assert_eq!(db::list_accounts(&c).unwrap().len(), 1);
+    let other = open_project(base, &id).unwrap();
+    other.pragma_update(None, "user_version", 99).unwrap();
+    assert!(
+        upgrade::activate(base).is_err(),
+        "a newer project blocks activation of every copy"
+    );
+    assert!(!base.join("workspace-v3").exists());
+    other.pragma_update(None, "user_version", 3).unwrap();
+    let (new, _lease) = upgrade::activate(base).unwrap();
+    assert_eq!(
+        db::list_accounts(&open_project(&new, "default").unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+}

@@ -11,6 +11,8 @@ use crate::ProgressSink;
 use crate::{adapters, db, local_model, photon, qualification, regions, wikidata};
 use std::time::Duration;
 
+pub(crate) mod scale;
+
 struct SearchJob<'a>(&'a AppState, &'a str);
 impl Drop for SearchJob<'_> {
     fn drop(&mut self) {
@@ -833,13 +835,16 @@ pub(crate) async fn execute_search_run(
 ) -> AppResult<()> {
     let brief = {
         let connection = state.connection()?;
-        let run = db::get_search_run(&connection, run_id)?;
+        let run = db::get_search_overview(&connection, run_id)?;
         db::get_search_brief(&connection, &run.brief_id)?
     };
     // A re-score reuses the candidates of an earlier run instead of
     // discovering new ones, so edited rules can be judged against the same
     // companies. Sales searches may reuse pages, TV policies are checked live.
     let reuse_from = db::search_run_reuse_source(&*state.connection()?, run_id)?;
+    if scale::enabled(&*state.connection()?, run_id, &brief)? {
+        return scale::execute(state, sink, run_id, &brief, reuse_from.as_deref()).await;
+    }
     let existing = db::get_search_run(&*state.connection()?, run_id)?;
     let candidate_ids = if !existing.accounts.is_empty() {
         existing
@@ -1170,6 +1175,7 @@ mod ranking_tests {
 
     fn brief_for(segment: &str, label: &str) -> SearchBrief {
         SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "q".into(),
             product_summary: "p".into(),

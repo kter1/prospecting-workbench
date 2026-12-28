@@ -21,12 +21,15 @@ use tauri::{
 };
 use uuid::Uuid;
 
+mod upgrade;
+
 #[derive(Clone, Serialize)]
 pub(crate) struct ProjectInfo {
     pub id: String,
     pub name: String,
 }
 pub(crate) struct Workspace {
+    _lease: Mutex<Connection>,
     root: PathBuf,
     active: Mutex<BTreeMap<String, (ProjectInfo, AppState)>>,
 }
@@ -112,6 +115,13 @@ fn open_project(root: &Path, id: &str) -> AppResult<Connection> {
         fs::rename(staging, &path)?;
     }
     let c = db::open(&path)?;
+    use rusqlite::functions::FunctionFlags;
+    c.create_scalar_function(
+        "domain_digest",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8,
+        |ctx| Ok(digest(&ctx.get::<String>(0)?)),
+    )?;
     c.execute(
         "ATTACH DATABASE ?1 AS shared",
         [root.join("directory.sqlite3").to_string_lossy()],
@@ -124,6 +134,7 @@ fn open_project(root: &Path, id: &str) -> AppResult<Connection> {
 }
 impl Workspace {
     pub fn new(root: PathBuf, template: AppState) -> AppResult<Self> {
+        let (root, lease) = upgrade::activate(&root)?;
         let c = catalog(&root)?;
         let mut map = BTreeMap::new();
         let mut stmt = c.prepare("SELECT id,name FROM projects")?;
@@ -140,6 +151,7 @@ impl Workspace {
             map.insert(info.id.clone(), (info, state));
         }
         Ok(Self {
+            _lease: Mutex::new(lease),
             root,
             active: Mutex::new(map),
         })
@@ -207,7 +219,7 @@ pub(crate) fn save_project(
     workspace.save(id, name)
 }
 
-fn attached(c: &Connection) -> AppResult<bool> {
+pub(crate) fn attached(c: &Connection) -> AppResult<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='shared')",
         [],

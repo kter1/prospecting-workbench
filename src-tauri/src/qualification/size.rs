@@ -148,7 +148,7 @@ pub(super) fn assess(
     } else {
         format!("No unambiguous company headcount confirms {range} employees.")
     };
-    if required {
+    if required || mismatch {
         gates.push(HardGate {
             label: format!("Required size ({range} employees)"),
             status: if confirmed {

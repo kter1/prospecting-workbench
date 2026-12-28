@@ -203,13 +203,42 @@ fn schedule(c: &Connection, brief: &str, hours: i64, watch: bool) -> AppResult<(
 }
 
 pub(crate) fn record_run(c: &Connection, run: &SearchRun, checked: Option<&str>) -> AppResult<()> {
+    record_rows(
+        c,
+        &run.id,
+        &db::get_search_brief(c, &run.brief_id)?,
+        &run.accounts,
+        checked,
+    )
+}
+pub(crate) fn record_candidate(
+    c: &Connection,
+    run_id: &str,
+    id: &str,
+    brief: &SearchBrief,
+) -> AppResult<()> {
+    record_rows(
+        c,
+        run_id,
+        brief,
+        &[db::get_search_row(c, run_id, id)?],
+        Some(id),
+    )
+}
+fn record_rows(
+    c: &Connection,
+    run_id: &str,
+    brief: &SearchBrief,
+    accounts: &[SearchRunAccount],
+    checked: Option<&str>,
+) -> AppResult<()> {
     let tx = c.unchecked_transaction()?;
     tx.execute(
         "INSERT OR IGNORE INTO search_schedules(brief_id) VALUES(?1)",
-        [&run.brief_id],
+        [&brief.id],
     )?;
-    let brief = db::get_search_brief(&tx, &run.brief_id)?;
-    for row in &run.accounts {
+
+    for row in accounts {
         let id = &row.account.id;
         if checked.is_some_and(|x| x != id)
             || matches!(
@@ -222,11 +251,15 @@ pub(crate) fn record_run(c: &Connection, run: &SearchRun, checked: Option<&str>)
         let old: Option<(String, String, i64)> = tx
             .query_row(
                 "SELECT tier,gap,attempts FROM watch_entries WHERE brief_id=?1 AND account_id=?2",
-                params![run.brief_id, id],
+                params![brief.id, id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let tier = row.result_tier.as_str();
+        let tier = if row.state == "qualified" && db::is_search_eligible(&tx, run_id, id)? {
+            "strong"
+        } else {
+            row.result_tier.as_str()
+        };
         if tier == "excluded" && old.is_none() {
             continue;
         }
@@ -244,7 +277,7 @@ pub(crate) fn record_run(c: &Connection, run: &SearchRun, checked: Option<&str>)
             0
         };
         let delay = if tier == "strong" {
-            if signals::is_tv_search(&brief) {
+            if signals::is_tv_search(brief) {
                 6
             } else {
                 27
@@ -259,7 +292,7 @@ pub(crate) fn record_run(c: &Connection, run: &SearchRun, checked: Option<&str>)
         let next = (tier != "excluded").then(|| (Utc::now() + Duration::days(delay)).to_rfc3339());
         tx.execute("INSERT INTO watch_entries(brief_id,account_id,run_id,tier,gap,next_check_at,attempts) VALUES(?1,?2,?3,?4,?5,?6,?7)
         ON CONFLICT(brief_id,account_id) DO UPDATE SET run_id=excluded.run_id,tier=excluded.tier,gap=excluded.gap,next_check_at=excluded.next_check_at,attempts=excluded.attempts",
-            params![run.brief_id,id,run.id,tier,gap,next,attempts])?;
+            params![brief.id,id,run_id,tier,gap,next,attempts])?;
         if !unchanged && (tier == "strong" || old.is_some()) {
             let detail = if tier == "strong" {
                 format!(
@@ -284,10 +317,10 @@ pub(crate) fn record_run(c: &Connection, run: &SearchRun, checked: Option<&str>)
                     }
                 )
             };
-            tx.execute("UPDATE activity SET seen=1 WHERE account_id=?1 AND run_id IN (SELECT id FROM search_runs WHERE brief_id=?2)",params![id,run.brief_id])?;
+            tx.execute("UPDATE activity SET seen=1 WHERE account_id=?1 AND run_id IN (SELECT id FROM search_runs WHERE brief_id=?2)",params![id,brief.id])?;
             tx.execute(
                 "INSERT INTO activity VALUES(?1,?2,?3,?4,?5,0)",
-                params![Uuid::new_v4().to_string(), id, run.id, detail, db::now()],
+                params![Uuid::new_v4().to_string(), id, run_id, detail, db::now()],
             )?;
         }
     }
@@ -296,7 +329,7 @@ pub(crate) fn record_run(c: &Connection, run: &SearchRun, checked: Option<&str>)
 }
 
 pub(crate) fn reassess(c: &Connection, run_id: &str, id: &str) -> AppResult<()> {
-    let run = db::get_search_run(c, run_id)?;
+    let run = db::get_search_overview(c, run_id)?;
     let brief = db::get_search_brief(c, &run.brief_id)?;
     let pkg = db::get_package_for_run(c, id, Some(run_id))?;
     let decision = qualification::assess_for_search(&pkg, &brief);
@@ -322,7 +355,7 @@ pub(crate) fn reassess(c: &Connection, run_id: &str, id: &str) -> AppResult<()> 
         brief.quality_band,
         brief.result_limit,
     )?;
-    record_run(c, &db::get_search_run(c, run_id)?, Some(id))
+    record_candidate(c, run_id, id, &brief)
 }
 pub(crate) fn refresh_assessments(c: &Connection, id: &str) -> AppResult<()> {
     let ids = c
@@ -434,21 +467,17 @@ pub(crate) async fn run_due(workspace: State<'_, Workspace>, app: AppHandle) -> 
     let states = workspace.states()?;
     for state in &states {
         if !db::running_search_run_ids(&*state.connection()?)?.is_empty() {
-            return Ok(());
+            continue;
         }
-    }
-    for state in &states {
         expire(&*state.connection()?)?;
         let run = claim_search(&*state.connection()?)?;
         if let Some(id) = run {
-            crate::commands::launch_search(app, state.clone(), id);
-            return Ok(());
+            crate::commands::launch_search(app.clone(), state.clone(), id);
+            continue;
         }
-    }
-    for state in states {
         let watch = take_watch(&*state.connection()?)?;
         if let Some((id, run, brief)) = watch {
-            check_watch(state, id, run, brief).await?;
+            check_watch(state.clone(), id, run, brief).await?;
         }
     }
     Ok(())
@@ -512,7 +541,10 @@ pub(crate) fn check_route(
                 .is_ok_and(|time| time >= Utc::now() - Duration::days(age))
         });
         let decision = qualification::assess_for_search(&current, &brief);
-        if context.result_tier != "strong" || decision.state != "qualified" {
+        if !brief.approved
+            || !db::is_search_eligible(c, &context.search_run_id, &pkg.account.id)?
+            || decision.state != "qualified"
+        {
             return Err(err("Required evidence is missing, outdated or no longer qualifies. Recheck the prospect before outreach."));
         }
     } else if requested.is_some() || !qualification::has_business_contact(pkg) {

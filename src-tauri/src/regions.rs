@@ -297,7 +297,7 @@ pub(crate) fn requested_city(text: &str) -> Option<String> {
     (state.is_some()
         && !city.is_empty()
         && metro_for(&normalized).is_none()
-        && (text.contains(',') || METROS.iter().any(|metro| metro.aliases.contains(&city))))
+        && !matches!(city, "state of" | "us" | "usa" | "united states"))
     .then(|| city.to_owned())
 }
 
@@ -570,4 +570,8 @@ mod tests {
             );
         }
     }
+}
+
+pub(crate) fn state_names() -> impl Iterator<Item = &'static str> {
+    STATES.iter().map(|s| s.display)
 }

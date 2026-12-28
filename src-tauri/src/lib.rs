@@ -11,6 +11,7 @@ mod matcher;
 mod models;
 #[cfg(feature = "native-e2e")]
 mod native_test;
+mod overture;
 mod photon;
 mod pilot;
 mod projects;
@@ -108,9 +109,9 @@ fn window_progress_sink(app: &AppHandle, state: &AppState) -> ProgressSink {
         {
             if let Ok(c) = state.connection() {
                 if let (Ok(run), Ok(mut previous)) =
-                    (db::get_search_run(&c, &progress.id), last.lock())
+                    (db::get_search_overview(&c, &progress.id), last.lock())
                 {
-                    for row in run.accounts {
+                    for row in run.accounts.into_iter().filter(|_| run.page.is_none()) {
                         if let Ok(bytes) = serde_json::to_vec(&row) {
                             if previous.get(&row.account.id) != Some(&bytes) {
                                 previous.insert(row.account.id.clone(), bytes);
@@ -234,6 +235,9 @@ pub fn run() {
             workflow::prospect_detail,
             workflow::validate_outreach,
             commands::resume_search,
+            commands::pause_search,
+            commands::get_search_page,
+            commands::restore_backup_path,
             commands::import_for_search,
             commands::bootstrap_app,
             commands::save_sales_play,

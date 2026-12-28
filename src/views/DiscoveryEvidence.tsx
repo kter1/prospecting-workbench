@@ -6,7 +6,7 @@ import { formatDate } from "../lib/format";
 import { safePublicWebsite } from "../lib/search";
 import type { Evidence, FitFeature, ProspectPackage, SearchRunAccount } from "../types";
 import { type Detail, workspace } from "../workspace";
-import { isCurrent, Quotes } from "./EvidenceSources";
+import { isCurrent, needsCitation, Quotes } from "./EvidenceSources";
 import { outreachState } from "./ProspectOutreach";
 
 export { Quotes } from "./EvidenceSources";
@@ -66,8 +66,6 @@ function nextStep(item: SearchRunAccount, tv: boolean, active: boolean) {
   }
   if (item.state === "failed") return "Open the prospect and refresh its public evidence.";
   if (item.resultTier === "excluded") return "Check the exclusion against the original source.";
-  if (outsideShortlist(item))
-    return "Review the score range and shortlist limit before re-scoring.";
   const missing = item.assessment?.hardGates.find((gate) => gate.status !== "pass");
   if (tv)
     return "Check the producer’s current invitation, accepted formats and query instructions.";
@@ -157,16 +155,21 @@ export function DiscoveryEvidence({
     Boolean(data) &&
     item.matchedFeatures.some(
       (feature) =>
-        !feature.evidenceIds.length || feature.evidenceIds.some((id) => !evidence.has(id))
+        needsCitation(feature) && (!feature.evidenceIds.length || feature.evidenceIds.some((id) => !evidence.has(id)))
     );
   const trashed = account.trashedAt || data?.account.trashedAt;
   const suppressed =
     account.status === "suppressed" || data?.suppressed || detail?.blockedElsewhere;
   const blocked = Boolean(trashed || suppressed || detail?.notes.decision === "pass");
-  const strong = item.state === "qualified" && item.resultTier === "strong";
+  const qualified = item.state === "qualified" && item.resultTier !== "excluded";
   const outside = outsideShortlist(item);
   const routes =
-    strong && !blocked && !stale && eligibility && !eligibility.blocked && eligibility.tv === isTv
+    qualified &&
+    !blocked &&
+    !stale &&
+    eligibility &&
+    !eligibility.blocked &&
+    eligibility.tv === isTv
       ? eligibility.routes
       : [];
   const ready = routes.length > 0;
@@ -182,12 +185,11 @@ export function DiscoveryEvidence({
   if (detail?.notes.decision === "pass") reasons.add("You passed on this prospect.");
   if (stale)
     reasons.add("Some cited evidence is missing or no longer current. Refresh before outreach.");
-  if (outside) reasons.add("Qualified outside the shortlist.");
-  for (const reason of item.rejectionReasons) reasons.add(reason);
+  if (!outside) for (const reason of item.rejectionReasons) reasons.add(reason);
   for (const gate of item.assessment?.hardGates ?? []) {
     if (gate.status !== "pass") reasons.add(gate.reason);
   }
-  if (data && !ready && strong && !reasons.size) {
+  if (data && !ready && qualified && !reasons.size) {
     reasons.add(
       detail?.routeBlocker ??
         (isTv
@@ -202,8 +204,7 @@ export function DiscoveryEvidence({
     if (blocked) return "Outreach on hold";
     if (pending) return running ? "Checking evidence" : "Checks paused";
     if (ready) return "Ready to review";
-    if (strong) return snapshot ? "Review required" : "Shortlisted";
-    if (outside) return "Outside shortlist";
+    if (qualified) return snapshot ? "Review required" : "Qualified";
     if (item.resultTier === "near_match") return "On watchlist";
     return item.state === "failed" ? "Research failed" : "Excluded";
   }
@@ -216,14 +217,18 @@ export function DiscoveryEvidence({
     if (ready)
       return prompt || "Review the sources and contact channel before preparing a message.";
     if (blocked) return "Open the prospect to review its contact restrictions.";
-    if (stale || strong) return "Refresh the prospect’s public evidence before outreach.";
+    if (stale || qualified) return "Refresh the prospect’s public evidence before outreach.";
     return nextStep(item, isTv, running);
   }
   return (
-    <article className="discovery-evidence" aria-label={account.name}>
+    <article className="discovery-evidence" data-id={account.id} aria-label={account.name}>
       <div className="discovery-identity">
         <div>
-          <span className={ready ? "discovery-ready" : "discovery-hold"}>{statusLabel()}</span>
+          <span className={ready ? "discovery-ready" : "discovery-hold"}>
+            {statusLabel()}
+            {outside && " · Outside shortlist"}
+            {item.rank != null && ` · Rank ${item.rank}`}
+          </span>
           <h3>
             <button type="button" onClick={() => onOpenAccount(account.id, runId)}>
               {account.name}
@@ -338,6 +343,7 @@ export function DiscoveryEvidence({
       <details className="discovery-more">
         <summary>Discovery source · {item.discoverySource}</summary>
         <p>{item.discoveryReason}</p>
+        {item.matchedFeatures.some(feature=>!needsCitation(feature)) && <p>Headcount unknown. Company size was optional.</p>}
         {item.evidenceConfidence !== "unknown" && (
           <small>Evidence confidence · {item.evidenceConfidence}</small>
         )}
