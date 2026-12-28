@@ -116,13 +116,25 @@ pub fn create_search_run(connection: &Connection, brief: &SearchBrief) -> AppRes
 }
 
 pub fn list_search_runs(connection: &Connection) -> AppResult<Vec<SearchRunSummary>> {
-    let mut statement = connection.prepare(
-        "SELECT r.id,r.query,r.status,r.progress_completed,r.progress_total,r.progress_percent,r.progress_stage,
-                SUM(CASE WHEN a.state='qualified' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN a.state='needs_review' THEN 1 ELSE 0 END),r.strong_count,r.started_at
-         FROM search_runs r LEFT JOIN search_run_accounts a ON a.search_run_id=r.id
-         GROUP BY r.id ORDER BY r.started_at DESC LIMIT 30",
-    )?;
+    // Seek by state within the latest thirty runs. Scanning every search
+    // ever performed made startup cost grow with the entire project.
+    let hidden = pages::hidden_expr(connection)?;
+    let eligible = pages::ELIGIBLE.replace("?2", "r.threshold");
+    let mut statement = connection.prepare(&format!(
+        "WITH recent AS MATERIALIZED (
+            SELECT r.id,r.query,r.status,r.progress_completed,r.progress_total,r.progress_percent,
+                   r.progress_stage,r.strong_count,r.started_at,
+                   COALESCE(json_extract(b.json,'$.qualificationThreshold'),70) threshold
+            FROM search_runs r LEFT JOIN search_briefs b ON b.id=r.brief_id
+            ORDER BY r.started_at DESC LIMIT 30)
+         SELECT r.id,r.query,r.status,r.progress_completed,r.progress_total,r.progress_percent,r.progress_stage,
+            (SELECT count(*) FROM search_run_accounts ra JOIN accounts a ON a.id=ra.account_id
+             WHERE ra.search_run_id=r.id AND ra.related=0 AND {eligible} AND NOT {hidden}),
+            (SELECT count(*) FROM search_run_accounts ra JOIN accounts a ON a.id=ra.account_id
+             WHERE ra.search_run_id=r.id AND ra.related=0 AND ra.state='needs_review' AND NOT {hidden}),
+            r.strong_count,r.started_at
+         FROM recent r ORDER BY r.started_at DESC"
+    ))?;
     let rows = statement.query_map([], |row| {
         Ok(SearchRunSummary {
             id: row.get(0)?,
@@ -170,7 +182,7 @@ fn hidden(c: &Connection, id: &str) -> AppResult<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM suppressions WHERE account_id=?1)
       OR EXISTS(SELECT 1 FROM prospect_notes WHERE account_id=?1 AND decision='pass')
-      OR EXISTS(SELECT 1 FROM accounts WHERE id=?1 AND trashed_at IS NOT NULL)",
+      OR EXISTS(SELECT 1 FROM accounts WHERE id=?1 AND (trashed_at IS NOT NULL OR status='suppressed'))",
         [id],
         |r| r.get::<_, bool>(0),
     )? || crate::projects::blocked_elsewhere(c, id)?)
@@ -586,7 +598,7 @@ fn import_one(
         .and_then(normalize_public_url)
         .filter(|url| normalize_domain(url).is_some_and(|url_domain| Some(url_domain) == domain));
     let source_name = result.source.trim();
-    let key = crate::matcher::normalized(&result.company_name).replace(' ', "");
+    let key = accounts::business_name_key(&result.company_name);
     let phone = result
         .business_phone
         .as_deref()
@@ -602,14 +614,8 @@ fn import_one(
         domain.as_deref(),
         company_website.as_deref(),
         result.location.as_deref(),
-        Some((
-            source_name,
-            result
-                .source_external_id
-                .as_deref()
-                .or(result.external_id.as_deref()),
-            &result.source_url,
-        )),
+        Some((source_name, external, &result.source_url)),
+        phone.as_deref(),
     )?;
     if existing_id.is_none() && bulk {
         // Reconcile conservative aliases across feeds, including companies
@@ -618,10 +624,10 @@ fn import_one(
         let mut stmt=transaction.prepare_cached("SELECT DISTINCT d.account_id FROM discovery_locations d JOIN accounts a ON a.id=d.account_id
           WHERE d.name_key=?1 AND (a.domain IS NULL OR ?2 IS NULL OR a.domain=?2)
            AND ((d.source_name=?3 AND d.external_id=?4)
-             OR (d.phone=?5 AND (a.domain=?2 OR d.location IS NULL OR ?6 IS NULL OR d.location=?6 COLLATE NOCASE))
-             OR (replace(lower(d.location),' metro,',',')=replace(lower(?6),' metro,',',')
+             OR (d.phone=?5 AND (d.location IS NULL OR ?6 IS NULL OR d.location=?6 COLLATE NOCASE))
+             OR (d.source_name<>?3 AND replace(lower(d.location),' metro,',',')=replace(lower(?6),' metro,',',')
                 AND (d.phone IS NULL OR ?5 IS NULL OR d.phone=?5)
-                AND ((a.domain=?2 AND a.website_url=?7) OR (d.source_name<>?3 AND d.location GLOB '[0-9]* *'))))
+                AND ((a.domain=?2 AND a.website_url=?7) OR d.location GLOB '[0-9]* *')))
           LIMIT 2")?;
         let mut matches = stmt.query(params![
             key,
@@ -651,12 +657,13 @@ fn import_one(
             |r| r.get::<_, bool>(0),
         )?;
     if existing_id.is_some() {
-        transaction.execute(
+        cached_write(transaction,
             "UPDATE accounts SET name=?2,domain=COALESCE(domain,?3),website_url=COALESCE(website_url,?4),location=COALESCE(location,?5),updated_at=?6 WHERE id=?1",
             params![account_id,result.company_name,domain,company_website,result.location,timestamp],
         )?;
     } else {
-        transaction.execute(
+        cached_write(
+            transaction,
             "INSERT INTO accounts(id,name,domain,website_url,location,status,created_at,updated_at)
              VALUES(?1,?2,?3,?4,?5,'new',?6,?6)",
             params![
@@ -669,12 +676,12 @@ fn import_one(
             ],
         )?;
     }
-    transaction.execute(
+    cached_write(transaction,
         "INSERT OR IGNORE INTO source_identities(id,account_id,source_name,source_external_id,source_record_url,identity_confidence,created_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![Uuid::new_v4().to_string(),account_id,source_name,result.source_external_id.as_ref().or(result.external_id.as_ref()),result.source_url,result.identity_confidence.as_deref().unwrap_or("medium"),timestamp],
     )?;
-    transaction.execute("INSERT INTO discovery_locations (account_id,source_name,source_url,external_id,name_key,location,phone)
+    cached_write(transaction,"INSERT INTO discovery_locations (account_id,source_name,source_url,external_id,name_key,location,phone)
           VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account_id,source_name,source_url) DO UPDATE
           SET external_id=excluded.external_id,name_key=excluded.name_key,location=excluded.location,phone=excluded.phone",
           params![account_id,source_name,result.source_url,external,key,result.location,phone])?;
@@ -682,7 +689,7 @@ fn import_one(
         "{}_record",
         source_name.to_ascii_lowercase().replace(' ', "_")
     );
-    if cached_at.is_none() {
+    if existing_id.is_some() && cached_at.is_none() {
         retire_source(transaction, &account_id, &result.source_url, Some(&kind))?;
     }
     let mut excerpt = format!("{}: {}", result.company_name, result.reason);
@@ -717,18 +724,18 @@ fn import_one(
             )?;
         }
     }
-    transaction.execute(
+    cached_write(transaction,
         "INSERT INTO search_run_accounts(search_run_id,account_id,state,discovery_source,discovery_reason,evidence_confidence,created_at,updated_at,related,result_tier)
          VALUES(?1,?2,'discovered',?3,?4,?5,?6,?6,?7,'excluded')
          ON CONFLICT(search_run_id,account_id) DO UPDATE SET
           related=min(related,excluded.related),
           discovery_source=CASE WHEN related>excluded.related THEN excluded.discovery_source ELSE discovery_source END,
-          discovery_reason=CASE WHEN related>=excluded.related THEN excluded.discovery_reason ELSE discovery_reason END,
+          discovery_reason=CASE WHEN related>excluded.related THEN excluded.discovery_reason ELSE discovery_reason END,
           updated_at=excluded.updated_at",
         params![run_id,account_id,source_name,result.reason,result.identity_confidence.as_deref().unwrap_or("medium"),timestamp,related],
     )?;
     if resolved_site {
-        transaction.execute("UPDATE search_run_accounts SET state='discovered',result_tier='excluded',rank=NULL,score=NULL,assessment_ok=0,assessment_json=NULL,rejection_reasons_json='[]',matched_features_json='[]' WHERE search_run_id=?1 AND account_id=?2 AND state IN ('failed','needs_review')",params![run_id,account_id])?;
+        cached_write(transaction,"UPDATE search_run_accounts SET state='discovered',result_tier='excluded',rank=NULL,score=NULL,assessment_ok=0,assessment_json=NULL,rejection_reasons_json='[]',matched_features_json='[]' WHERE search_run_id=?1 AND account_id=?2 AND state IN ('failed','needs_review')",params![run_id,account_id])?;
     }
     Ok(account_id)
 }

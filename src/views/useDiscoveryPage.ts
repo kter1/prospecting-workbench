@@ -18,6 +18,9 @@ export function useDiscoveryPage(run: SearchRun, request: PageRequest, refresh: 
   const key = JSON.stringify([run.status, request]);
   const id = run.id;
   const running = run.status === "running";
+  // Active pages already poll. A slow read must survive the separate 10s
+  // overview refresh or it could be cancelled before any results arrive.
+  const completedPage = running ? undefined : run.page;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: request is serialized in key; refetch on explicit actions and status transitions.
   useEffect(() => {
@@ -44,7 +47,7 @@ export function useDiscoveryPage(run: SearchRun, request: PageRequest, refresh: 
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [id, paged, key, run.page, running, refresh, retry]);
+  }, [id, paged, key, completedPage, running, refresh, retry]);
 
   const page = data?.key === key && data.result.id === id ? data.result : undefined;
   const error = paged && failure?.key === key ? failure.message : undefined;

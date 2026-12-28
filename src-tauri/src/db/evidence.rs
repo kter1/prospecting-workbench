@@ -82,7 +82,7 @@ pub(super) fn observe_evidence(
     let content_hash = format!("{:x}", digest.finalize());
     let timestamp = cached_at.map(str::to_owned).unwrap_or_else(now);
     let id = Uuid::new_v4().to_string();
-    connection.execute(
+    cached_write(connection,
         "INSERT INTO evidence(id,account_id,source_url,source_kind,title,excerpt,retrieved_at,first_seen_at,content_hash,confidence,freshness)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,'fresh')
          ON CONFLICT(account_id,source_url,content_hash) DO UPDATE SET
@@ -92,7 +92,7 @@ pub(super) fn observe_evidence(
          WHERE ?10 AND (evidence.retired_at IS NOT NULL OR evidence.retrieved_at<>excluded.retrieved_at)",
         params![id, account_id, source_url, source_kind, title, clean_excerpt, timestamp, content_hash, confidence,cached_at.is_none()],
     )?;
-    Ok(connection.query_row("SELECT id FROM evidence WHERE account_id=?1 AND source_url=?2 AND content_hash=?3 AND retired_at IS NULL",
+    Ok(connection.prepare_cached("SELECT id FROM evidence WHERE account_id=?1 AND source_url=?2 AND content_hash=?3 AND retired_at IS NULL")?.query_row(
         params![account_id,source_url,content_hash], |row|row.get(0)).optional()?)
 }
 
@@ -105,7 +105,7 @@ pub(super) fn retire_source(
     url: &str,
     record_kind: Option<&str>,
 ) -> AppResult<()> {
-    connection.execute(
+    cached_write(connection,
         "UPDATE evidence SET retired_at=?3
          WHERE account_id=?1 AND source_url=?2 AND retired_at IS NULL AND
           (source_kind=?4 OR (?4 IS NULL AND source_kind IN
@@ -116,7 +116,7 @@ pub(super) fn retire_source(
     // Derived rows must be rebuilt even if only a contact in the tail of a
     // long page changed, leaving the first 500 characters identical.
     for table in ["contacts", "signals"] {
-        connection.execute(
+        cached_write(connection,
             &format!("DELETE FROM {table} WHERE account_id=?1 AND evidence_id IN
                 (SELECT id FROM evidence WHERE account_id=?1 AND source_url=?2 AND retired_at IS NOT NULL)"),
             params![account_id,url])?;

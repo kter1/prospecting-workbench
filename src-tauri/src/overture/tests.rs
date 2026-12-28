@@ -24,6 +24,12 @@ async fn live_overture_pages() {
                 batch.bytes,
                 t.elapsed()
             );
+            if cursor.is_none() {
+                let replay = next_batch(&client, &cats, geo, None).await.unwrap();
+                assert_eq!(replay.bytes, 0, "same release and group should be cached");
+                assert_eq!(replay.next_cursor, batch.next_cursor);
+                assert_eq!(replay.rows.len(), batch.rows.len());
+            }
             found += batch.rows.len();
             cursor = batch.next_cursor;
             if cursor.is_none() {
@@ -44,6 +50,7 @@ async fn live_overture_national() {
     let mut domains = HashSet::new();
     let mut records = HashSet::new();
     let mut totals = BTreeMap::new();
+    let mut licenses = BTreeMap::new();
     let mut states = HashSet::new();
     let mut cursor = None;
     let cats = ["plumber".to_owned(), "hvac".to_owned()];
@@ -58,7 +65,12 @@ async fn live_overture_national() {
         for (category, row) in batch.rows {
             assert_eq!(row.source, SOURCE);
             assert!(row.reason.contains(RELEASE));
-            assert!(row.reason.contains("Licenses: "));
+            let (_, license) = row.reason.rsplit_once("Licenses: ").unwrap();
+            assert!(
+                !license.trim_end_matches('.').is_empty(),
+                "unattributed listing"
+            );
+            *licenses.entry(license.to_owned()).or_insert(0) += 1;
             assert!(cats.contains(&category));
             let location = row.location.unwrap();
             assert!(location.ends_with(", United States"));
@@ -84,6 +96,7 @@ async fn live_overture_national() {
         }
     }
     assert!(unique >= 2000);
+    println!("Observed licensing combinations: {licenses:?}");
     assert_eq!(totals.len(), 2);
     assert!(states.len() > 2);
 }
@@ -169,7 +182,7 @@ fn category_and_site_filters_are_conservative() {
         assert!(supports(key));
         assert!(crate::catalog::find(key).is_some());
     }
-    for key in ["", "book_publisher", "tv_production", "imaginary_business"] {
+    for key in ["", "literary_agency", "imaginary_business"] {
         assert!(!supports(key));
     }
     for url in [

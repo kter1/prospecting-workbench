@@ -25,7 +25,20 @@ import {
 import { useDiscoveryPage, usesPages } from "./useDiscoveryPage";
 import "./discovery.css";
 
+export interface DiscoveryPosition {
+  runId: string;
+  item: SearchRunAccount;
+  view: View;
+  audience: Audience;
+  offset: number;
+  filter: string;
+  focus: Focus;
+  order: Order;
+}
+
 export interface DiscoveryControls {
+  position?: DiscoveryPosition;
+  onRemember?: (position: DiscoveryPosition) => void;
   schedule?: {
     intervalHours: number;
     watchEnabled: boolean;
@@ -216,6 +229,8 @@ export function DiscoveryResults({
   onEdit,
   brief,
   returnToId,
+  position,
+  onRemember,
   onReset,
   schedule,
   onSchedule,
@@ -229,14 +244,16 @@ export function DiscoveryResults({
   }, []);
   // View and selection are independent of ranking. A selected company can
   // leave this page after an assessment without replacing the reader.
-  const [list, setList] = useState<View>();
-  const [audience, setAudience] = useState<Audience>("original");
-  const [offset, setOffset] = useState(0);
+  const back =
+    position?.runId === run.id && position.item.account.id === returnToId ? position : undefined;
+  const [list, setList] = useState<View | undefined>(back?.view);
+  const [audience, setAudience] = useState<Audience>(back?.audience ?? "original");
+  const [offset, setOffset] = useState(back?.offset ?? 0);
   const [picked, setPicked] = useState(returnToId);
-  const [pin, setPin] = useState<SearchRunAccount>();
-  const [filter, setFilter] = useState("");
-  const [focus, setFocus] = useState<Focus>("all");
-  const [order, setOrder] = useState<Order>("rank");
+  const [pin, setPin] = useState(back?.item);
+  const [filter, setFilter] = useState(back?.filter ?? "");
+  const [focus, setFocus] = useState<Focus>(back?.focus ?? "all");
+  const [order, setOrder] = useState<Order>(back?.order ?? "rank");
   const [checked, setChecked] = useState<SearchRunAccount[]>([]);
   const [compare, setCompare] = useState(false);
   const [resumeError, setResumeError] = useState<string>();
@@ -285,6 +302,7 @@ export function DiscoveryResults({
   const counts = meta?.[audience] ?? localCounts;
   const related = meta?.related.discovered ?? run.accounts.filter((item) => item.related).length;
   const relatedMarkets = brief?.relatedSegments?.map((segment) => segment.label).join(" · ");
+  const relatedReasons = brief?.assumptions.filter((line) => line.startsWith("Related market · "));
   const localRows = filtered.filter((item) => stageMatches(item, current));
   const visible = paged ? (page?.accounts ?? []) : localRows.slice(offset, offset + limit);
   const total = page?.page?.total ?? localRows.length;
@@ -381,6 +399,11 @@ export function DiscoveryResults({
   const all = selectable.length > 0 && selectable.every((id) => checkedIds.includes(id));
   const comparing = compare && selected.length === 2;
   const unchecked = counts.checking;
+  const retrySources =
+    (run.status === "complete" || run.status === "failed") &&
+    coverage?.some(
+      (row) => row.status === "waiting" && row.source !== "US coverage" && row.source !== "Market"
+    );
   const changeList = (name: View) => {
     navigate(0);
     setList(name);
@@ -430,7 +453,13 @@ export function DiscoveryResults({
       runId={run.id}
       running={running}
       tv={tv}
-      onOpenAccount={onOpenAccount}
+      onOpenAccount={(id, runId) => {
+        onRemember?.({ runId, item, view: current, audience, offset: start, filter, focus, order });
+        onOpenAccount(id, runId);
+      }}
+      pinned={pinned && active === item}
+      busy={!!busy}
+      onRefresh={setPin}
     />
   );
   const empty = loading
@@ -577,6 +606,14 @@ export function DiscoveryResults({
             {audience === "related" ? "· Ranked separately" : "· Counted separately"}
           </span>
         </div>
+      )}
+      {audience === "related" && !!relatedReasons?.length && (
+        <details className="discovery-coverage">
+          <summary>Why these markets?</summary>
+          {relatedReasons.map((line) => (
+            <p key={line}>{line.slice("Related market · ".length)}</p>
+          ))}
+        </details>
       )}
       <div className="discovery-toolbar">
         <fieldset aria-label="Prospect lists">
@@ -948,14 +985,14 @@ export function DiscoveryResults({
         </span>
         {!running && (
           <div className="discovery-actions">
-            {onResume && !paused && unchecked > 0 && (
+            {onResume && !paused && (unchecked > 0 || retrySources) && (
               <button
                 type="button"
                 className="button primary"
                 disabled={Boolean(busy)}
-                onClick={() => void onResume().catch((reason) => setResumeError(String(reason)))}
+                onClick={() => void apply(onResume)}
               >
-                Resume checks
+                {unchecked > 0 ? "Resume checks" : "Resume source checks"}
               </button>
             )}
             {run.briefId && !paused && counts.discovered > 0 && (

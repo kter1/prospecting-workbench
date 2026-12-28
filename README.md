@@ -39,7 +39,9 @@ This project takes the opposite position: **the app may only state what it can c
 4. **Choose the next action.** Mark a prospect worth contacting or pass with a reason. Save private notes, prepare a message or call brief and review the destination. Record actual contact manually before scheduling a follow-up. Copying text never records contact.
 5. **Return to Today.** Review new matches, changes and due follow-ups. Recurring searches are optional. You can pause watchlist checks independently. The app must be open for checks to run. Restoring a backup pauses schedules until you opt in again.
 
-See [regional source coverage](docs/overture-evaluation.md) for the Overture sample. The shipping discovery adapters remain free and require no purchased API key.
+**Search at scale.** The shortlist limit controls display. The full pool stays searchable under Discovered, Checked and Qualified. Original and related markets have separate counts. Coverage shows data gaps and bytes read by source. A US pass may download several gigabytes. Pause to keep your place. Closing the app stops all work. Reopening it resumes searches that were still running.
+
+See [regional source coverage](docs/overture-evaluation.md) and the [trial protocol](docs/scale-trial.md). Discovery uses free sources without a purchased key. Companies without a site remain visible. Every qualified match can enter manual outreach review, including matches beyond the shortlist.
 
 ## Results on the previous releases
 

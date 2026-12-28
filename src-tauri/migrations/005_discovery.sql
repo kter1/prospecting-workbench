@@ -23,3 +23,8 @@ CREATE TABLE discovery_locations (
 CREATE INDEX match_phone ON discovery_locations(name_key,phone);
 CREATE INDEX match_place ON discovery_locations(name_key,location);
 CREATE INDEX match_record ON discovery_locations(source_name,external_id);
+
+-- Cover the stage counters without loading evidence JSON or account pages.
+CREATE INDEX run_stage_totals ON search_run_accounts(search_run_id,related,state,result_tier,assessment_ok,evidence_confidence,score);
+CREATE INDEX hidden_accounts ON accounts(id) WHERE trashed_at IS NOT NULL OR status='suppressed';
+CREATE INDEX passed_accounts ON prospect_notes(account_id) WHERE decision='pass';

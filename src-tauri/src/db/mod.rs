@@ -116,13 +116,20 @@ const MIGRATIONS: &[Migration] = &[
     },
 ];
 
+// Reuse compiled statements across the thousands of writes in a batch.
+fn cached_write(c: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<usize> {
+    c.prepare_cached(sql)?.execute(args)
+}
+
 pub fn open(path: &Path) -> AppResult<Connection> {
     let connection = Connection::open(path)?;
+    connection.set_prepared_statement_cache_capacity(48);
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
     // Per-connection settings. These were once set only by the first schema
     // script, which ran on every open; now that it runs once, they are set here.
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "cache_size", -16384)?;
     migrate(&connection)?;
     purge_page_cache(&connection)?;
     Ok(connection)

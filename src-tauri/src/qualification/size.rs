@@ -1,5 +1,5 @@
-//! Only an explicit size range is a gate. "Small" is a preference, since
-//! many small businesses do not publish an employee count.
+//! Explicit ranges require evidence. A preference for small businesses
+//! allows unknown sizes while excluding a verified oversized company.
 use std::sync::LazyLock;
 
 use regex::Regex;

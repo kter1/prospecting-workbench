@@ -6,6 +6,10 @@ pub fn supports(category: &str) -> bool {
 
 pub(super) fn classes(category: &str) -> &'static [&'static str] {
     match category {
+        "research_institute" => &["research_institute"],
+        "university" => &["college_university"],
+        "book_publisher" => &["publisher"],
+        "tv_production" => &["movie_television_studio"],
         "plumber" => &["plumbing"],
         "hvac" => &["hvac_service"],
         "electrician" => &["electrician"],

@@ -22,6 +22,7 @@ use tauri::{
 use uuid::Uuid;
 
 mod upgrade;
+pub(crate) use upgrade::available_space;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ProjectInfo {

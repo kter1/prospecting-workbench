@@ -27,6 +27,11 @@ pub(super) fn split(query: &str) -> (&str, Vec<String>) {
 pub(super) fn mapped(query: &str) -> Vec<&'static catalog::Category> {
     let target = audience_clause(query).unwrap_or(query);
     let mut found = catalog::match_query(target);
+    if target.to_lowercase().contains("federal contractor")
+        || target.to_lowercase().contains("government contractor")
+    {
+        found.retain(|c| c.id != "builder");
+    }
     if found
         .iter()
         .any(|c| c.sector == "trades" && c.id != "builder")
@@ -44,12 +49,32 @@ pub(super) fn reference_targets(query: &str, segments: &mut Vec<TargetSegment>) 
     let target = audience_clause(query).unwrap_or(query);
     let mut extra = Vec::new();
     for clause in SPLIT.split(target) {
-        if !catalog::match_query(clause).is_empty() {
+        if !mapped(clause).is_empty() {
             continue;
         }
         let clause = clause.trim();
         let text = clause.to_lowercase();
-        let (id, label) = if text.contains("literary agen") {
+        let (id, label) = if [
+            "federal contractor",
+            "federal supplier",
+            "government contractor",
+            "federal award recipient",
+        ]
+        .iter()
+        .any(|t| text.contains(t))
+        {
+            ("federal_supplier", "Federal contract recipient")
+        } else if [
+            "public compan",
+            "publicly traded",
+            "reporting compan",
+            "sec filer",
+        ]
+        .iter()
+        .any(|t| text.contains(t))
+        {
+            ("public_company", "Public reporting company")
+        } else if text.contains("literary agen") {
             ("literary_agency", "Literary agency")
         } else if text.contains("book publish") || text.contains("publisher") {
             ("book_publisher", "Book publisher")

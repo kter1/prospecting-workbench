@@ -178,6 +178,34 @@ fn refused_as_private(error: &reqwest::Error) -> bool {
     false
 }
 
+// Serialize requests per host across all projects, including redirects.
+async fn host_slot(url: &Url) -> AppResult<tokio::sync::OwnedMutexGuard<tokio::time::Instant>> {
+    use std::{collections::HashMap, sync::Mutex};
+    use tokio::{sync::Mutex as Gate, time::Instant};
+    type Hosts = HashMap<String, Arc<Gate<Instant>>>;
+    static HOSTS: LazyLock<Mutex<Hosts>> = LazyLock::new(Default::default);
+    let now = Instant::now();
+    let lock = {
+        let mut hosts = HOSTS.lock().unwrap_or_else(|p| p.into_inner());
+        hosts.retain(|_, gate| {
+            Arc::strong_count(gate) > 1 || gate.try_lock().map_or(true, |v| *v > now)
+        });
+        hosts
+            .entry(url.host_str().unwrap_or_default().into())
+            .or_insert_with(|| Arc::new(Gate::new(now)))
+            .clone()
+    };
+    let mut permit = lock.lock_owned().await;
+    if permit.saturating_duration_since(Instant::now()).as_secs() > 2 {
+        return Err(AppError::Message(
+            "This website requested a delay before further checks.".into(),
+        ));
+    }
+    tokio::time::sleep_until(*permit).await;
+    *permit = Instant::now() + std::time::Duration::from_millis(200);
+    Ok(permit)
+}
+
 /// Fetch a public page. `client` must be built with [`PublicOnlyResolver`];
 /// that, not a check made here, is what keeps a hostname from leading to a
 /// private address.
@@ -185,6 +213,7 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
     let mut current = initial;
     for _ in 0..=MAX_REDIRECTS {
         validate_url(&current)?;
+        let mut next = host_slot(&current).await?;
         let mut response = client.get(current.clone()).send().await.map_err(|error| {
             if refused_as_private(&error) {
                 AppError::Message(PrivateAddressError.to_string())
@@ -207,6 +236,19 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
                 .get(header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or("later");
+            let seconds = retry
+                .parse::<u64>()
+                .ok()
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc2822(retry).ok().map(|ts| {
+                        ts.signed_duration_since(chrono::Utc::now())
+                            .num_seconds()
+                            .max(1) as u64
+                    })
+                })
+                .unwrap_or(60);
+            *next = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(seconds.clamp(1, 86400));
             return Err(AppError::Message(format!(
                 "Source rate-limited the request; retry after {retry}."
             )));

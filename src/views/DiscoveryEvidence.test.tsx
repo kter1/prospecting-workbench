@@ -156,6 +156,18 @@ describe("Discovery evidence", () => {
     }
   );
 
+  it("allows an unknown optional headcount with no invented citation", async () => {
+    const { item, show } = fixture();
+    item.matchedFeatures.push({
+      ...feature("company_size", "Unknown size", "", 0),
+      component: "icp",
+      value: "unknown",
+      evidenceIds: []
+    });
+    show();
+    expect(await screen.findByText("Email · office@company.example")).toBeVisible();
+  });
+
   it("distinguishes a qualified candidate outside the shortlist from missing evidence", async () => {
     const { item, detail, show } = fixture();
     item.resultTier = "near_match";

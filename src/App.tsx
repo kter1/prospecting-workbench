@@ -19,6 +19,7 @@ import type {
   SearchRunProgress
 } from "./types";
 import { DiscoverView } from "./views/DiscoverView";
+import type { DiscoveryPosition } from "./views/DiscoveryResults";
 import { ProspectsView } from "./views/ProspectsView";
 import { SalesPlayEditor } from "./views/SalesPlayEditor";
 import { SettingsView } from "./views/SettingsView";
@@ -53,7 +54,9 @@ function App() {
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [activeRun, setActiveRun] = useState<SearchRun>();
+  const lastProgress = useRef({ id: "", at: 0 });
   const [selectedRunId, setSelectedRunId] = useState<string>();
+  const [position, setPosition] = useState<DiscoveryPosition>();
   const [activeDraftJob, setActiveDraftJob] = useState<ResearchJob>();
   const [draftSetup, setDraftSetup] = useState<{
     readiness: DraftReadiness;
@@ -116,6 +119,7 @@ function App() {
     let unlisten: (() => void) | undefined;
     let disposed = false;
     void listen<SearchRunProgress>(`search-run-progress:${projectId}`, ({ payload }) => {
+      lastProgress.current = { id: payload.id, at: Date.now() };
       setActiveRun((current) => {
         if (!current || current.id !== payload.id || current.status !== "running") return current;
         if (current.page || payload.candidateCount > 60) {
@@ -194,12 +198,15 @@ function App() {
       .catch((reason) => setError(String(reason)));
   }, [activeDraftJob, snapshot?.pendingJobs]);
 
-  // Safety net only. The `search-run-progress` event drives the UI; this covers
-  // the case where an emit is dropped (every emit is best-effort in the
-  // backend). It refetches the whole run, so it must stay infrequent.
+  // Read an overview only after a gap in best-effort progress events.
+  // Never queue multiple overview reads behind a slow source import.
   useEffect(() => {
     if (!isDesktopRuntime || activeRun?.status !== "running") return;
+    let pending = false;
     const timer = window.setInterval(() => {
+      const { id, at } = lastProgress.current;
+      if (pending || (id === activeRun.id && Date.now() - at < 10_000)) return;
+      pending = true;
       void api
         .getSearchRun(activeRun.id)
         .then((run) => {
@@ -212,7 +219,10 @@ function App() {
           );
           if (run.status !== "running") void refresh();
         })
-        .catch((reason) => setError(String(reason)));
+        .catch((reason) => setError(String(reason)))
+        .finally(() => {
+          pending = false;
+        });
     }, 10_000);
     return () => window.clearInterval(timer);
   }, [activeRun?.id, activeRun?.status, refresh]);
@@ -635,6 +645,8 @@ function App() {
             requestConfirm={setConfirmRequest}
             activeRun={activeRun}
             returnToId={activeRun && selectedRunId === activeRun.id ? selectedId : undefined}
+            position={position}
+            onRemember={setPosition}
             passes={inbox.passes}
             schedule={inbox.schedules.find((s) => s.briefId === activeRun?.briefId)}
             onSchedule={

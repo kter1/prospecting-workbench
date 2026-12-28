@@ -125,6 +125,33 @@ afterEach(() => {
 });
 
 describe("ProspectsView", () => {
+  it("opens a deep result inside a bounded library page and limits bulk selection to visible rows", async () => {
+    const { update, selected, onLibraryAction } = setup();
+    const accounts = Array.from({ length: 2000 }, (_, index) => ({
+      ...selected.account,
+      id: String(index),
+      name: `Firm ${index}`
+    }));
+    accounts.push(selected.account);
+    update({ accounts });
+    await loaded();
+    expect(button("Select oak")).toBeVisible();
+    expect(screen.getByText("2001–2001 of 2,001")).toBeVisible();
+    fireEvent.click(button("Previous prospects"));
+    expect(button("Select Firm 1999")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Select Firm 0" })).toBeNull();
+    fireEvent.click(button("Select all visible"));
+    fireEvent.click(button("Favorite"));
+    expect(onLibraryAction).toHaveBeenCalledWith(
+      accounts.slice(1975, 2000).map((account) => account.id),
+      "favorite"
+    );
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter prospects" }), {
+      target: { value: "Firm 1450" }
+    });
+    expect(button("Select Firm 1450")).toBeVisible();
+  });
+
   it("explains how to begin when there are no prospects", () => {
     render(
       <ProspectsView

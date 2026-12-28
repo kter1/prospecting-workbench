@@ -281,11 +281,38 @@ describe("DiscoverView", () => {
     expect(onSchedule).toHaveBeenLastCalledWith(168, true);
   });
 
+  it.each(["complete", "failed"] as const)(
+    "resumes a waiting source with no unfinished companies after a %s run",
+    async (status) => {
+      const onResume = vi.fn(async () => {});
+      const source = {
+        source: "OpenStreetMap",
+        area: "Denver",
+        status: "waiting",
+        records: 0,
+        detail: "Timed out",
+        bytes: 0
+      };
+      const { user, update } = setup({ onResume, activeRun: run({ status, coverage: [source] }) });
+      expect(onResume).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Resume source checks" }));
+      expect(onResume).toHaveBeenCalledOnce();
+      update({ activeRun: run({ status, coverage: [{ ...source, source: "US coverage" }] }) });
+      expect(screen.queryByRole("button", { name: "Resume source checks" })).toBeNull();
+    }
+  );
+
   it("submits seeds only with the reviewed size range and the approved plan", async () => {
     const onImportForSearch = vi.fn(async () => {});
-    const { user } = setup({ onImportForSearch });
+    const { user, onInterpret } = setup({ onImportForSearch });
     await user.click(screen.getByRole("button", { name: "AI receptionist for trades" }));
     await user.click(screen.getByRole("button", { name: "Build search plan" }));
+    expect(onInterpret).toHaveBeenCalledWith(
+      "I sell an AI receptionist to small businesses like plumbing and HVAC companies",
+      "United States",
+      10,
+      undefined
+    );
     const size = screen.getByRole("textbox", { name: /Required employee count/ });
     const start = screen.getByRole("button", { name: "Approve plan and check websites" });
     fireEvent.change(screen.getByRole("textbox", { name: "Company websites for this plan" }), {
@@ -549,5 +576,217 @@ describe("Shortlist review", () => {
       expect.objectContaining({ query: QUERY, approved: true, geography: "Texas" }),
       undefined
     );
+  });
+});
+
+describe("Paged discovery", () => {
+  const original = {
+    discovered: 10000,
+    checked: 720,
+    qualified: 50,
+    shortlist: 10,
+    checking: 9280,
+    watchlist: 650,
+    excluded: 60,
+    failed: 2
+  };
+  const related = {
+    discovered: 260,
+    checked: 22,
+    qualified: 3,
+    shortlist: 1,
+    checking: 238,
+    watchlist: 18,
+    excluded: 3,
+    failed: 0
+  };
+  const page = { total: 10, offset: 0, limit: 25, original, related };
+  const activeRun = run({
+    candidateCount: 10000,
+    researchedCount: 720,
+    strongCount: 10,
+    page,
+    coverage: [
+      {
+        source: "Public directory",
+        area: "Denver",
+        status: "waiting",
+        records: 300,
+        detail: "Retry soon",
+        bytes: 1000
+      },
+      {
+        source: "US coverage",
+        area: "Colorado",
+        status: "pending",
+        records: 0,
+        detail: "No coverage yet",
+        bytes: 0
+      }
+    ]
+  });
+  beforeEach(() => {
+    vi.spyOn(api, "getProspectPackage").mockImplementation(async (id) => pkg(id));
+    vi.spyOn(api, "getSearchPage").mockImplementation(async (_, q) => {
+      const counts = page[q.audience];
+      const total = q.filter ? 1 : q.view === "all" ? counts.discovered : counts[q.view];
+      return {
+        ...activeRun,
+        page: { ...page, total, offset: q.offset },
+        accounts: Array.from(
+          { length: Math.max(0, Math.min(q.limit, total - q.offset)) },
+          (_, i) => {
+            const rank = q.filter ? 9999 : q.offset + i + 1;
+            const item = withClaim(`${q.audience === "related" ? "Electrician" : "Shop"} ${rank}`);
+            item.rank = rank;
+            if (rank > counts.shortlist) item.resultTier = "near_match";
+            return item;
+          }
+        )
+      };
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("opens the shortlist first and lets the seller review and save number 11", async () => {
+    const save = vi.fn();
+    const onRemember = vi.fn();
+    const { user, onOpenAccount, update } = setup({ activeRun, onLibraryAction: save, onRemember });
+    await screen.findByRole("article", { name: "Shop 1" });
+    expect(screen.getByRole("button", { name: "Shortlist 10" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    expect(screen.queryByRole("button", { name: /^Shop 11 ·/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Qualified 50" }));
+    await user.click(await screen.findByRole("button", { name: /^Shop 11 ·/ }));
+    expect(await screen.findByText("cited line for Shop 11")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Save prospect" }));
+    expect(save).toHaveBeenCalledWith(["Shop 11"], "save");
+    await user.click(screen.getByRole("button", { name: "Open prospect" }));
+    expect(onOpenAccount).toHaveBeenCalledWith("Shop 11", "run-1");
+    const position = onRemember.mock.calls[0][0];
+    expect(position).toMatchObject({ view: "Qualified", runId: "run-1", audience: "original" });
+    update({ activeRun: undefined });
+    update({ activeRun, returnToId: "Shop 11", position });
+    expect(await screen.findByText("11 of 50 · Qualified")).toBeVisible();
+    expect(screen.getByRole("article", { name: "Shop 11" })).toBeVisible();
+  });
+
+  it("does not restart a slow page read on overview progress", async () => {
+    let finish!: (value: SearchRun) => void;
+    vi.mocked(api.getSearchPage).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    const running = { ...activeRun, status: "running" as const };
+    const { update } = setup({ activeRun: running });
+    update({ activeRun: { ...running, page: { ...page }, progressCompleted: 4 } });
+    expect(api.getSearchPage).toHaveBeenCalledOnce();
+    await act(async () => {
+      finish({ ...running, accounts: [withClaim("Original request")] });
+    });
+    expect(screen.getByRole("article", { name: "Original request" })).toBeVisible();
+  });
+
+  it("discards an original-market response after the seller switches audiences", async () => {
+    let finish!: (value: SearchRun) => void;
+    vi.mocked(api.getSearchPage).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    const { user } = setup({ activeRun });
+    await user.click(screen.getByRole("button", { name: "Related markets · 260" }));
+    await screen.findByRole("article", { name: "Electrician 1" });
+    await act(async () => {
+      finish({ ...activeRun, accounts: [withClaim("Shop 1")] });
+    });
+    expect(screen.queryByRole("article", { name: "Shop 1" })).toBeNull();
+    expect(screen.getByRole("article", { name: "Electrician 1" })).toBeVisible();
+  });
+
+  it("opens a zero-count Qualified view and displays the empty state", async () => {
+    const { user } = setup({ activeRun });
+    await screen.findByRole("article", { name: "Shop 1" });
+    vi.mocked(api.getSearchPage).mockResolvedValueOnce({
+      ...activeRun,
+      page: { ...page, total: 0, original: { ...original, qualified: 0, shortlist: 0 } },
+      accounts: []
+    });
+    await user.click(screen.getByRole("button", { name: "Qualified 50" }));
+    expect(await screen.findByRole("button", { name: "Qualified 0" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    expect(screen.getByRole("region", { name: "Qualified" })).toBeVisible();
+    expect(screen.queryByRole("article", { name: "Shop 1" })).toBeNull();
+  });
+
+  it("compares across pages, then filters the whole pool without loading thousands of rows", async () => {
+    const { user } = setup({ activeRun });
+    await user.click(screen.getByRole("button", { name: "Qualified 50" }));
+    await user.click(await screen.findByRole("checkbox", { name: "Select Shop 11" }));
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    await user.click(await screen.findByRole("checkbox", { name: "Select Shop 26" }));
+    await user.click(screen.getByRole("button", { name: "Compare two" }));
+    expect(screen.getByRole("article", { name: "Shop 11" })).toBeVisible();
+    expect(screen.getByRole("article", { name: "Shop 26" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    await user.click(screen.getByRole("button", { name: "Discovered 10,000" }));
+    expect(await screen.findByRole("checkbox", { name: "Select Shop 25" })).toBeVisible();
+    expect(screen.queryByRole("checkbox", { name: "Select Shop 26" })).toBeNull();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Shop 9999" } });
+    expect(await screen.findByRole("article", { name: "Shop 9999" })).toBeVisible();
+    expect(api.getSearchPage).toHaveBeenLastCalledWith(
+      "run-1",
+      expect.objectContaining({ filter: "Shop 9999", view: "all", limit: 25, offset: 0 })
+    );
+  });
+
+  it("separates related totals and leaves pending US coverage gaps out of import state", async () => {
+    const { user } = setup({ activeRun });
+    await screen.findByRole("article", { name: "Shop 1" });
+    expect(screen.getByRole("region", { name: "Search results" })).toHaveAttribute(
+      "data-importing",
+      "false"
+    );
+    await user.click(screen.getByText(/Source coverage/));
+    expect(screen.getByText(/Retry soon/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Related markets · 260" }));
+    expect(await screen.findByRole("article", { name: "Electrician 1" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Qualified 3" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Original markets" }));
+    await user.click(screen.getByRole("button", { name: "Checked 720" }));
+    expect(await screen.findByRole("article", { name: "Shop 1" })).toBeVisible();
+    expect(api.getSearchPage).toHaveBeenLastCalledWith(
+      "run-1",
+      expect.objectContaining({ audience: "original", view: "checked" })
+    );
+  });
+
+  it("pins the selected company through a rerank and waits for explicit resume", async () => {
+    const onPause = vi.fn(async () => {});
+    const onResume = vi.fn(async () => {});
+    const { user, update } = setup({
+      activeRun: { ...activeRun, status: "running" },
+      onPause,
+      onResume
+    });
+    await user.click(await screen.findByRole("button", { name: /^Shop 3 ·/ }));
+    await user.click(screen.getByRole("button", { name: "Pause search" }));
+    expect(onPause).toHaveBeenCalledOnce();
+    const paused = { ...activeRun, status: "paused" as const, accounts: [withClaim("Other")] };
+    vi.mocked(api.getSearchPage).mockResolvedValueOnce(paused);
+    update({ activeRun: paused });
+    await screen.findByText("Other");
+    expect(screen.getByRole("article", { name: "Shop 3" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Return to list" })).toBeVisible();
+    expect(onResume).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Resume search" }));
+    expect(onResume).toHaveBeenCalledOnce();
   });
 });

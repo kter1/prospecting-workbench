@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { api, isDesktopRuntime } from "../api";
 import { outsideShortlist } from "../lib/discovery";
 import { openExternal } from "../lib/external";
@@ -107,13 +107,19 @@ export function DiscoveryEvidence({
   runId,
   running,
   tv,
-  onOpenAccount
+  onOpenAccount,
+  pinned = false,
+  busy = false,
+  onRefresh
 }: {
   item: SearchRunAccount;
   runId: string;
   running: boolean;
   tv: boolean;
   onOpenAccount: (accountId: string, runId: string) => void;
+  pinned?: boolean;
+  busy?: boolean;
+  onRefresh?: (item: SearchRunAccount) => void;
 }) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [error, setError] = useState<string>();
@@ -122,22 +128,46 @@ export function DiscoveryEvidence({
   const { account } = item;
   const url = safePublicWebsite(account.websiteUrl);
   const pending = checking(item);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reload on each explicit retry
+  // A pinned company can leave the visible page as rankings change. Keep
+  // the reader and bookmark action in sync with its own current evidence.
+  const syncPin = useEffectEvent((data: ProspectPackage) => {
+    const context = data.discoveryContext;
+    if (!pinned || !context) return;
+    onRefresh?.({
+      ...item,
+      ...context,
+      account: data.account,
+      score: context.assessment?.total ?? item.score
+    });
+  });
+  const follow = pinned && running;
+  const updating = pinned && busy;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload on explicit retry and on entering or leaving the visible page.
   useEffect(() => {
     let active = true;
+    let timer: number;
     setSnapshot(undefined);
     setError(undefined);
-    readEvidence(account.id, runId)
-      .then((result) => {
-        if (active) setSnapshot(result);
-      })
-      .catch((reason) => {
-        if (active) setError(String(reason));
-      });
+    async function read() {
+      try {
+        const result = await readEvidence(account.id, runId);
+        if (!active) return;
+        syncPin(result.data);
+        setSnapshot(result);
+        setError(undefined);
+      } catch (reason) {
+        if (!active) return;
+        setSnapshot(undefined);
+        setError(String(reason));
+      }
+      if (follow && active) timer = window.setTimeout(read, 5000);
+    }
+    if (!updating) void read();
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
-  }, [account.id, runId, attempt]);
+  }, [account.id, runId, attempt, follow, pinned, updating]);
 
   const { data, detail } = snapshot ?? {};
   const eligibility = data && outreachState(data, detail);
@@ -155,7 +185,8 @@ export function DiscoveryEvidence({
     Boolean(data) &&
     item.matchedFeatures.some(
       (feature) =>
-        needsCitation(feature) && (!feature.evidenceIds.length || feature.evidenceIds.some((id) => !evidence.has(id)))
+        needsCitation(feature) &&
+        (!feature.evidenceIds.length || feature.evidenceIds.some((id) => !evidence.has(id)))
     );
   const trashed = account.trashedAt || data?.account.trashedAt;
   const suppressed =
@@ -343,7 +374,9 @@ export function DiscoveryEvidence({
       <details className="discovery-more">
         <summary>Discovery source · {item.discoverySource}</summary>
         <p>{item.discoveryReason}</p>
-        {item.matchedFeatures.some(feature=>!needsCitation(feature)) && <p>Headcount unknown. Company size was optional.</p>}
+        {item.matchedFeatures.some((feature) => !needsCitation(feature)) && (
+          <p>Headcount unknown. Company size was optional.</p>
+        )}
         {item.evidenceConfidence !== "unknown" && (
           <small>Evidence confidence · {item.evidenceConfidence}</small>
         )}

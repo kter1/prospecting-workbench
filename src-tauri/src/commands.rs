@@ -40,8 +40,22 @@ fn search_slot(id: &str) -> Arc<SearchSlot> {
 use tauri::AppHandle;
 use tauri::Emitter;
 
+// Approval freezes the plan and releases the local model for drafting.
+fn suggestions(project: &str) -> Arc<tokio::sync::Notify> {
+    static REQUESTS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Notify>>>> =
+        LazyLock::new(Default::default);
+    let mut requests = REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
+    requests.retain(|_, req| req.strong_count() > 0);
+    if let Some(req) = requests.get(project).and_then(Weak::upgrade) {
+        return req;
+    }
+    let req = Arc::new(tokio::sync::Notify::new());
+    requests.insert(project.to_owned(), Arc::downgrade(&req));
+    req
+}
+
 #[tauri::command]
-pub(crate) fn bootstrap_app(state: Project) -> AppResult<DashboardSnapshot> {
+pub(crate) async fn bootstrap_app(state: Project) -> AppResult<DashboardSnapshot> {
     let connection = state.connection()?;
     // Freshness is a pure function of `retrieved_at`, so it is derived in the
     // read query rather than persisted. This used to rewrite the entire
@@ -166,9 +180,14 @@ pub(crate) async fn suggest_signal_rules(
     let mut existing = existing;
     existing.truncate(10);
     signals::sanitize_rules(&mut existing);
-    match local_model::propose_signal_rules(&state.local_client, &query, &segment_labels, &existing)
-        .await
-    {
+    let request = suggestions(&state.project_id);
+    request.notify_waiters();
+    let result = tokio::select! {
+        biased;
+        _=request.notified()=>return Ok(SignalSuggestions{rules:vec![],message:"Using the approved rules.".into()}),
+        result=local_model::propose_signal_rules(&state.local_client,&query,&segment_labels,&existing)=>result,
+    };
+    match result {
         Ok((rules, message)) => Ok(SignalSuggestions { rules, message }),
         // A suggestion failure never blocks a search; the plan already has rules.
         Err(error) => Ok(SignalSuggestions {
@@ -212,6 +231,7 @@ pub(crate) async fn start_search_run(
         }
         run
     };
+    suggestions(&state.project_id).notify_waiters();
     launch_search(app, state.inner().clone(), run.id.clone());
     Ok(run)
 }
@@ -276,6 +296,7 @@ pub(crate) fn import_for_search(
     seeds: Vec<AccountSeed>,
 ) -> AppResult<SearchRun> {
     let run = seed_search(&mut *state.connection()?, brief, seeds)?;
+    suggestions(&state.project_id).notify_waiters();
     launch_search(app, state.inner().clone(), run.id.clone());
     Ok(run)
 }
@@ -286,17 +307,17 @@ pub(crate) fn get_search_brief(state: Project, brief_id: String) -> AppResult<Se
 }
 
 #[tauri::command]
-pub(crate) fn list_search_runs(state: Project) -> AppResult<Vec<SearchRunSummary>> {
+pub(crate) async fn list_search_runs(state: Project) -> AppResult<Vec<SearchRunSummary>> {
     db::list_search_runs(&*state.connection()?)
 }
 
 #[tauri::command]
-pub(crate) fn get_search_run(state: Project, run_id: String) -> AppResult<SearchRun> {
+pub(crate) async fn get_search_run(state: Project, run_id: String) -> AppResult<SearchRun> {
     scale::overview(&*state.connection()?, &run_id)
 }
 
 #[tauri::command]
-pub(crate) fn get_search_page(
+pub(crate) async fn get_search_page(
     state: Project,
     run_id: String,
     request: SearchPageRequest,
@@ -308,7 +329,7 @@ pub(crate) fn get_search_page(
 }
 
 #[tauri::command]
-pub(crate) fn pause_search(state: Project, run_id: String) -> AppResult<SearchRun> {
+pub(crate) async fn pause_search(state: Project, run_id: String) -> AppResult<SearchRun> {
     let c = state.connection()?;
     if c.execute("UPDATE search_runs SET status='paused',progress_stage='Paused' WHERE id=?1 AND status='running'",[&run_id])?>0 {
         search_slot(&run_id).interrupt.notify_waiters();
@@ -317,7 +338,7 @@ pub(crate) fn pause_search(state: Project, run_id: String) -> AppResult<SearchRu
 }
 
 #[tauri::command]
-pub(crate) fn cancel_search_run(state: Project, run_id: String) -> AppResult<SearchRun> {
+pub(crate) async fn cancel_search_run(state: Project, run_id: String) -> AppResult<SearchRun> {
     let c = state.connection()?;
     let mut run = db::cancel_search_run(&c, &run_id)?;
     search_slot(&run_id).interrupt.notify_waiters();
@@ -331,7 +352,7 @@ pub(crate) fn import_accounts(state: Project, seeds: Vec<AccountSeed>) -> AppRes
 }
 
 #[tauri::command]
-pub(crate) fn list_accounts(state: Project) -> AppResult<Vec<Account>> {
+pub(crate) async fn list_accounts(state: Project) -> AppResult<Vec<Account>> {
     db::list_accounts(&*state.connection()?)
 }
 
@@ -534,6 +555,7 @@ pub(crate) async fn start_draft_generation(
     state: Project,
     request: DraftGenerationRequest,
 ) -> AppResult<ResearchJob> {
+    suggestions(&state.project_id).notify_waiters();
     let readiness = draft_readiness_for(
         state.inner(),
         &request.account_id,
@@ -654,7 +676,7 @@ pub(crate) fn set_searxng_url(state: Project, url: String) -> AppResult<String> 
 }
 
 #[tauri::command]
-pub(crate) fn export_data(state: Project) -> AppResult<String> {
+pub(crate) async fn export_data(state: Project) -> AppResult<String> {
     let export_dir = state
         .app_data_dir
         .parent()
@@ -723,7 +745,7 @@ pub(crate) async fn export_diagnostics(state: Project) -> AppResult<String> {
 }
 
 #[tauri::command]
-pub(crate) fn restore_backup_path(state: Project, path: String) -> AppResult<()> {
+pub(crate) async fn restore_backup_path(state: Project, path: String) -> AppResult<()> {
     let path = std::path::Path::new(path.trim());
     if !path.is_absolute()
         || !path.is_file()

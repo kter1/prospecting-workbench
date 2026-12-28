@@ -1,0 +1,286 @@
+use super::*;
+
+async fn brief(prompt: &str) -> SearchBrief {
+    let mut b = local_model::interpret_search_brief(prompt, None, "United States", 10, None)
+        .await
+        .unwrap();
+    b.approved = true;
+    b
+}
+#[tokio::test]
+async fn original_audience_is_independent_of_related_markets() {
+    let b = brief("I sell an AI receptionist to small businesses like plumbing and HVAC companies")
+        .await;
+    let mut ids = b.segments.iter().map(|s| s.id.as_str()).collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, ["hvac", "plumber"]);
+    assert!(!b.related_segments.is_empty());
+    assert!(b
+        .related_segments
+        .iter()
+        .all(|s| !ids.contains(&s.id.as_str())));
+    let tasks = sources::plan(&b);
+    assert_eq!(tasks.iter().filter(|t| t.source == "overture").count(), 1);
+    assert!(!tasks.iter().any(|t| t.source == "usaspending"));
+    let b =
+        brief("I sell an AI receptionist to plumbers only, excluding HVAC and electricians").await;
+    assert!(b.related_segments.is_empty());
+    assert_eq!(b.segments.len(), 1);
+    assert_eq!(b.segments[0].id, "plumber");
+    assert!(b.exclusions.iter().any(|s| s == "HVAC"));
+    let b = brief("I sell an AI receptionist to opera companies only").await;
+    assert!(b.segments.iter().all(|s| s.discovery_category.is_none()));
+    assert!(b.related_segments.is_empty());
+}
+#[tokio::test]
+async fn mixed_and_non_storefront_searches_have_distinct_sources() {
+    let b =
+        brief("I sell payroll software to restaurants, book publishers and literary agencies only")
+            .await;
+    assert!(b.related_segments.is_empty());
+    assert_eq!(
+        b.segments.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["restaurant", "book_publisher", "literary_agency"]
+    );
+    let tasks = sources::plan(&b);
+    assert_eq!(tasks.iter().filter(|t| t.source == "wikidata").count(), 2);
+    assert!(tasks.iter().any(|t| t.source == "overture"));
+    let research = brief("We sell equipment to research institutes").await;
+    assert!(sources::plan(&research).iter().any(|t| t.source == "ror"));
+    let broad = brief(
+        "I sell scheduling to plumbers, electricians, roofers, dentists, restaurants and bakeries",
+    )
+    .await;
+    assert!(broad.segments.len() >= 6);
+}
+#[tokio::test]
+async fn interruption_reclaims_only_unfinished_checks_and_keeps_coverage() {
+    let b = brief("I sell an AI receptionist to plumbers").await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = db::open(&dir.path().join("queue.sqlite3")).unwrap();
+    let run = db::create_search_run(&c, &b).unwrap();
+    let id = &run.id;
+    let mut tasks = initialize(&c, id, &b, None).unwrap();
+    tasks[0].cursor = Some("test-checkpoint".into());
+    let candidate = DiscoveryResult {
+        source: "Overture Places".into(),
+        source_url: "https://example.org/1".into(),
+        company_name: "A Plumbing".into(),
+        domain: None,
+        website_url: None,
+        business_phone: None,
+        identity_confidence: None,
+        reason: "Plumber".into(),
+        location: Some("Durango, Colorado, United States".into()),
+        external_id: Some("one".into()),
+        source_external_id: Some("one".into()),
+    };
+    let ids = db::import_discovery_batch(&mut c, id, &[(candidate, false)], |tx| {
+        save(
+            tx,
+            id,
+            &Ledger {
+                tasks: tasks.clone(),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(claim(&c, id, false).unwrap(), Some(ids[0].clone()));
+    c.execute("UPDATE search_runs SET status='paused' WHERE id=?1", [id])
+        .unwrap();
+    assert!(db::running_search_run_ids(&c).unwrap().is_empty());
+    assert!(db::search_run_is_cancelled(&c, id).unwrap());
+    drop(c);
+    let c = db::open(&dir.path().join("queue.sqlite3")).unwrap();
+    assert!(db::running_search_run_ids(&c).unwrap().is_empty());
+    c.execute("UPDATE search_runs SET status='running' WHERE id=?1", [id])
+        .unwrap();
+    let next = initialize(&c, id, &b, None).unwrap();
+    assert_eq!(next[0].cursor, tasks[0].cursor);
+    assert_eq!(claim(&c, id, false).unwrap(), Some(ids[0].clone()));
+    assert!(claim(&c, id, false).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn specialized_sources_are_routed_only_for_supported_requests() {
+    for (prompt, expected) in [
+        ("I sell payroll to federal contractors", "usaspending"),
+        (
+            "I sell accounting software to publicly traded companies",
+            "sec",
+        ),
+        ("I sell email services to nonprofits", "irs"),
+    ] {
+        let b = brief(prompt).await;
+        assert!(
+            sources::plan(&b).iter().any(|t| t.source == expected),
+            "{prompt}"
+        );
+    }
+    let b = brief("I sell an AI receptionist to HVAC contractors").await;
+    assert!(sources::plan(&b)
+        .iter()
+        .all(|t| t.source != "usaspending" && t.source != "sec"));
+    assert!(b.segments.iter().all(|s| s.id != "builder"));
+}
+#[tokio::test]
+async fn same_policy_is_reviewable_at_eleven_and_nine_until_withdrawn() {
+    use crate::{research, safety, workflow};
+    use std::sync::{Arc, Mutex};
+    struct Sites;
+    #[async_trait::async_trait]
+    impl research::Fetcher for Sites {
+        async fn fetch(&self, url: url::Url) -> AppResult<safety::FetchResult> {
+            if url.path() != "/" {
+                return Err(AppError::Message(
+                    "Source returned HTTP 404 Not Found.".into(),
+                ));
+            }
+            Ok(safety::FetchResult {
+                title: "Home".into(),
+                text: format!(
+                    "We are a production company. We accept open TV queries at queries@{}.",
+                    url.host_str().unwrap()
+                ),
+                final_url: url,
+                links: vec![],
+                etag: None,
+                modified_at: None,
+                cached_at: None,
+                tv_form: None,
+                technologies: vec![],
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let b = brief("Find TV production companies open to unsolicited queries for television shows")
+        .await;
+    let state = AppState {
+        database: Arc::new(Mutex::new(
+            db::open(&dir.path().join("policies.sqlite3")).unwrap(),
+        )),
+        project_id: "default".into(),
+        client: crate::build_client().unwrap(),
+        local_client: crate::build_local_client().unwrap(),
+        app_data_dir: dir.path().to_path_buf(),
+        robots: Arc::default(),
+        fetcher: Arc::new(Sites),
+    };
+    let id = db::create_search_run(&state.connection().unwrap(), &b)
+        .unwrap()
+        .id;
+    let rows = (0..11)
+        .map(|n| {
+            let mut record = producer_sites::candidates(&b)[0].clone();
+            record.company_name = format!("Producer {n}");
+            record.domain = Some(format!("producer{n}.example"));
+            record.source_url = format!("https://producer{n}.example/");
+            record.website_url = Some(record.source_url.clone());
+            (record, false)
+        })
+        .collect::<Vec<_>>();
+    db::import_discovery_batch(&mut state.connection().unwrap(), &id, &rows, |_| Ok(())).unwrap();
+    let sink: ProgressSink = Arc::new(|_| {});
+    execute_search_run(&state, &sink, &id).await.unwrap();
+    let c = state.connection().unwrap();
+    let page = db::get_search_page(
+        &c,
+        &id,
+        &SearchPageRequest {
+            audience: "original".into(),
+            view: "qualified".into(),
+            order: "rank".into(),
+            focus: "all".into(),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page.accounts.len(), 11);
+    let key = &page.accounts[10].account.id;
+    assert_ne!(page.accounts[10].result_tier, "strong");
+    let check = || {
+        workflow::check_route(
+            &c,
+            &db::get_package_for_run(&c, key, Some(&id)).unwrap(),
+            Some(&id),
+        )
+    };
+    check().unwrap();
+    for row in &page.accounts[..2] {
+        db::set_suppression(&c, &row.account.id, true).unwrap();
+    }
+    db::finalize_search_ranking(&c, &id, 70, 4, 10).unwrap();
+    assert_eq!(db::get_search_row(&c, &id, key).unwrap().rank, Some(9));
+    check().unwrap();
+    c.execute(
+        "UPDATE evidence SET retrieved_at='2020-01-01T00:00:00Z' WHERE account_id=?1",
+        [key],
+    )
+    .unwrap();
+    assert!(check().is_err());
+}
+
+#[tokio::test]
+#[ignore = "Public read-only first-page comparisons. Uses no local model or imported organizations."]
+async fn live_non_storefront_samples() {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let client = crate::build_client().unwrap();
+    let state = AppState {
+        database: Arc::new(Mutex::new(
+            db::open(&dir.path().join("comparisons.sqlite3")).unwrap(),
+        )),
+        project_id: "default".into(),
+        client: client.clone(),
+        local_client: crate::build_local_client().unwrap(),
+        app_data_dir: dir.path().to_path_buf(),
+        robots: Arc::default(),
+        fetcher: Arc::new(crate::research::PublicFetcher { client }),
+    };
+    for query in [
+        "I sell circulation software to book publishers and literary agencies only",
+        "We sell equipment to research institutes",
+        "Find TV production companies open to unsolicited queries for television shows",
+    ] {
+        let b = brief(query).await;
+        let id = db::create_search_run(&state.connection().unwrap(), &b)
+            .unwrap()
+            .id;
+        for task in sources::plan(&b)
+            .iter()
+            .filter(|t| matches!(t.source.as_str(), "wikidata" | "ror"))
+        {
+            match sources::fetch(&state, &id, &b, task).await {
+                Ok(page) => {
+                    let n = page.rows.len();
+                    let sites = page
+                        .rows
+                        .iter()
+                        .filter(|(_, r)| r.website_url.is_some())
+                        .count();
+                    println!(
+                        "{} {} rows, {} sites, more={}, warnings={:?}",
+                        task.summary.source,
+                        n,
+                        sites,
+                        page.next_cursor.is_some(),
+                        page.warnings
+                    );
+                    assert!(page.rows.iter().all(|(_, r)| r.source_external_id.is_some()
+                        && r.location
+                            .as_deref()
+                            .is_some_and(|x| x.contains("United States"))));
+                }
+                Err(error) => println!(
+                    "{} unavailable: {}",
+                    task.summary.source,
+                    error.to_string().chars().take(96).collect::<String>()
+                ),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        db::finish_search_run(&state.connection().unwrap(), &id, "complete", None).unwrap();
+    }
+}

@@ -26,7 +26,7 @@ pub fn capture(c: &Connection, run: &str) -> AppResult<()> {
         [started],
         |r| r.get::<_, i64>(0),
     )?;
-    let mut rows=c.prepare("SELECT account_id FROM search_run_accounts WHERE search_run_id=?1 AND result_tier='strong' ORDER BY rank")?;
+    let mut rows=c.prepare("SELECT account_id FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND state='qualified' AND assessment_ok=1 AND evidence_confidence IN ('medium','high') AND result_tier<>'excluded' ORDER BY COALESCE(rank,9999), updated_at,account_id LIMIT 3")?;
     for id in rows.query_map([run], |r| r.get::<_, String>(0))? {
         let id = id?;
         if !first.iter().any(|entry| entry["id"] == id) {
@@ -39,7 +39,7 @@ pub fn capture(c: &Connection, run: &str) -> AppResult<()> {
     record["firstThree"] = Value::Array(first);
     if record["firstCandidateSeconds"].is_null()
         && c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM search_run_accounts WHERE search_run_id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM search_run_accounts WHERE search_run_id=?1 AND related=0)",
             [run],
             |row| row.get::<_, bool>(0),
         )?
@@ -59,7 +59,7 @@ pub fn mark_worth(c: &Connection, run: &str, id: &str) -> AppResult<()> {
         WHERE id=?1 AND json_extract(source_versions_json,'$.worthAt') IS NULL
         AND (julianday(?3)-julianday(started_at))*86400 BETWEEN 0 AND 300
         AND EXISTS(SELECT 1 FROM json_each(source_versions_json,'$.firstThree') WHERE json_extract(value,'$.id')=?2)
-        AND EXISTS(SELECT 1 FROM search_run_accounts WHERE search_run_id=?1 AND account_id=?2 AND result_tier='strong')",params![run,id,db::now()])?;
+        AND EXISTS(SELECT 1 FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND account_id=?2 AND state='qualified' AND assessment_ok=1)",params![run,id,db::now()])?;
     Ok(())
 }
 

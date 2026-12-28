@@ -1644,6 +1644,10 @@ mod rescore_tests {
         .await
         .unwrap();
         brief.approved = true;
+        // Isolate the policy fallback by disabling the live bulk source.
+        brief
+            .discovery_lanes
+            .retain(|lane| lane.source != "overture");
         let rows = producer_sites::candidates(&brief);
         let first = &rows[0];
         // All responses are fictional. Only one site supplies both producer

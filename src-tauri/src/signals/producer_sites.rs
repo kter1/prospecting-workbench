@@ -159,7 +159,7 @@ mod tests {
             .filter(|lane| lane.mode == "automatic")
             .map(|lane| lane.source.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(lanes, [SOURCE, "wikidata"]);
+        assert_eq!(lanes, ["overture", SOURCE, "wikidata"]);
         let rows = candidates(&brief);
         assert!(!rows.is_empty() && rows.len() <= LIMIT);
         let mut domains = std::collections::HashSet::new();

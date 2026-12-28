@@ -8,7 +8,11 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::Semaphore;
+mod federal;
+mod irs;
 mod sources;
+#[cfg(test)]
+mod tests;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
@@ -233,7 +237,7 @@ async fn produce(
             }
             let mut l = load(&c, id)?
                 .ok_or_else(|| AppError::Message("Missing search checkpoint".into()))?;
-            let rows = page
+            let mut rows = page
                 .rows
                 .into_iter()
                 .filter_map(|(key, r)| {
@@ -251,6 +255,7 @@ async fn produce(
                     Some((r, !original))
                 })
                 .collect::<Vec<_>>();
+            rows.sort_by_key(|(r, _)| (r.website_url.is_none(), r.business_phone.is_none()));
             task.summary.bytes += page.bytes;
             task.summary.area = page.area;
             task.summary.records += rows.len() as i64;
@@ -280,7 +285,7 @@ async fn produce(
         let delay = if !bulk {
             700
         } else if pending > 5000 {
-            1200
+            (pending as u64).min(60000)
         } else if pending > 1000 {
             250
         } else {

@@ -75,12 +75,18 @@ export function ProspectsView({
   const ready = Boolean(isDesktopRuntime && detail && !eligibility?.blocked);
   const [filter, setFilter] = useState<"saved" | "favorites" | "all" | "trash">("saved");
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [query, setQuery] = useState("");
+  const [manualPage, setManualPage] = useState<number>();
+  function showPage(index?: number) {
+    setManualPage(index);
+    setChecked(new Set());
+  }
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-run when the selected account or its library state changes, not on every reload
   useEffect(() => {
     if (selected?.account.trashedAt) setFilter("trash");
     else if (selected && !selected.account.savedAt) setFilter("all");
   }, [selected?.account.id, selected?.account.savedAt, selected?.account.trashedAt]);
-  const visible = library.filter((account) =>
+  const filtered = library.filter((account) =>
     filter === "trash"
       ? Boolean(account.trashedAt)
       : !account.trashedAt &&
@@ -88,6 +94,23 @@ export function ProspectsView({
           ? filter === "all" || Boolean(account.favoritedAt)
           : Boolean(account.savedAt))
   );
+  // Don't mount the entire project when opening one prospect from a large run.
+  // Follow that company until the seller explicitly changes pages.
+  const pageSize = 25;
+  const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const matches = terms.length
+    ? filtered.filter((account) => {
+        const text = [account.name, account.domain, account.websiteUrl, account.location]
+          .join(" ")
+          .toLowerCase();
+        return terms.every((word) => text.includes(word));
+      })
+    : filtered;
+  const selectedIndex = matches.findIndex((account) => account.id === selectedId);
+  const lastPage = Math.ceil(matches.length / pageSize) - 1;
+  const page = Math.max(0, Math.min(lastPage, manualPage ?? Math.floor(selectedIndex / pageSize)));
+  const start = page * pageSize;
+  const visible = matches.slice(start, start + pageSize);
   const visibleIds = visible.map((account) => account.id);
   const selectedIds = visibleIds.filter((id) => checked.has(id));
   const apply = (action: LibraryAction) => {
@@ -111,7 +134,8 @@ export function ProspectsView({
               className={filter === value ? "active" : ""}
               onClick={() => {
                 setFilter(value);
-                setChecked(new Set());
+                setQuery("");
+                showPage();
               }}
               key={value}
             >
@@ -119,6 +143,42 @@ export function ProspectsView({
             </button>
           ))}
         </div>
+        {(filtered.length > pageSize || !!query) && (
+          <input
+            className="library-search"
+            type="search"
+            aria-label="Filter prospects"
+            placeholder="Name, website or location"
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              showPage(0);
+            }}
+          />
+        )}
+        {lastPage > 0 && (
+          <div className="library-pages">
+            <button
+              type="button"
+              aria-label="Previous prospects"
+              disabled={!page}
+              onClick={() => showPage(page - 1)}
+            >
+              ←
+            </button>
+            <span>
+              {start + 1}–{start + visible.length} of {matches.length.toLocaleString("en-US")}
+            </span>
+            <button
+              type="button"
+              aria-label="Next prospects"
+              disabled={page === lastPage}
+              onClick={() => showPage(page + 1)}
+            >
+              →
+            </button>
+          </div>
+        )}
         <div className="list-heading">
           <button
             type="button"
@@ -131,7 +191,10 @@ export function ProspectsView({
               ? "Clear all"
               : "Select all visible"}
           </button>
-          <span>{visible.length} accounts</span>
+          <span>
+            {visible.length}{" "}
+            {lastPage > 0 ? "on this page" : visible.length === 1 ? "account" : "accounts"}
+          </span>
         </div>
         {selectedIds.length > 0 && (
           <div className="bulk-toolbar compact">
@@ -216,7 +279,11 @@ export function ProspectsView({
             </button>
           </article>
         ))}
-        {!visible.length && <p className="muted library-empty">No prospects in this view.</p>}
+        {!visible.length && (
+          <p className="muted library-empty">
+            {query.trim() ? "No prospects match your filter." : "No prospects in this view."}
+          </p>
+        )}
       </section>
       <section className="prospect-detail">
         {!selected || !eligibility ? (

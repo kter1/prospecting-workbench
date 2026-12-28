@@ -5,8 +5,13 @@ use overture::Batch;
 pub(super) fn plan(b: &SearchBrief) -> Vec<Task> {
     let mut out = Vec::new();
     for lane in b.discovery_lanes.iter().filter(|l| l.mode == "automatic") {
-        if matches!(lane.source.as_str(), "wikidata" | "ror") {
+        if matches!(lane.source.as_str(), "sec" | "usaspending") {
+            out.push(Task::new(&lane.source, &lane.label, &lane.id, &b.geography));
+        } else if matches!(lane.source.as_str(), "wikidata" | "ror") {
             for s in b.segments.iter().filter(|s| s.discovery_category.is_none()) {
+                if matches!(s.id.as_str(), "public_company" | "federal_supplier") {
+                    continue;
+                }
                 if lane.source == "ror"
                     && !matches!(s.id.as_str(), "research_institute" | "university")
                 {
@@ -84,6 +89,14 @@ pub(super) async fn fetch(
     .acquire()
     .await
     .expect("static source semaphore");
+    if matches!(t.source.as_str(), "overture" | "irs")
+        && crate::projects::available_space(&state.app_data_dir)
+            .is_some_and(|n| n < 512 * 1024 * 1024)
+    {
+        return Err(invalid(
+            "Less than 512 MB free. Progress is saved. Free space and resume the search.",
+        ));
+    }
     if let Some(msg) = db::source_backoff(&*state.connection()?, &t.source)? {
         return Err(AppError::Message(msg));
     }
@@ -95,6 +108,17 @@ pub(super) async fn fetch(
         warnings: vec![],
     };
     match t.source.as_str() {
+        "sec" | "usaspending" => {
+            return federal::fetch(
+                &state.client,
+                &t.source,
+                &b.geography,
+                &t.target,
+                t.cursor.as_deref(),
+            )
+            .await
+        }
+        "irs" => return irs::fetch(&state.client, &b.geography, t.cursor.as_deref()).await,
         "overture" => {
             if t.version != overture::RELEASE {
                 return Err(invalid(
@@ -165,8 +189,22 @@ async fn wiki(state: &AppState, b: &SearchBrief, t: &Task, page: &mut Batch) -> 
         if let Some(s) = &t.cursor {
             serde_json::from_str(s)?
         } else {
+            // These are class identifiers, never lists of company IDs. The
+            // label search otherwise discards "book publisher" as a book.
+            let known = match target.id.as_str() {
+                "book_publisher" => Some("Q1320047"),
+                "literary_agency" => Some("Q54989598"),
+                "research_institute" => Some("Q31855"),
+                _ => None,
+            };
             let classes = if target.id == signals::TV_SEGMENT {
                 vec![wikidata::production_company_class()]
+            } else if let Some(id) = known {
+                vec![wikidata::OrganizationClass {
+                    id: id.into(),
+                    label: target.label.clone(),
+                    description: String::new(),
+                }]
             } else {
                 let terms = if target.id == catalog::GENERAL_BUSINESS {
                     local_model::reference_terms(&b.query)
@@ -190,6 +228,11 @@ async fn wiki(state: &AppState, b: &SearchBrief, t: &Task, page: &mut Batch) -> 
     let scope = regions::wikidata_state(&b.geography);
     let (records, n) =
         wikidata::fetch_page(&state.client, class, 100, offset, scope.as_ref()).await?;
+    if records.is_empty() && offset == 0 {
+        page.warnings.push(
+            "No organization of this type was returned in scope. Coverage is unconfirmed.".into(),
+        );
+    }
     page.rows = records
         .into_iter()
         .map(|r| (target.id.clone(), r))

@@ -55,7 +55,7 @@ pub(super) fn activate(base: &Path) -> AppResult<(PathBuf, Connection)> {
 }
 
 #[cfg(unix)]
-fn available_space(base: &Path) -> Option<u64> {
+pub(crate) fn available_space(base: &Path) -> Option<u64> {
     let out = std::process::Command::new("/bin/df")
         .env("LC_ALL", "C")
         .args(["-Pk"])
@@ -74,7 +74,7 @@ fn available_space(base: &Path) -> Option<u64> {
         .checked_mul(1024)
 }
 #[cfg(not(unix))]
-fn available_space(_: &Path) -> Option<u64> {
+pub(crate) fn available_space(_: &Path) -> Option<u64> {
     // Every write and the final rename remain fallible on all platforms.
     None
 }

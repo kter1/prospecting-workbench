@@ -170,7 +170,7 @@ pub fn permanently_delete_accounts(
     }
     for run_id in affected_runs {
         transaction.execute(
-            "UPDATE search_runs SET candidate_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1),strong_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND result_tier='strong'),near_match_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND result_tier='near_match') WHERE id=?1",
+            "UPDATE search_runs SET candidate_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0),strong_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND result_tier='strong'),near_match_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND result_tier='near_match') WHERE id=?1",
             params![run_id],
         )?;
     }
@@ -205,6 +205,7 @@ pub(super) fn match_account(
     website: Option<&str>,
     location: Option<&str>,
     identity: Option<(&str, Option<&str>, &str)>,
+    phone: Option<&str>,
 ) -> AppResult<Option<String>> {
     let (source, record, url) = identity.unwrap_or_default();
     let record = record.filter(|id| !id.is_empty());
@@ -216,13 +217,14 @@ pub(super) fn match_account(
               s.source_name=?2 AND s.source_record_url=?4 AND ?4<>''
               AND (s.source_external_id IS NULL OR ?3 IS NULL OR s.source_external_id=?3)),
             EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id
-              AND s.source_name=?2 AND s.source_external_id<>?3)
+              AND s.source_name=?2 AND s.source_external_id<>?3),
+            ?5 IS NOT NULL AND EXISTS(SELECT 1 FROM discovery_locations d WHERE d.account_id=a.id AND d.phone<>?5)
          FROM accounts a WHERE a.id IN (
             SELECT id FROM accounts WHERE domain=?1
-            UNION SELECT account_id FROM source_identities WHERE source_name=?2 AND source_external_id=?3
-            UNION SELECT account_id FROM source_identities WHERE source_name=?2 AND source_record_url=?4 AND ?4<>'')",
+            UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_external_id=?3
+            UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_record_url=?4 AND ?4<>'')",
     )?;
-    let mut rows = statement.query(params![domain, source, record, url])?;
+    let mut rows = statement.query(params![domain, source, record, url, phone])?;
     let mut best = None;
     let mut priority = 0;
     while let Some(row) = rows.next()? {
@@ -237,9 +239,21 @@ pub(super) fn match_account(
             a.zip(b)
                 .is_some_and(|(a, b)| !a.trim().eq_ignore_ascii_case(b.trim()))
         };
-        if conflicts(prior_domain.as_deref(), domain)
-            || conflicts(prior_location.as_deref(), location)
-            || (!same_record && other_record)
+        if conflicts(prior_domain.as_deref(), domain) || (!same_record && row.get::<_, bool>(8)?) {
+            continue;
+        }
+        // Places IDs identify locations. Count a single operator when the
+        // company site and name agree, preserving each location as evidence.
+        let same_operator = source == crate::overture::SOURCE
+            && (same_record || other_record)
+            && domain == prior_domain.as_deref()
+            && domain.is_some_and(company_host)
+            && prior_site.as_deref().zip(website).is_some_and(|(a, b)| {
+                site_identity(a).is_some_and(|site| Some(site) == site_identity(b))
+            })
+            && business_name_key(&prior_name) == business_name_key(name);
+        if !same_operator
+            && (conflicts(prior_location.as_deref(), location) || (!same_record && other_record))
         {
             continue;
         }
@@ -247,12 +261,13 @@ pub(super) fn match_account(
             3
         } else if same_url && (record.is_some() || prior_name.eq_ignore_ascii_case(name)) {
             2
-        } else if domain.is_some()
-            && prior_name.eq_ignore_ascii_case(name)
-            && prior_site
-                .as_deref()
-                .zip(website)
-                .map_or(true, |(a, b)| site_identity(a) == site_identity(b))
+        } else if same_operator
+            || domain.is_some()
+                && prior_name.eq_ignore_ascii_case(name)
+                && prior_site
+                    .as_deref()
+                    .zip(website)
+                    .map_or(true, |(a, b)| site_identity(a) == site_identity(b))
         {
             1
         } else {
@@ -268,13 +283,61 @@ pub(super) fn match_account(
     Ok(best)
 }
 
+pub(super) fn business_name_key(name: &str) -> String {
+    let mut words = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    if words.len() > 1
+        && matches!(
+            words.last().map(String::as_str),
+            Some("inc" | "llc" | "corp" | "corporation" | "company" | "co" | "ltd")
+        )
+    {
+        words.pop();
+    }
+    words.concat()
+}
+
+fn company_host(domain: &str) -> bool {
+    ![
+        "google.com",
+        "facebook.com",
+        "instagram.com",
+        "linkedin.com",
+        "yelp.com",
+        "business.site",
+        "wixsite.com",
+        "weebly.com",
+        "godaddysites.com",
+        "wordpress.com",
+        "blogspot.com",
+        "square.site",
+        "squarespace.com",
+        "github.io",
+        "linktr.ee",
+        "webflow.io",
+        "myshopify.com",
+    ]
+    .iter()
+    .any(|host| domain == *host || domain.strip_suffix(host).is_some_and(|p| p.ends_with('.')))
+}
+
 fn site_identity(value: &str) -> Option<String> {
     let url = Url::parse(value).ok()?;
+    // Preserve route and tenant IDs, but ignore marketing attribution.
+    let query = url.query_pairs().filter(|(key, _)| {
+        !key.starts_with("utm_") && !matches!(key.as_ref(), "gclid" | "fbclid" | "msclkid")
+    });
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(query)
+        .finish();
     Some(format!(
-        "{}{}{}",
+        "{}{}?{}",
         url.host_str()?.trim_start_matches("www."),
         url.path().trim_end_matches('/'),
-        url.query().map(|q| format!("?{q}")).unwrap_or_default()
+        query
     ))
 }
 
@@ -336,6 +399,7 @@ pub(crate) fn import_seed(transaction: &Transaction<'_>, seed: AccountSeed) -> A
         website_url.as_deref(),
         None,
         record.map(|url| ("user_record", None, url)),
+        None,
     )?;
     let account_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let timestamp = now();

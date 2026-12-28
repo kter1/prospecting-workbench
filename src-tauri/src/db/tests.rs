@@ -1256,6 +1256,19 @@ fn branches_with_the_same_domain_remain_separate_and_each_resolves_on_rerun() {
     assert_eq!(one, import("1", "Portland, OR"));
     assert_eq!(two, import("2", "Portland, ME"));
     assert_eq!(list_accounts(&conn).unwrap().len(), 3);
+    // Bulk ingestion must honor different branch IDs even in the same city.
+    let more = [
+        (branch("3", "Portland, ME"), true),
+        (branch("4", "Portland, ME"), false),
+    ];
+    let ids = import_discovery_batch(&mut conn, &run.id, &more, |_| Ok(())).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], three);
+    assert_eq!(
+        ids,
+        import_discovery_batch(&mut conn, &run.id, &more, |_| Ok(())).unwrap()
+    );
+    assert_eq!(list_accounts(&conn).unwrap().len(), 4);
 }
 
 fn directory_fixture(i: usize) -> DiscoveryResult {
@@ -1272,6 +1285,44 @@ fn directory_fixture(i: usize) -> DiscoveryResult {
         location: Some("Denver, Colorado".into()),
         identity_confidence: Some("high".into()),
     }
+}
+
+#[test]
+fn places_group_company_sites_but_keep_branch_and_tenant_evidence() {
+    let mut c = open(Path::new(":memory:")).unwrap();
+    let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+    let record = |i, site: &str| {
+        let mut row = directory_fixture(i);
+        row.company_name = if i == 1 {
+            "Goodman Distribution Inc."
+        } else {
+            "GOODMAN DISTRIBUTION"
+        }
+        .into();
+        row.website_url = Some(site.into());
+        row.domain = normalize_domain(site);
+        row.location = Some(format!("City {i}, Colorado, United States"));
+        (row, i == 1)
+    };
+    let rows = [
+        record(1, "https://www.goodman.example/"),
+        record(2, "http://goodman.example/?utm_source=map"),
+        record(3, "https://goodman.example/locations/north"),
+        record(4, "https://goodman.example/locations/south"),
+        record(5, "https://tenant.wixsite.com/"),
+        record(6, "https://tenant.wixsite.com/"),
+        record(7, "https://goodman.example/locations/north/"),
+        record(8, "https://south.goodman.example/"),
+    ];
+    let ids = import_discovery_batch(&mut c, &run, &rows, |_| Ok(())).unwrap();
+    assert_eq!(ids.len(), 6);
+    assert_eq!(
+        ids,
+        import_discovery_batch(&mut c, &run, &rows, |_| Ok(())).unwrap()
+    );
+    assert_eq!(list_source_identities(&c).unwrap().len(), 8);
+    assert_eq!(get_package(&c, &ids[0]).unwrap().evidence.len(), 2);
+    assert!(!get_search_row(&c, &run, &ids[0]).unwrap().related);
 }
 
 #[test]
@@ -1344,6 +1395,23 @@ fn atomic_import_restores_cursor_and_deduplicates_original_related_and_site_less
     assert!(account.account.website_url.is_some());
     assert_eq!(list_source_identities(&c).unwrap().len(), 2);
     assert_eq!(get_package(&c, &ids[0]).unwrap().contacts.len(), 1);
+    // A fresh publication on the official website supersedes the directory
+    // citation, including after the next directory page is replayed.
+    let evidence = upsert_evidence(
+        &c,
+        &ids[0],
+        "https://acme1.example/contact",
+        "contact_record",
+        "Contact",
+        "Call our office at 303-555-0152.",
+        "high",
+    )
+    .unwrap();
+    add_contact(&c, &ids[0], "company_main", "3035550152", &evidence, "high").unwrap();
+    import_discovery_batch(&mut c, &id, &page, |_| Ok(())).unwrap();
+    let contacts = get_package(&c, &ids[0]).unwrap().contacts;
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].evidence_id, evidence);
     c.execute("UPDATE search_runs SET status='paused'", [])
         .unwrap();
     assert!(import_discovery_batch(&mut c, &id, &page, |_| Ok(())).is_err());
@@ -1379,6 +1447,8 @@ fn separate_ranking_and_page_filters_keep_qualified_companies_beyond_ten() {
     assert_eq!(counts.original.excluded, 1);
     assert_eq!(counts.related.qualified, 16);
     assert_eq!(counts.related.shortlist, 10);
+    let recent = list_search_runs(&c).unwrap();
+    assert_eq!(recent[0].qualified_count, counts.original.qualified);
     assert!(first
         .accounts
         .iter()

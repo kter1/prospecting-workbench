@@ -17,6 +17,11 @@ pub(super) fn hidden_expr(c: &Connection) -> AppResult<String> {
     } else {
         ""
     };
+    // A new project usually has no holds. In that case there is no
+    // reason to visit every company row to compute a page of totals.
+    if shared.is_empty() && !c.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE trashed_at IS NOT NULL OR status='suppressed') OR EXISTS(SELECT 1 FROM suppressions) OR EXISTS(SELECT 1 FROM prospect_notes WHERE decision='pass')",[],|r|r.get::<_,bool>(0))?{
+        return Ok("0".into());
+    }
     Ok(format!("(a.trashed_at IS NOT NULL OR a.status='suppressed'
         OR EXISTS(SELECT 1 FROM suppressions s WHERE s.account_id=a.id)
         OR EXISTS(SELECT 1 FROM prospect_notes n WHERE n.account_id=a.id AND n.decision='pass') {shared})"))
@@ -76,9 +81,14 @@ fn counts(
     threshold: i64,
     hidden: &str,
 ) -> AppResult<[AudienceCounts; 2]> {
+    let account_join = if hidden == "0" {
+        ""
+    } else {
+        "JOIN accounts a ON a.id=ra.account_id"
+    };
     let sql=format!("WITH snapshot AS MATERIALIZED (
          SELECT ra.related,ra.state,ra.result_tier,{PENDING} pending,{ELIGIBLE} eligible, {hidden} blocked
-         FROM search_run_accounts ra JOIN accounts a ON a.id=ra.account_id WHERE ra.search_run_id=?1)
+         FROM search_run_accounts ra {account_join} WHERE ra.search_run_id=?1)
          SELECT related,count(*),sum(NOT pending),sum(ifnull(eligible,0) AND NOT blocked),
             sum(result_tier='strong' AND NOT pending AND NOT blocked),
             sum(pending AND NOT blocked),sum(result_tier='near_match' AND NOT pending AND NOT blocked),
@@ -120,14 +130,24 @@ pub(super) fn select_page(
     let hidden = hidden_expr(c)?;
     let [original, related_counts] = counts(c, run, threshold, &hidden)?;
     let mut clauses = vec!["ra.search_run_id=?1 AND ra.related=?3".to_owned()];
-    let condition = match request.view.as_str() {
-        "all" => "1".to_string(),
-        "checked" => format!("NOT ({PENDING})"),
-        "qualified" => format!("{ELIGIBLE} AND NOT {hidden}"),
-        "shortlist" => format!("ra.result_tier='strong' AND NOT ({PENDING}) AND NOT {hidden}"),
-        "checking" => format!("{PENDING} AND NOT {hidden}"),
-        "watchlist" => format!("ra.result_tier='near_match' AND NOT ({PENDING}) AND NOT {hidden}"),
-        "excluded" => format!("({hidden} OR (ra.result_tier='excluded' AND NOT ({PENDING})))"),
+    let visible = if related { &related_counts } else { &original };
+    let (condition, unfiltered_total) = match request.view.as_str() {
+        "all" => ("1".to_string(), visible.discovered),
+        "checked" => (format!("NOT ({PENDING})"), visible.checked),
+        "qualified" => (format!("{ELIGIBLE} AND NOT {hidden}"), visible.qualified),
+        "shortlist" => (
+            format!("ra.result_tier='strong' AND NOT ({PENDING}) AND NOT {hidden}"),
+            visible.shortlist,
+        ),
+        "checking" => (format!("{PENDING} AND NOT {hidden}"), visible.checking),
+        "watchlist" => (
+            format!("ra.result_tier='near_match' AND NOT ({PENDING}) AND NOT {hidden}"),
+            visible.watchlist,
+        ),
+        "excluded" => (
+            format!("({hidden} OR (ra.result_tier='excluded' AND NOT ({PENDING})))"),
+            visible.excluded,
+        ),
         _ => return Err(AppError::Message("Unknown search view.".into())),
     };
     clauses.push(condition);
@@ -177,11 +197,16 @@ pub(super) fn select_page(
         "FROM search_run_accounts ra JOIN accounts a ON a.id=ra.account_id WHERE {}",
         clauses.join(" AND ")
     );
-    let total: i64 = c.query_row(
-        &format!("SELECT count(*) {where_sql}"),
-        rusqlite::params_from_iter(args.iter()),
-        |r| r.get(0),
-    )?;
+    let total: i64 =
+        if request.filter.trim().is_empty() && matches!(request.focus.as_str(), "" | "all") {
+            unfiltered_total
+        } else {
+            c.query_row(
+                &format!("SELECT count(*) {where_sql}"),
+                rusqlite::params_from_iter(args.iter()),
+                |r| r.get(0),
+            )?
+        };
     let limit = request.limit.clamp(1, 100);
     let offset = request
         .offset

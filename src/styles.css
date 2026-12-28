@@ -1604,6 +1604,33 @@ select:focus {
   background: transparent;
   text-align: left;
 }
+.library-search {
+  width: 100%;
+  padding: 8px 10px;
+  color: var(--ink);
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  margin-bottom: 6px;
+}
+.library-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.library-pages button {
+  padding: 3px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #fafaf7;
+  color: var(--green-dark);
+}
+.library-pages button:disabled {
+  opacity: 0.4;
+}
 .library-empty {
   padding: 20px 10px;
   text-align: center;

@@ -1,4 +1,96 @@
-# Overture Places regional sample
+# Overture Places discovery
+
+Prospector reads the free [Places release for 2026-12-16.0](https://stac.overturemaps.org/2026-12-16.0/places/place/collection.json)
+for supported US markets. The same adapter serves trades, clinics, law firms,
+restaurants and other [mapped categories](../src-tauri/src/overture/taxonomy.rs).
+It checks each [taxonomy](https://docs.overturemaps.org/guides/places/taxonomy/)
+path against the approved original markets before any related markets. A record
+needs a valid identifier and name, a US location within scope, open status and
+a source confidence of at least 0.75. A website is optional. The listing alone
+cannot verify company size, buyer interest or a contact route.
+
+## Reproduce the connector checks
+
+Run from the repository root. Only the last command uses public network data.
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib overture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_overture -- --ignored --nocapture --test-threads=1
+```
+
+On 2026-12-28 the national check read 32 row groups in 8 pages and
+received 2,310 open US listings for plumbing and HVAC across 28 states.
+Of these, 2,126 had a previously unseen normalized business name and either
+no domain or a previously unseen domain. That included 1,292 HVAC and
+834 plumbing listings. The check transferred 51,024,211 bytes in 18.7 seconds
+with a cold cache. These are **connector counts** from one machine. The
+application performs additional identity matching, research and qualification.
+The test stops after crossing 2,000 and does not measure nationwide completeness.
+
+## Local and specialist searches
+
+On 2026-12-28 an isolated Rust harness called `overture::next_batch` with
+`restaurant`, `book_publisher`, `tv_production` and `research_institute` together,
+in that order. It passed each returned cursor back unchanged. The harness
+checked that each release ID appeared at most once per search and that the
+state matched. Outside named metros it also checked the exact normalized city.
+Phoenix used the metro box. It was already in the earlier sample.
+
+These **connector counts** show listings / listings with a website.
+They precede company deduplication, site checks and sales qualification.
+The publisher filter uses listing names to narrow the broader publisher
+category. The studio category includes film. Neither establishes book
+specialization, TV production, nor acceptance of unsolicited submissions.
+
+| Geography | Pages | Restaurants | Publisher candidates | Studio candidates | Research institutes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Phoenix AZ | 8, exhausted | 8,875 / 7,046 | 13 / 11 | 18 / 14 | 79 / 64 |
+| Portland ME | 5, exhausted | 401 / 315 | 1 / 1 | 1 / 1 | 5 / 4 |
+| Durango CO | 11, exhausted | 164 / 124 | 0 / 0 | 0 / 0 | 1 / 1 |
+| El Paso TX | 3, partial | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+An exhausted cursor means the connector finished the applicable row groups
+in this edition. Coverage still depends on what was listed and classified.
+`Durango CO` and `Durango, CO` produced identical sets of IDs on every page.
+Both initially returned seven empty pages, then 42 listings on page eight.
+Portland grew from three listings on the first page to 408 in total.
+For cities without a metro box, the adapter starts near the state center
+and filters each record by city. El Paso still had a continuation after just
+12 of 173 groups in its first file. Its sample cannot estimate local supply.
+
+## Coverage, limits and refreshes
+
+* The [release manifest](../src-tauri/src/overture/files.rs) pins file names,
+  lengths and bounding boxes from the seven STAC items overlapping US regions.
+  Prospector reads selected columns from [public cloud objects](https://docs.overturemaps.org/getting-data/cloud-sources/)
+  using byte ranges. It needs no credentials. A full national scan may transfer
+  several gigabytes. The reader decodes no email or phone columns.
+* Each page visits at most four row groups in one file, reusing the scan
+  across approved categories. The reader limits transfers to six concurrent
+  requests and 512 KiB per range. It caches the seven indexes and at most
+  64 MiB of recently read compressed ranges in memory. Byte counts measure
+  response bodies handled during successful batches, excluding cache hits.
+* A checkpoint binds the release, category order, geography and position in
+  each file. Completed files drop out of rotation. Empty pages can still have
+  a continuation. A blocked page leaves its prior checkpoint intact.
+* To change editions, inspect the replacement STAC collection and every item,
+  update the version and matching assets together, verify provider licenses,
+  schema and taxonomy, then rerun both commands. A search from another edition
+  must start a new pass. Reusing its offsets would risk gaps and duplicates.
+
+## Data credits
+
+Prospector filters, normalizes and links [Overture Maps Places](https://docs.overturemaps.org/attribution/#places)
+records with independent research. Discovery evidence preserves the release,
+source record ID, dataset names and source license identifiers. Overture lists
+Meta, Microsoft, PinMeTo, Krick, RenderSEO, DAC, BrightQuery, Birdeye, Uberall
+and OpenTravel Alliance under [CDLA Permissive 2.0](https://cdla.dev/permissive-2-0/).
+Foursquare OS Places data is copyright Foursquare Labs, Inc. and is distributed
+under [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) with the
+[Foursquare notice](https://opensource.foursquare.com/places-notice-txt/).
+Retain applicable licenses and notices when sharing derived data.
+
+## Earlier regional sample
 
 The Denver and Phoenix samples both yielded more website listings than the
 [0.2.1 baseline](upgrade-and-rollback.md#acceptance-baseline) at the same
@@ -54,11 +146,6 @@ Parquet metadata. The first footer requests timed out. Smaller ranged retries
 succeeded. Transfer size excludes failed attempts and the tooling. The test
 used no email or phone columns and contacted no candidate websites.
 
-## Decision
-
-Keep this source experimental. Compare the same 50-candidate cap **and** the
-75-second site research budget on independently selected areas before adding
-an adapter. Record new domains after deduplication against the existing
-sources, failures, verified routes and reviewer-approved matches. Preserve
-[Overture attribution](https://docs.overturemaps.org/attribution/) and source
-provenance in any implementation.
+Further comparisons should apply the same 50-candidate cap and 75-second
+site research budget on independent areas. Record new domains after
+deduplication, failures, verified routes and reviewer-approved matches.

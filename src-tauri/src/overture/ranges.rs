@@ -3,10 +3,11 @@ use super::{files::File, invalid, AppError, AppResult, RELEASE};
 use bytes::Bytes;
 use reqwest::{header, Client, StatusCode};
 use std::{
+    collections::{HashMap, VecDeque},
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
@@ -17,6 +18,37 @@ const HOSTS: &[&str] = &[
     "overturemaps-us-west-2.s3.us-west-2.amazonaws.com",
     "overturemapswestus2.blob.core.windows.net",
 ];
+
+// The application has a single pinned, immutable release. Retain recent
+// compressed ranges in RAM to avoid repeating transfers on overlapping
+// searches or when retrying a page. Never persist raw source data.
+type Key = (u8, Range<u64>);
+#[derive(Default)]
+struct Cache {
+    data: HashMap<Key, Bytes>,
+    keys: VecDeque<Key>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn insert(&mut self, key: Key, data: Bytes, capacity: usize) {
+        if data.len() > capacity || self.data.contains_key(&key) {
+            return;
+        }
+        while self.bytes + data.len() > capacity || self.data.len() >= 1024 {
+            let Some(old) = self.keys.pop_front() else {
+                return;
+            };
+            if let Some(value) = self.data.remove(&old) {
+                self.bytes -= value.len();
+            }
+        }
+        self.bytes += data.len();
+        self.keys.push_back(key.clone());
+        self.data.insert(key, data);
+    }
+}
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
 
 #[derive(Clone)]
 pub(super) struct Transfer {
@@ -102,6 +134,10 @@ impl Transfer {
         if span.is_empty() || span.end > file.size || span.end - span.start > CHUNK {
             return Err(invalid("Unexpected byte range in Places file."));
         }
+        let key = (file.id, span.clone());
+        if let Some(data) = CACHE.lock().map_err(invalid)?.data.get(&key).cloned() {
+            return Ok(data);
+        }
         let mut last = invalid("Range unavailable.");
         for host in HOSTS
             .iter()
@@ -112,7 +148,13 @@ impl Transfer {
                 file.name
             );
             match self.exact(&url, span.start, span.end, file.size).await {
-                Ok(data) => return Ok(data),
+                Ok(data) => {
+                    CACHE
+                        .lock()
+                        .map_err(invalid)?
+                        .insert(key, data.clone(), 64 * 1024 * 1024);
+                    return Ok(data);
+                }
                 Err(AppError::Message(msg)) if msg.starts_with("RATE_LIMIT:") => {
                     return Err(AppError::Message(msg))
                 }
@@ -161,6 +203,18 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compressed_cache_is_bounded_and_keeps_files_distinct() {
+        let mut cache = Cache::default();
+        let content = Bytes::from_static(b"12");
+        for file in [1, 1, 2, 3] {
+            cache.insert((file, 0..2), content.clone(), 4);
+        }
+        assert_eq!(cache.bytes, 4);
+        assert!(!cache.data.contains_key(&(1, 0..2)));
+        assert!(cache.data.contains_key(&(2, 0..2)));
+        assert!(cache.data.contains_key(&(3, 0..2)));
+    }
     #[test]
     fn checks_status_length_and_pinned_object_size_before_streaming_a_range() {
         let mut headers = header::HeaderMap::new();

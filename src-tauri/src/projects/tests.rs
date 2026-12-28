@@ -199,6 +199,7 @@ fn workspace_moves_all_projects_together_and_keeps_wal_rollback_data() {
     for c in [&old, &sibling] {
         c.execute_batch(
             "DROP TABLE discovery_locations;
+            DROP INDEX run_stage_totals; DROP INDEX hidden_accounts; DROP INDEX passed_accounts;
             DROP INDEX run_tier; DROP INDEX run_ranking; DROP INDEX worker_queue;
             DROP INDEX account_runs; DROP INDEX company_phone; DROP INDEX company_name;
             ALTER TABLE search_run_accounts DROP COLUMN related;

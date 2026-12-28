@@ -38,6 +38,12 @@ pub(super) fn website(v: &str) -> Option<String> {
             | "goo.gl"
             | "bit.ly"
             | "square.site"
+            | "business.site"
+            | "hub.biz"
+            | "chamberofcommerce.org"
+            | "yp.com"
+            | "bizapedia.com"
+            | "merchantcircle.com"
     ) {
         return None;
     }
@@ -86,6 +92,29 @@ pub(super) fn decode(
             continue;
         };
         let name = names.text(i).trim();
+        // Broader listing classes require supporting identity evidence.
+        let lower = name.to_lowercase();
+        if match category.as_str() {
+            "university" => !lower.contains("university"),
+            "book_publisher" => {
+                !["book", "press", "publishing", "publishers"]
+                    .iter()
+                    .any(|w| lower.contains(w))
+                    || [
+                        "newspaper",
+                        "magazine",
+                        "music",
+                        "game",
+                        "directory",
+                        "media group",
+                    ]
+                    .iter()
+                    .any(|w| lower.contains(w))
+            }
+            _ => false,
+        } {
+            continue;
+        }
         let city = locality.text(i);
         let record = id.text(i);
         if !valid(name)
@@ -123,7 +152,13 @@ pub(super) fn decode(
             .into_iter()
             .collect::<Vec<_>>()
             .join(", ");
-        let industry = catalog::find(category).map(|c| c.label).unwrap_or(category);
+        let industry = match category.as_str() {
+            "book_publisher" => "Publisher (book specialization unconfirmed)",
+            "tv_production" => "Movie or television studio (TV role unconfirmed)",
+            "research_institute" => "Research institute",
+            "university" => "University",
+            _ => catalog::find(category).map(|c| c.label).unwrap_or(category),
+        };
         let label = primary.text(i).replace('_', " ");
         let reason = format!(
             "{industry} ({label}) in {location}. {SOURCE} {RELEASE}, group {}. Sources: {providers}. Licenses: {terms}.",

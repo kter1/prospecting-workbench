@@ -1,4 +1,23 @@
-# Intelligence workspace rollout
+# Rolling back discovery at scale
+
+The scale branch `codex/discovery-at-scale` starts at `56823ac`. The local
+tag `rollback/before-scale-56823ac` and the verified Git bundle
+`artifacts/before-scale-56823ac.bundle` preserve the earlier source.
+The local baseline database copy is in `artifacts/scale-recovery-56823ac`.
+Keep all backups private. A Git bundle contains code only.
+
+The first launch stages the project databases and shared directory, checks
+them, then activates `workspace-v3` in the same data folder. It leaves the
+original workspace intact. Start only one version at a time.
+
+1. Pause the work you want to keep paused. In Settings export the active project to a v5 JSONL backup. Repeat for every project that has changed.
+2. Quit the app. Copy the full app data directory, including `workspace-v3`, to a private location. This preserves recent notes, drafts, decisions and shared suppression settings for the newer version.
+3. Open the saved earlier build using the original workspace. To recover the code separately run `git clone artifacts/before-scale-56823ac.bundle ../prospector-before-scale` and `git -C ../prospector-before-scale switch --detach rollback/before-scale-56823ac`. A separate checkout avoids overwriting work.
+4. Before any outreach, reconcile new suppression and prior contact decisions with the earlier copy. The older build cannot read the v5 backup. Return to the new build to reopen `workspace-v3`. If needed, import each backup by absolute path into a separate blank project and verify it before use. Legacy JSON backups remain readable.
+
+The [trial protocol](scale-trial.md) describes coverage, review and testing for this branch.
+
+## Historical intelligence workspace rollout
 
 The local baseline is main at 03973663e44f6ba618ec6303a1bb3d204a40881e (0.2.1).
 The annotated tag rollback/prospector-before-intelligence-0397366 points to that commit.
@@ -129,7 +148,7 @@ from two to one. Results are sensitive to timeouts and to the stricter evidence
 rules. Keep this branch in evaluation until the held-out and consecutive
 seller-reviewed tests pass. The regional Overture comparison in
 [overture-evaluation.md](overture-evaluation.md) measured candidate websites
-only. Overture remains disabled.
+only. The scale branch now enables Overture for supported searches.
 
 ## Local verification
 

@@ -80,7 +80,9 @@ export function CoverageReport({ coverage }: { coverage: SourceCoverage[] }) {
   const gaps = sources.filter(isGap);
   const complete = sources.filter((row) => row.status === "complete").length;
   const bytes = coverage.reduce((total, row) => total + row.bytes, 0);
-  const filtered = gapsOnly ? gaps : coverage;
+  const filtered = gapsOnly
+    ? coverage.filter((row) => isGap(row) || (row.source === "US coverage" && !row.records))
+    : coverage;
   return (
     <details className="discovery-coverage discovery-regions">
       <summary>

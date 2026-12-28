@@ -269,9 +269,9 @@ pub fn parse_scoped_instances(
             if name.is_empty() || is_entity_id(name) || looks_like_embedded_instruction(name) {
                 return None;
             }
-            let website_url=match text(binding,"site"){
-                None=>None,
-                Some(url)=>Some(db::normalize_public_url(&url)?),
+            let website_url = match text(binding, "site") {
+                None => None,
+                Some(url) => Some(db::normalize_public_url(&url)?),
             };
             let domain = website_url.as_deref().and_then(db::normalize_domain);
             let entity_url = text(binding, "item")?;
@@ -800,14 +800,17 @@ mod tests {
     }
 
     #[test]
-    fn missing_sites_keep_attributable_organizations(){
-        let mut item=binding("Independent Publishers","https://publisher.example");
+    fn missing_sites_keep_attributable_organizations() {
+        let mut item = binding("Independent Publishers", "https://publisher.example");
         item.as_object_mut().unwrap().remove("site");
-        let parsed=parse_instances(&json!({"results":{"bindings":[item]}}),"publisher");
-        assert_eq!(parsed.len(),1);
+        let parsed = parse_instances(&json!({"results":{"bindings":[item]}}), "publisher");
+        assert_eq!(parsed.len(), 1);
         assert!(parsed[0].website_url.is_none() && parsed[0].domain.is_none());
         assert!(parsed[0].source_external_id.is_some());
-        for q in [instances_query("Q12",10,20),instances_in_state_query("Q12","Q99",10,20)] {
+        for q in [
+            instances_query("Q12", 10, 20),
+            instances_in_state_query("Q12", "Q99", 10, 20),
+        ] {
             assert!(q.contains("OPTIONAL { ?item wdt:P856 ?site"));
             assert!(q.contains("ORDER BY ?item"));
         }

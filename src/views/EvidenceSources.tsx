@@ -6,8 +6,13 @@ import type { Evidence, FitFeature } from "../types";
 
 // Unknown optional headcount makes no positive claim. A requested size
 // range still has its own mandatory evidence gate on the assessment.
-export function needsCitation(feature:FitFeature) {
-  return !(feature.ruleId==="company_size" && feature.value==="unknown" && feature.pointsAwarded===0 && !feature.evidenceIds.length);
+export function needsCitation(feature: FitFeature) {
+  return !(
+    feature.ruleId === "company_size" &&
+    feature.value === "unknown" &&
+    feature.pointsAwarded === 0 &&
+    !feature.evidenceIds.length
+  );
 }
 
 export function isCurrent(source?: Evidence) {

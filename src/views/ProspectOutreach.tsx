@@ -106,8 +106,9 @@ export function outreachState(selected: ProspectPackage, detail?: Detail) {
                 context.assessment?.hardGates.some((gate) => gate.status !== "pass") ||
                 context.matchedFeatures.some(
                   (feature) =>
-                    needsCitation(feature) && (!feature.evidenceIds.length ||
-                    feature.evidenceIds.some((id) => !isCurrent(evidence.get(id))))
+                    needsCitation(feature) &&
+                    (!feature.evidenceIds.length ||
+                      feature.evidenceIds.some((id) => !isCurrent(evidence.get(id))))
                 ))
             ? "Resolve the qualification gaps before outreach."
             : !routes.length

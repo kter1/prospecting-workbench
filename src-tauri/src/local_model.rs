@@ -269,12 +269,33 @@ pub async fn interpret_search_brief(
                     .into(),
         });
     }
-    let lower = query.to_ascii_lowercase();
-    if lower.contains("public compan") || lower.contains("sec ") {
-        lanes.push(DiscoveryLane { id:"public-companies".into(),label:"Public companies".into(),mode:"guided".into(),source:"sec".into(),reason:"SEC can resolve known registrant names but does not provide broad product-need discovery.".into(),limitation:"Registrant lookup by name only; a filing record is not a company website.".into() });
+    if segments.iter().any(|s| s.id == "nonprofit") {
+        lanes.push(DiscoveryLane {
+            id: "exempt-organizations".into(),
+            label: "IRS exempt organizations".into(),
+            mode: "automatic".into(),
+            source: "irs".into(),
+            reason: "Check public nonprofit filings with organization identifiers.".into(),
+            limitation: "A filing address may differ from the service area.".into(),
+        });
     }
-    if lower.contains("government") || lower.contains("federal") || lower.contains("contractor") {
-        lanes.push(DiscoveryLane { id:"award-recipients".into(),label:"Federal award recipients".into(),mode:"guided".into(),source:"usaspending".into(),reason:"USAspending can resolve recipient names but is not a general contractor-category directory.".into(),limitation:"Recipient lookup by name only; identity may require review.".into() });
+    for (id, source, label, reason) in [
+        (
+            "public_company",
+            "sec",
+            "SEC reporting companies",
+            "Check reporting companies with a US business address.",
+        ),
+        (
+            "federal_supplier",
+            "usaspending",
+            "Federal contract recipients",
+            "Check businesses with federal contract awards in the selected area.",
+        ),
+    ] {
+        if segments.iter().any(|s| s.id == id) {
+            lanes.push(DiscoveryLane{id:id.into(),label:label.into(),mode:"automatic".into(),source:source.into(),reason:reason.into(),limitation:"A filing or award supports identity. Verify the organization and its site before contact.".into()});
+        }
     }
     let mapped_audience = segments
         .iter()
@@ -292,8 +313,10 @@ pub async fn interpret_search_brief(
             reason: "Find U.S. television production companies in Wikidata, including those without websites.".into(),
             limitation: "Only the company's own submission policy can establish permission to query.".into(),
         });
-    } else if segments.iter().any(|s| s.discovery_category.is_none())
-        && !reference_terms(included).is_empty()
+    } else if segments.iter().any(|s| {
+        s.discovery_category.is_none()
+            && !matches!(s.id.as_str(), "public_company" | "federal_supplier")
+    }) && !reference_terms(included).is_empty()
     {
         lanes.push(DiscoveryLane {
             id: "reference-data".into(),
@@ -325,7 +348,7 @@ pub async fn interpret_search_brief(
         // Say plainly that nothing matched, rather than leaving the user to
         // guess whether they phrased the request wrong.
         assumptions.push(
-            "No mapped business category matched your description, so the map source is not used. Open reference data covers organizations without a storefront and is used instead."
+            "Each selected directory contributes candidate identities. Current public evidence determines whether an organization qualifies."
                 .into(),
         );
     }
@@ -918,7 +941,7 @@ async fn chat(
         .post(format!("{OLLAMA_URL}/api/chat"))
         .timeout(Duration::from_secs(budget))
         .json(&json!({
-            "model":MODEL_TAG,"stream":false,"think":false,"keep_alive":"10m",
+            "model":MODEL_TAG,"stream":false,"think":false,"keep_alive":"2m",
             "messages":messages,"format":schema,
             "options":{"temperature":0,"seed":1,"num_ctx":8192,"num_predict":tokens}
         }));

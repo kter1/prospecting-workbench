@@ -104,7 +104,8 @@ fn window_progress_sink(app: &AppHandle, state: &AppState) -> ProgressSink {
         let count = progress.researched_count;
         // Send the first results immediately, then only changed rows on ranking
         // boundaries. A periodic snapshot recovers from missed webview events.
-        if !progress.finished
+        if progress.candidate_count <= 60
+            && !progress.finished
             && (count == 0 || (count - 1) % progress.result_limit.clamp(1, 5) == 0)
         {
             if let Ok(c) = state.connection() {

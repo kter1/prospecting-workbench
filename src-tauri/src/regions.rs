@@ -386,6 +386,10 @@ pub fn resolve(geography: &str, rotation: usize) -> Vec<BoundedRegion> {
     Vec::new()
 }
 
+pub(crate) fn state_names() -> impl Iterator<Item = &'static str> {
+    STATES.iter().map(|s| s.display)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,6 +451,20 @@ mod tests {
             Some("West Virginia")
         );
         assert_eq!(place("United States"), None);
+    }
+
+    #[test]
+    fn punctuation_does_not_expand_a_small_city_to_the_entire_state() {
+        for geo in [
+            "Durango CO",
+            "Durango, CO",
+            "Durango, Colorado",
+            "Durango CO, United States",
+        ] {
+            assert_eq!(requested_city(geo).as_deref(), Some("durango"));
+            assert_eq!(place(geo).unwrap().state, "Colorado");
+        }
+        assert_eq!(state_names().count(), 51);
     }
 
     #[test]
@@ -570,8 +588,4 @@ mod tests {
             );
         }
     }
-}
-
-pub(crate) fn state_names() -> impl Iterator<Item = &'static str> {
-    STATES.iter().map(|s| s.display)
 }

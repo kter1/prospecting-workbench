@@ -20,6 +20,7 @@ const TYPE_SCOPED_RECORDS: &[&str] = &[
     "overture_places_record",
     "ror_record",
     "irs_record",
+    "irs_eo_bmf_record",
 ];
 
 #[derive(Debug, Clone)]

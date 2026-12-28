@@ -52,6 +52,8 @@ export function DiscoverView({
   capabilities,
   recentRuns,
   returnToId,
+  position,
+  onRemember,
   activeRun,
   busy,
   requestConfirm,
@@ -370,6 +372,8 @@ export function DiscoverView({
             onEdit={(mode) => void editPlan(run, mode)}
             brief={currentBrief}
             returnToId={returnToId}
+            position={position}
+            onRemember={onRemember}
             onReset={reset}
           />
           {!forTV && run.status !== "running" && <RuleHealth rates={run.ruleHealth ?? []} />}
