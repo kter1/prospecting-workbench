@@ -329,19 +329,52 @@ class AuditTests(unittest.TestCase):
 
     def test_cross_market_rejects_unauthorized_invitation_or_omitted_match(self):
         from audit_protocol import cross_checks
-        rows = [dict(cohort=cohort, binarySha256="a"*64, snapshotSha256="b"*64,
+        rows = [dict(cohort=cohort, binarySha256="a"*64, snapshotSha256=str(i)*64,
                      reviewer="R", disputed=False, eligible=22, reviewed=22,
                      shortlist=2, supportedShortlist=2, missed=1, contacts=23, correctContacts=22,
                      unauthorized=0, knownEligibleFixture=True)
-                for cohort in ("tv", "literary", "restaurant", "research", "trades", "scheduling")]
+                for i, cohort in enumerate(("tv", "literary", "restaurant", "research",
+                                            "trades", "scheduling", "unseen"), 1)]
         self.assertTrue(cross_checks(rows, "a"*64))
         self.assertFalse(cross_checks(rows[:-1], "a"*64))
+        self.assertFalse(cross_checks(rows[:-1] + [dict(rows[-1], snapshotSha256="1"*64)], "a"*64))
         rows[0].update(unauthorized=1)
         self.assertFalse(cross_checks(rows, "a"*64))
         rows[0].update(unauthorized=0, reviewed=21)
         self.assertFalse(cross_checks(rows, "a"*64))
         rows[0].update(reviewed=22, knownEligibleFixture=False)
         self.assertFalse(cross_checks(rows, "a"*64))
+
+    def test_unseen_control_matches_locked_offer_and_completed_snapshot(self):
+        from audit_protocol import control_snapshot
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "snapshot.sqlite3"
+            prepare(path, 62)
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("UPDATE search_runs SET status='complete'")
+                db.execute("UPDATE search_briefs SET json=json_set(json,'$.geography','City')")
+                db.commit()
+            locked = dict(query="test", geography="City")
+            manifest = dict(binarySha256="a"*64, phases=["snapshot"], settings=locked)
+            (root / "manifest.json").write_text(json.dumps(manifest))
+            event = dict(run="run", event="snapshot", result="pass", status="complete")
+            stamp = NOW.isoformat()
+            original = describe(path, event, stamp)[0]
+            event.update(original["counts"], shortlistIds=original["shortlist"])
+            meta = describe(path, event, stamp)[0]
+            path.with_suffix(".json").write_text(json.dumps(meta))
+            row = dict(cohort="unseen", snapshot=path.name, snapshotSha256=meta["snapshotSha256"],
+                       binarySha256="a"*64, eligible=meta["counts"]["qualified"],
+                       shortlist=len(meta["shortlist"]))
+            self.assertTrue(control_snapshot(root, row, locked))
+            self.assertFalse(control_snapshot(root, row, dict(locked, query="other")))
+            self.assertFalse(control_snapshot(root, row, dict(locked, geography="another state")))
+            self.assertFalse(control_snapshot(root, dict(row, eligible=1), locked))
+            self.assertFalse(control_snapshot(root, dict(row, binarySha256="c"*64), locked))
+            meta["ui"]["shortlistIds"].reverse()
+            path.with_suffix(".json").write_text(json.dumps(meta))
+            self.assertFalse(control_snapshot(root, row, locked))
 
     def test_extension_and_contact_review_required_for_credit(self):
         item = dict(value="3035550110 ext. 21", location="Denver", purpose="company_main",

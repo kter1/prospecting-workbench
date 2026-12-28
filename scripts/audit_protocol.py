@@ -19,7 +19,9 @@ For both trials finish discovery.csv and confirmed.csv first, then use
 * source-before.jsonl and source-after.jsonl use reconcile() below. Include every
   input, even rejected and failed records. Both require binarySha256 and
   account, with provider and record matching business_observations.
-* cross.jsonl uses the six named cross_checks() cohorts with human-scored totals.
+* cross.jsonl uses the six named cohorts plus unseen, with human-scored totals.
+  Each row names its native snapshot.sqlite3 in snapshot, relative to DIR.
+  Keep its manifest.json and snapshot.json alongside the database.
 * no-site.jsonl covers the 30 frozen IDs with observed outcome and source URLs.
 * gains.jsonl describes ablations in at least two non-Washington jurisdictions.
 Do not put these files, review sheets, or answers in source control.
@@ -208,10 +210,39 @@ def all_inputs(snapshot, expected_hash, before):
     return bool(saved) and saved <= listed
 
 
+def control_snapshot(folder, row, locked):
+    """Bind each control to its actual UI, eligible pool, build and approved search."""
+    path = folder / row["snapshot"]
+    if (path.name != "snapshot.sqlite3" or not path.is_file()
+            or Path(str(path) + "-wal").exists() or digest(path) != row["snapshotSha256"]):
+        return False
+    manifest = read(path.parent / "manifest.json")
+    settings = manifest["settings"]
+    if (manifest["phases"] != ["snapshot"] or manifest["binarySha256"] != row["binarySha256"]
+            or (row["cohort"] == "unseen" and any(
+                settings[k] != locked[k] for k in ("query", "geography")))):
+        return False
+    meta = read(path.with_suffix(".json"))
+    event = meta["ui"]
+    observed = describe(path, event, meta["capturedAt"])[0]
+    if (any(meta.get(k) != v for k, v in observed.items())
+            or event.get("run") != observed["run"] or event.get("event") != "snapshot"
+            or event.get("result") != "pass" or event.get("status") != "complete"
+            or observed["status"] != "complete" or not observed["sameOrder"]
+            or not observed["sameTotals"] or observed["counts"]["qualified"] != row["eligible"]
+            or len(observed["shortlist"]) != row["shortlist"]
+            or observed["settings"]["geography"] != settings["geography"]):
+        return False
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        return db.execute("SELECT query FROM search_runs").fetchone()[0] == settings["query"]
+
+
 def cross_checks(rows, build):
     """Check denominators for manually reviewed niche trials without national volume targets."""
-    required = {"tv", "literary", "restaurant", "research", "trades", "scheduling"}
-    if Counter(r["cohort"] for r in rows) != Counter(required):
+    required = {"tv", "literary", "restaurant", "research", "trades", "scheduling", "unseen"}
+    if (Counter(r["cohort"] for r in rows) != Counter(required)
+            or len({r["snapshotSha256"] for r in rows}) != len(required)):
         return False
     for row in rows:
         if (row["binarySha256"] != build or not valid_hash(row["snapshotSha256"])
@@ -314,7 +345,10 @@ def attest(snapshot, output, result, folder, validate):
             "Mixed baseline builds")
     result["markets"] = markets
     gates["holdouts"] = passed
-    gates["crossMarket"] = cross_checks(lines(folder / "cross.jsonl"), build)
+    controls = lines(folder / "cross.jsonl")
+    locked = read(panel / "unseen.json")
+    gates["crossMarket"] = (cross_checks(controls, build)
+                            and all(control_snapshot(folder, row, locked) for row in controls))
     gates["noSite"] = no_site(panel, lines(folder / "no-site.jsonl"))
     gains = lines(folder / "gains.jsonl")
     gates["sourceGains"] = len({r["state"] for r in gains
