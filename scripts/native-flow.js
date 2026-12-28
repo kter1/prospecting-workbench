@@ -268,6 +268,7 @@
     );
     await report("Follow-up date entered. Saving the review");
     await saveReview();
+    await report("Review saved. Checking the due follow-up in Today");
     await nav("Today");
     const due = ".today-tasks .today-pane:first-child";
     await click(firstCompany, due);

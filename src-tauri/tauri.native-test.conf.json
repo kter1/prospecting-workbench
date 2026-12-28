@@ -8,7 +8,8 @@
         "title": "Prospector • isolated workflow test",
         "width": 1360,
         "height": 840,
-        "focus": false
+        "focus": false,
+        "backgroundThrottling": "disabled"
       }
     ]
   }
