@@ -567,8 +567,9 @@ pub(crate) async fn lookup(state: &crate::AppState, run: &str, account: &Account
     };
     let id = &account.id;
     let observation = |c: &Connection| -> AppResult<Option<String>> {
-        Ok(c.query_row("SELECT details_json FROM business_observations WHERE account_id=?1 AND source IN ('Overture Places','OpenStreetMap',?2)
-        ORDER BY source=?2, observed_at DESC LIMIT 1",
+        Ok(c.query_row("SELECT details_json FROM business_observations WHERE account_id=?1 AND source IN ('Overture Places','OpenStreetMap',?2,
+            'Oregon Construction Contractors Board','NYC Department of Buildings','California Contractors State License Board')
+        ORDER BY source NOT IN ('Overture Places','OpenStreetMap'), observed_at DESC LIMIT 1",
         params![id,crate::overture::WA_LABEL],|r|r.get(0)).optional()?)
     };
     let version = |c: &Connection| -> AppResult<_> {
@@ -597,7 +598,10 @@ pub(crate) async fn lookup(state: &crate::AppState, run: &str, account: &Account
         let Some(raw) = observation(&c)? else {
             return Ok(());
         };
-        (raw, version(&c)?)
+        (
+            raw,
+            (version(&c)?, crate::workflow::check_version(&c, run, id)?),
+        )
     };
     let listed: DiscoveryResult = serde_json::from_str(&raw)?;
     let v = listed.provenance.as_ref().unwrap_or(&Value::Null);
@@ -615,6 +619,30 @@ pub(crate) async fn lookup(state: &crate::AppState, run: &str, account: &Account
         )
         .await
     };
+    // A recheck of a direct feed is not a second source. If a license
+    // changes hands, never attach the replacement business to this office.
+    let registry = registry.map(|mut rows| {
+        if v["locationBasis"] == "registered_address" {
+            rows.retain(|row| {
+                row.source == listed.source
+                    && row.source_external_id == listed.source_external_id
+                    && row.location == listed.location
+                    && row.company_name == listed.company_name
+            });
+            for row in &mut rows {
+                if let Some(meta) = row.provenance.as_mut() {
+                    meta["locationBasis"] = json!("registered_address");
+                    meta["verifiedTrade"] = v["verifiedTrade"].clone();
+                    if v["phoneConflict"] == true {
+                        meta["phoneConflict"] = json!(true);
+                        meta["phoneIndependent"] = json!(false);
+                        row.business_phone = None;
+                    }
+                }
+            }
+        }
+        rows
+    });
     let mut records = crate::public_claims::lookup(&state.client, account, &listed).await;
     let source_error = match registry {
         Ok(rows) => {
@@ -628,10 +656,10 @@ pub(crate) async fn lookup(state: &crate::AppState, run: &str, account: &Account
     }
     let mut c = state.connection()?;
     let tx = c.transaction()?;
-    if version(&tx)? != before
+    if !crate::workflow::lookup_allowed(&tx, run, id)?
+        || (version(&tx)?, crate::workflow::check_version(&tx, run, id)?) != before
         || observation(&tx)?.as_ref() != Some(&raw)
         || search_run_is_cancelled(&tx, run)?
-        || !crate::workflow::lookup_allowed(&tx, run, id)?
         || get_package(&tx, id)?.suppressed
     {
         return Ok(());

@@ -11,6 +11,8 @@ mod contacts;
 mod purpose;
 #[cfg(test)]
 mod regressions;
+#[cfg(test)]
+mod replay;
 mod size;
 mod tv;
 pub(crate) use contacts::{contact_evidence_ids, verified_site};
@@ -114,7 +116,9 @@ fn place_site_matches(package: &ProspectPackage) -> bool {
         .collect::<Vec<_>>()
         .join(" ");
     let pages = matcher::normalized(&pages);
+    // A national suffix must not turn a brand word into a city token.
     let location = matcher::normalized(package.account.location.as_deref().unwrap_or(""));
+    let location = location.strip_suffix(" united states").unwrap_or(&location);
     let area = location.split_whitespace().collect::<HashSet<_>>();
     let mut distinctive = HashSet::new();
     let mut local_only = false;
@@ -1272,6 +1276,9 @@ mod tests {
             "Previously eligible {total}, retained {retained}, distinct retained domains {}",
             domains.len()
         );
+        if std::env::var_os("PROSPECTOR_AUDIT_ROUTES").is_some() {
+            super::replay::audit(&c, &run, total);
+        }
     }
 
     pub(super) fn package() -> ProspectPackage {

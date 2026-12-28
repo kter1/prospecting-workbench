@@ -1783,3 +1783,92 @@ fn branch_requires_corroboration_before_sharing_a_qualified_route() {
     .unwrap();
     assert_eq!(refresh(&branch).state, "qualified");
 }
+
+#[test]
+fn sixty_to_sixty_one_preserves_the_cutover_row_and_shortlist() {
+    let mut c = open(Path::new(":memory:")).unwrap();
+    let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+    let mut ids = (0..60)
+        .map(|i| seed_ranked_candidate(&mut c, &run, i, 92))
+        .collect::<Vec<_>>();
+    finalize_search_ranking(&c, &run, 70, 4, 10).unwrap();
+    let old = get_search_overview(&c, &run).unwrap();
+    assert_eq!(old.accounts.len(), 60);
+    assert!(old.page.is_none());
+    ids.push(seed_ranked_candidate(&mut c, &run, 60, 90));
+    finalize_search_ranking(&c, &run, 70, 4, 10).unwrap();
+    let now = get_search_overview(&c, &run).unwrap();
+    assert_eq!(now.page.unwrap().original.qualified, 61);
+    assert_eq!(
+        now.accounts
+            .iter()
+            .map(|a| &a.account.id)
+            .collect::<Vec<_>>(),
+        old.accounts
+            .iter()
+            .take(10)
+            .map(|a| &a.account.id)
+            .collect::<Vec<_>>()
+    );
+    let mut seen = std::collections::HashSet::new();
+    for offset in [0, 60] {
+        let p = get_search_page(
+            &c,
+            &run,
+            &SearchPageRequest {
+                limit: 60,
+                offset,
+                view: "qualified".into(),
+                audience: "original".into(),
+                order: "rank".into(),
+                focus: "all".into(),
+                filter: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p.accounts.len(), if offset == 0 { 60 } else { 1 });
+        for item in p.accounts {
+            assert!(seen.insert(item.account.id));
+        }
+    }
+    assert_eq!(seen, ids.into_iter().collect());
+}
+
+#[test]
+#[ignore = "Read a migrated, frozen private snapshot and measure actual page reads"]
+fn measure_snapshot_page_latency() {
+    let path = std::env::var_os("PROSPECTOR_AUDIT_DB").unwrap();
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let run: String = c
+        .query_row(
+            "SELECT id FROM search_runs WHERE (SELECT count(*) FROM search_runs)=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut timings = Vec::new();
+    for i in 0..24 {
+        let start = std::time::Instant::now();
+        let p = get_search_page(
+            &c,
+            &run,
+            &SearchPageRequest {
+                limit: 50,
+                offset: (i % 3) * 50,
+                view: ["all", "qualified", "checking", "watchlist"][i as usize % 4].into(),
+                audience: "original".into(),
+                order: "rank".into(),
+                focus: "all".into(),
+                filter: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(p.page.is_some());
+        timings.push(start.elapsed().as_millis());
+    }
+    timings.sort_unstable();
+    eprintln!(
+        "SQLite 24 page reads p50 {} ms, p95 {} ms, max {} ms",
+        timings[11], timings[22], timings[23]
+    );
+}

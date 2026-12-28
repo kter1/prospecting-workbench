@@ -210,6 +210,68 @@ fn page(
 mod tests {
     use super::*;
     #[test]
+    fn ccb_dual_classification_has_one_vote_and_retains_both_classes() {
+        let csv="license_number,license_type,lic_exp_date,full_name,address,city,state,zip_code,phone_number\n10001,RSC,09/12/2099,Example Plumbing LLC,21 TEST AVE,Salem,OR,97301,5035550201\n10001,CGC1,09/12/2099,Example Plumbing LLC,21 TEST AVE,Salem,OR,97301,5035550201";
+        for (body, agrees) in [
+            (csv.to_owned(), true),
+            (csv.replacen("5035550201", "5035550202", 1), false),
+        ] {
+            let index = parse(Source::Or, body.as_bytes()).unwrap();
+            let batch = page(
+                &index,
+                Source::Or,
+                "United States",
+                &["plumber".into()],
+                None,
+                192,
+            )
+            .unwrap();
+            assert_eq!(batch.rows.len(), 1);
+            let r = &batch.rows[0].1;
+            assert_eq!(
+                r.provenance.as_ref().unwrap()["classification"],
+                "CGC1, RSC"
+            );
+            assert_eq!(r.business_phone.is_some(), agrees);
+        }
+    }
+
+    #[test]
+    #[ignore = "set PROSPECTOR_OR_EDITION to an offline CCB CSV"]
+    fn replay_ccb_edition() {
+        let body = std::fs::read(std::env::var_os("PROSPECTOR_OR_EDITION").unwrap()).unwrap();
+        let index = parse(Source::Or, &body).unwrap();
+        let mut after = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut multi = 0;
+        loop {
+            let batch = page(
+                &index,
+                Source::Or,
+                "United States",
+                &["plumber".into(), "hvac".into()],
+                after,
+                192,
+            )
+            .unwrap();
+            for (_, r) in batch.rows {
+                let p = r.provenance.unwrap();
+                assert_eq!(p["verifiedTrade"], false);
+                multi += usize::from(p["classification"].as_str().unwrap().contains(", "));
+                assert!(seen.insert((r.external_id, r.company_name, r.location)));
+            }
+            let Some(cursor) = batch.next_cursor else {
+                break;
+            };
+            after = Some(serde_json::from_str(&cursor).unwrap());
+        }
+        assert_eq!(seen.len(), index.values().map(Vec::len).sum::<usize>());
+        eprintln!(
+            "Oregon registrations {} with multiple classes {multi}",
+            seen.len()
+        );
+    }
+    #[test]
     fn local_scope_cursor_and_disputed_switchboard() {
         let trades = vec!["plumber".to_owned()];
         assert!(supports(Source::Ny, "United States", &trades));

@@ -50,6 +50,9 @@ fn locality_is_not_a_brand_or_an_office_in_another_town() {
         ..p.evidence[0].clone()
     });
     assert!(!verified_site(&p));
+    p.account.name = "United Plumbing".into();
+    p.evidence[0].title = "United Plumbing of Newark".into();
+    assert!(verified_site(&p));
     p.account.name = "Acme Plumbing".into();
     p.evidence[0].title = "Acme Plumbing | Plumbing in Trenton, NJ".into();
     p.evidence[0].excerpt =

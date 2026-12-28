@@ -695,10 +695,16 @@ pub(crate) fn extract_facts(
                 .replace("mt. ", "mount ")
                 .replace("mt ", "mount ")
         });
-    for (line, _) in lines
-        .iter()
-        .filter(|(line, _)| {
-            line.chars().count() <= 500
+    // Keep short city headings (e.g. "Newark, NJ") even when they are
+    // too short for a signal. Ignore navigation fragments for fit.
+    for line in page
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && line.chars().count() <= 500
+                && !crate::safety::looks_like_embedded_instruction(line)
                 && (ISSUE.is_match(line)
                     || city.as_ref().is_some_and(|city| {
                         !city.is_empty()

@@ -428,6 +428,33 @@ fn parse(source: Source, body: &[u8]) -> AppResult<Index> {
     if rows.is_empty() {
         return Err(error("No usable active business rows."));
     }
+    // A single CCB license can have residential and commercial rows.
+    // Keep both classifications on the same office, never two phone votes.
+    if source == Source::Or {
+        for entries in rows.values_mut() {
+            entries.sort_unstable_by(|a, b| {
+                (&a.id, &a.address, &a.class).cmp(&(&b.id, &b.address, &b.class))
+            });
+            entries.dedup_by(|later, first| {
+                if later.id != first.id
+                    || later.name != first.name
+                    || later.address != first.address
+                    || later.zip != first.zip
+                    || later.expiration != first.expiration
+                {
+                    return false;
+                }
+                if later.phone != first.phone {
+                    first.phone = None;
+                }
+                if !first.class.split(", ").any(|s| s == later.class) {
+                    first.class.push_str(", ");
+                    first.class.push_str(&later.class);
+                }
+                true
+            });
+        }
+    }
     if source == Source::Wa {
         washington::suppress_shared_numbers(&mut rows);
     }
@@ -605,17 +632,17 @@ fn find(
         if phone.is_some() && e.phone.is_some() && !same_phone {
             return false;
         }
-        if address.is_some() && e.address.is_some() && !same_address && !same_phone {
+        if address.is_some() && e.address.is_some() && !same_address {
             return false;
         }
-        same_phone
-            || same_address
-            || (key(company).len() >= 10 && phone.is_none() && address.is_none())
+        same_phone || same_address
     });
     let Some(e) = matches.next() else {
         return vec![];
     };
-    if matches.any(|other| other.address != e.address || other.phone != e.phone) {
+    if matches.any(|other| {
+        other.operator_id != e.operator_id || other.address != e.address || other.phone != e.phone
+    }) {
         return vec![];
     }
     vec![record(source, e, if plumbing { "plumber" } else { "hvac" })]
@@ -807,6 +834,26 @@ mod tests {
                 None,
             )
         };
+        assert!(find(
+            &index,
+            Source::Ny,
+            "Example Plumbing",
+            "Brooklyn",
+            true,
+            None,
+            None
+        )
+        .is_empty());
+        assert!(find(
+            &index,
+            Source::Ny,
+            "Example Plumbing",
+            "Brooklyn",
+            true,
+            Some("2125550201"),
+            Some("different")
+        )
+        .is_empty());
         assert!(get("Queens", "2125550201", true).is_empty());
         assert!(get("Brooklyn", "2125550220", true).is_empty());
         assert!(get("Brooklyn", "2125550201", false).is_empty());
