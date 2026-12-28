@@ -78,7 +78,7 @@ pub struct SearchRunAccountUpdate<'a> {
 
 /// The schema version this build reads and writes, stored in SQLite's
 /// `user_version`. Raise it by adding a migration to [`MIGRATIONS`].
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// One step from the previous schema version to `version`.
 struct Migration {
@@ -120,6 +120,14 @@ const MIGRATIONS: &[Migration] = &[
         transactional: true,
         run: |connection| {
             connection.execute_batch(include_str!("../../migrations/006_verification.sql"))?;
+            Ok(())
+        },
+    },
+    Migration {
+        version: 5,
+        transactional: true,
+        run: |connection| {
+            connection.execute_batch(include_str!("../../migrations/007_reviews.sql"))?;
             Ok(())
         },
     },

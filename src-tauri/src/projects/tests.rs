@@ -199,7 +199,9 @@ fn workspace_moves_all_projects_together_and_keeps_wal_rollback_data() {
     // Place schema-2 edits in the write-ahead log.
     for c in [&old, &sibling] {
         c.execute_batch(
-            "DROP TABLE operator_decisions; DROP TABLE operator_history; DROP TABLE contact_observations; DROP TABLE business_observations;
+            "DROP VIEW reviewed_operators; DROP VIEW review_holds; DROP TABLE review_changes;
+            DROP INDEX watch_by_run; ALTER TABLE watch_entries DROP COLUMN next_source; ALTER TABLE watch_entries DROP COLUMN last_attempt_at;
+            DROP TABLE operator_decisions; DROP TABLE operator_history; DROP TABLE contact_observations; DROP TABLE business_observations;
             DROP TABLE discovery_locations;
             DROP INDEX run_stage_totals; DROP INDEX hidden_accounts; DROP INDEX passed_accounts;
             DROP INDEX run_tier; DROP INDEX run_ranking; DROP INDEX worker_queue;
@@ -229,7 +231,7 @@ fn workspace_moves_all_projects_together_and_keeps_wal_rollback_data() {
     assert_eq!(
         a.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     assert_eq!(fs::read(saved).unwrap(), old_bytes);
     assert_eq!(fs::read(wal).unwrap(), wal_bytes);
@@ -265,7 +267,7 @@ fn incomplete_workspace_and_interrupted_stage_never_replace_a_project() {
         upgrade::activate(base).is_err(),
         "refuse to initialize a missing catalog member"
     );
-    assert!(!base.join("workspace-v4").exists());
+    assert!(!base.join("workspace-v5").exists());
     assert_eq!(db::list_accounts(&c).unwrap().len(), 1);
     let other = open_project(base, &id).unwrap();
     other.pragma_update(None, "user_version", 99).unwrap();
@@ -273,8 +275,8 @@ fn incomplete_workspace_and_interrupted_stage_never_replace_a_project() {
         upgrade::activate(base).is_err(),
         "a newer project blocks activation of every copy"
     );
-    assert!(!base.join("workspace-v4").exists());
-    other.pragma_update(None, "user_version", 4).unwrap();
+    assert!(!base.join("workspace-v5").exists());
+    other.pragma_update(None, "user_version", 5).unwrap();
     let (new, _lease) = upgrade::activate(base).unwrap();
     assert_eq!(
         db::list_accounts(&open_project(&new, "default").unwrap())

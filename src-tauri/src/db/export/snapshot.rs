@@ -7,7 +7,7 @@ use super::*;
 use rusqlite::types::Value as SqlValue;
 use serde_json::json;
 
-pub(super) const VERSION: u64 = 6;
+pub(super) const VERSION: u64 = 7;
 use std::io::{BufRead, Read, Write};
 
 // Only these local tables can be written. No SQL identifiers come from JSON.
@@ -39,6 +39,7 @@ const TABLES: &[(&str, &str)] = &[
     ("contact_observations", "contactObservations"),
     ("operator_decisions", "operatorDecisions"),
     ("operator_history", "operatorHistory"),
+    ("review_changes", "reviewChanges"),
 ];
 
 fn invalid(section: &str) -> AppError {
@@ -116,6 +117,19 @@ impl<'a> Target<'a> {
 
         Ok(Self { schema, insert })
     }
+    fn push_versioned(&mut self, record: &Value, key: &str, old: bool) -> AppResult<()> {
+        if old && key == "watchEntries" {
+            let mut upgraded = record.clone();
+            let row = upgraded.as_object_mut().ok_or_else(|| invalid(key))?;
+            for col in ["last_attempt_at", "next_source"] {
+                if row.insert(col.into(), Value::Null).is_some() {
+                    return Err(invalid(key));
+                }
+            }
+            return self.push(&upgraded, key);
+        }
+        self.push(record, key)
+    }
     fn push(&mut self, record: &Value, key: &str) -> AppResult<()> {
         let row = record
             .as_object()
@@ -157,7 +171,8 @@ pub(super) fn restore(connection: &mut Connection, doc: &Value) -> AppResult<()>
     let v4 = doc["contractVersion"] == 4;
     for &(table, key) in TABLES {
         if (v4 && table == "discovery_locations")
-            || (doc["contractVersion"] != VERSION && verification_table(table))
+            || (doc["contractVersion"].as_u64().unwrap_or(0) < 6 && verification_table(table))
+            || (doc["contractVersion"] != VERSION && table == "review_changes")
         {
             continue;
         }
@@ -178,7 +193,7 @@ pub(super) fn restore(connection: &mut Connection, doc: &Value) -> AppResult<()>
                     .insert("related".into(), Value::from(0));
                 target.push(&upgraded, key)?;
             } else {
-                target.push(record, key)?;
+                target.push_versioned(record, key, doc["contractVersion"] != VERSION)?;
             }
         }
     }
@@ -248,6 +263,8 @@ pub(super) fn finish_restore(tx: &Connection) -> AppResult<()> {
 // No document-size limit for the native path. Bound untrusted lines before
 // parsing. A successful export always respects the same limit as import.
 pub(super) const HEADER: &str =
+    r#"{"format":"prospecting-workbench-export","contractVersion":7,"stream":true}"#;
+pub(super) const V6: &str =
     r#"{"format":"prospecting-workbench-export","contractVersion":6,"stream":true}"#;
 fn verification_table(name: &str) -> bool {
     matches!(
@@ -302,14 +319,15 @@ pub fn restore_stream(c: &mut Connection, mut input: impl BufRead) -> AppResult<
     let mut line = Vec::new();
     read_line(&mut input, &mut line)?;
     let legacy = line.strip_suffix(b"\n") == Some(PREVIOUS.as_bytes());
-    if !legacy && line.strip_suffix(b"\n") != Some(HEADER.as_bytes()) {
+    let old = legacy || line.strip_suffix(b"\n") == Some(V6.as_bytes());
+    if !old && line.strip_suffix(b"\n") != Some(HEADER.as_bytes()) {
         return Err(invalid("backup header"));
     }
     let tx = c.transaction()?;
     tx.pragma_update(None, "defer_foreign_keys", true)?;
     delete_all(&tx)?;
     for &(table, key) in TABLES {
-        if legacy && verification_table(table) {
+        if (legacy && verification_table(table)) || (old && table == "review_changes") {
             continue;
         }
         let mut target = Target::new(&tx, table)?;
@@ -327,7 +345,7 @@ pub fn restore_stream(c: &mut Connection, mut input: impl BufRead) -> AppResult<
                 break;
             }
             hash.update(&line);
-            target.push(&record, key)?;
+            target.push_versioned(&record, key, old)?;
             count += 1;
         }
     }

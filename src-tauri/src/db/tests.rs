@@ -692,7 +692,7 @@ fn version_one_exports_remain_importable() {
     });
     restore_json(&mut connection, &export.to_string()).unwrap();
     assert!(list_accounts(&connection).unwrap().is_empty());
-    assert_eq!(export_json(&connection).unwrap()["contractVersion"], 6);
+    assert_eq!(export_json(&connection).unwrap()["contractVersion"], 7);
 }
 
 #[test]
