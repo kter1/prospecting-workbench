@@ -224,3 +224,66 @@ git bundle verify artifacts/prospector-tested.bundle
 git clone --branch codex/prospector-intelligence artifacts/prospector-tested.bundle ../prospector-tested-recovery
 git -C ../prospector-tested-recovery switch --detach rollback/before-discovery-qwen-69178b7
 ```
+
+## Shortlist-first Discovery
+
+The search plan lets you keep matches within 4 points (Tight, the default),
+10 points (Balanced) or 20 points (Wide) of the leading score. Each match
+must still pass the evidence and contact checks and clear the qualification
+threshold, which defaults to 70. The result limit still applies.
+
+On the Watchlist, choose **See qualified** to separate matches outside the
+shortlist from companies missing evidence. **Review wider shortlist** estimates
+the count using the last assessment. Check the range and result limit before
+approving. Re-scoring uses the same companies. Updated policies and rule edits
+can change the result. **Review & run again** starts from the approved criteria
+and looks for new companies after you confirm.
+
+### One live comparison
+
+These are three public searches on December 27, 2026. Each row uses the same
+pages and a limit of ten for both settings. The test re-ranked the saved
+assessments in a temporary transaction, then rolled it back.
+
+| Search | Candidates | With page evidence | Tight | Wide |
+| --- | ---: | ---: | ---: | ---: |
+| Denver plumbers | 31 | 16 | 1 | 9 |
+| Phoenix HVAC | 50 | 15 | 2 | 10 |
+| US producers open to TV queries | 50 | 30 | 1 | 1 |
+
+Only [Zero Gravity Management](https://www.zerogravitymanagement.com/contact-us/)
+had a verified TV query route. Five additional producers had relevant policy
+evidence on the Watchlist. Check current instructions before reaching out.
+Public sites and map services can be unavailable. Counts measure rule matches,
+and cannot predict replies or sales.
+
+To reproduce the comparison with current public data, run
+
+```sh
+PROSPECTOR_PILOT=1 cargo test --locked --manifest-path src-tauri/Cargo.toml live_search_yield_eval -- --ignored --nocapture
+```
+
+### Desktop verification
+
+At `4ddcfe6`, 207 Rust tests and 72 frontend tests passed. Four optional
+Rust tests were skipped by default. The live comparison above ran separately.
+The isolated macOS app completed both project workflows with and without
+the local model. Qwen saved cited drafts for both fictional companies. The
+test verified that each draft required review and that notes, suppression
+and project separation survived a reload. No outreach was sent.
+
+### Restore the previous Discovery version
+
+This update adds no database migration. The local Apple Silicon debug build
+at `artifacts/Prospector Discovery.app` uses the normal app identity. Quit
+older copies and back up project data as described above before switching
+builds. The ad hoc signature is local and the app has no Apple notarization.
+
+The local bundle contains source history only. Restore the previous code
+in a separate directory with these commands.
+
+```sh
+git bundle verify artifacts/prospector-discovery.bundle
+git clone --branch codex/prospector-intelligence artifacts/prospector-discovery.bundle ../prospector-discovery-recovery
+git -C ../prospector-discovery-recovery switch --detach rollback/before-shortlist-78bdef1
+```
