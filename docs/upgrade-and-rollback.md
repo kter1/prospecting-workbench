@@ -1,5 +1,43 @@
 # Upgrade and rollback
 
+## Verification across markets
+
+Branch `codex/verification-across-markets` starts at `75e1bcd`. The local tag
+`rollback/before-markets-75e1bcd` and complete Git bundle preserve that version.
+The private copies in `artifacts/markets` are ignored by Git. Keep the entire
+folder private and backed up independently of the repository.
+
+Use the tagged starting point for rollback. Some intermediate commits depend
+on follow-up changes in other modules. Only the starting point and the
+completed branch are intended as restore targets. A Git bundle contains
+source history. It does not contain the private database or the macOS app.
+
+The new build stages a complete `workspace-v5` and switches directories after
+validation. It prefers `workspace-v4`, then `workspace-v3`, then original
+storage. A missing catalog in an existing workspace stops the upgrade.
+This machine had a legacy SQLite database with WAL and SHM sidecars and no
+project catalog. The original data directory was left in place.
+
+1. Before switching, export each changed project from Settings as a v7
+   JSONL backup. Quit the app and save a separate private copy of its entire
+   data directory including catalogs, projects and SQLite sidecars.
+2. To use the old code in a separate checkout, run the commands below from the
+   repository root. The preserved macOS app is in `artifacts/markets/previous.app`.
+   Keep each release pointed at its own workspace. Never overwrite newer files
+   with an older backup. The earlier release cannot read v7 exports.
+3. Reconcile later suppressions, contact history and corrections before
+   acting on old results. An older copy has no knowledge of these changes.
+4. To return, quit the old release and open this release with its preserved
+   `workspace-v5`. The importer accepts previous project backups. Restore into
+   a blank project, verify restrictions and explicitly re-enable any schedules.
+
+```sh
+git bundle verify artifacts/prospector-before-markets-75e1bcd.bundle
+git clone artifacts/prospector-before-markets-75e1bcd.bundle ../prospector-before-markets
+git -C ../prospector-before-markets switch --detach rollback/before-markets-75e1bcd
+git -C ../prospector-before-markets rev-parse HEAD
+```
+
 ## Verified prospects
 
 Branch `codex/verified-prospects` starts at `e2de2e9`. The local tag

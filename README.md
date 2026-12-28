@@ -12,8 +12,17 @@ The shortlist shows up to ten matches for review. Open all discoveries to
 see pending businesses, related markets and locations still being checked.
 Each usable contact needs a published source. A business without a website
 needs two independent sources for the same business phone and location.
-Read the [verification trial and remaining accuracy gaps](docs/verification-trial.md)
-before relying on the results.
+The [cross-market trial](docs/market-trial.md) missed the 95% accuracy
+target. Review the office, purpose and supporting quotes before using
+a contact, including one marked verified.
+
+Use **Wrong office** or **Wrong fit** in the evidence panel to hold a
+recommendation. Select two or more locations to preview **Same business**
+or **Separate operators**. The preview lists every affected office. The
+correction applies to this search in this project. Open **Excluded** to
+undo it. Undo uses current evidence and keeps contact blocks in place.
+**Export verified contact** saves permitted routes and citations locally.
+The full project backup includes private records and is unsuitable for outreach.
 
 For a TV pitch, start with [how producer policies are checked](docs/tv-discovery.md)
 and the [official source review](docs/tv-source-review.md). A verified query
