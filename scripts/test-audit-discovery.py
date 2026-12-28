@@ -88,6 +88,37 @@ def read_csv(path):
 
 
 class AuditTests(unittest.TestCase):
+    def test_source_overlap_requires_unchanged_payload_and_keeps_shared_memberships(self):
+        from audit_snapshot import digest
+        from audit_sources import compare_sources
+        with tempfile.TemporaryDirectory() as folder:
+            before = Path(folder) / "before.sqlite3"
+            after = Path(folder) / "after.sqlite3"
+            for path, value in ((before, "older"), (after, "newer")):
+                prepare(path, 62)
+                with closing(sqlite3.connect(path)) as db:
+                    db.executemany("INSERT INTO business_observations VALUES(?,?,?,?,?,?)", [
+                        ("1", "1", "registry", "1", "today", "{}"),
+                        ("2", "1", "map", "2", "today", "{}"),
+                        ("3", "2", "registry", "3", "today", json.dumps(value)),
+                        ("4", "63", "map", "4", "today", "{}")])
+                    db.commit()
+                path.with_suffix(".json").write_text(json.dumps({"snapshotSha256": digest(path)}))
+            report = compare_sources(before, after)
+            self.assertEqual(report["identicalRecords"], 3)
+            self.assertEqual(report["baselineOnly"], 1)
+            self.assertEqual(report["candidateOnly"], 1)
+            sources = report["candidate"]["sources"]
+            self.assertEqual(sources["registry"]["overlap"], 1)
+            self.assertEqual(sources["map"]["linked"], 1)
+            self.assertEqual(sources["registry"]["withoutExclusive"]["candidates"], 61)
+            self.assertEqual(sources["map"]["withoutExclusive"]["candidates"], 62)
+            self.assertGreater(report["candidate"]["missingSourceLinks"], 0)
+            self.assertNotIn("Shop 1", json.dumps(report))
+            after.with_suffix(".json").write_text(json.dumps({"snapshotSha256": "a"*64}))
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                compare_sources(before, after)
+
     def test_name_diagnostic_keeps_no_site_and_removes_both_collisions(self):
         screen = runpy.run_path(str(HERE / "audit-discovery.py"))["name_screen"]
         names = ["Coast Heating", "Coast Heating", "Brook Plumbing", "ABC Plumbing Supply",
