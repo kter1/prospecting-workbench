@@ -6,6 +6,120 @@ two restarts. The 95% goal applies separately to business identities, primary
 contacts and every contact offered as usable. No automated count establishes
 accuracy. This report distinguishes the observations from the evidence review.
 
+## Latest live US run
+
+After the office, scheduling and evidence corrections, the desktop test
+repeated the AI receptionist search from scratch with product code `07fada1`.
+It used the same query, threshold and sample rules described below.
+It reached 2,000 original candidates in 15.5 active seconds, 2,000 machine
+confirmations in 17.0 and three automatic matches in 18.5. Discovery was
+still running at both milestones.
+
+### Accuracy against the release criteria
+
+**Keep this build in development.** The machine reached the volume target.
+Independent AI-assisted review of the frozen results missed the quality goals.
+Unresolved records stayed in every denominator. No human certification or
+contact attempts took place.
+
+| Check | Supported | Required |
+| --- | ---: | ---: |
+| Original identities | 62/100 | 95/100 |
+| Exact primary contact usable at the right business and office | 54/60 (90%) | 57/60 |
+| All usable contact values, including alternates | 68/80 (85%) | 76/80 |
+| Two distinct facts attributable to the intended business | 50/60 | Measured separately |
+| Distinct operators with correct primary contact and both facts | 48/60 | 50 |
+| Actual shortlist meeting all three criteria | 8/10 | 10/10 |
+
+**Discovery.** The blind review checked 100 original candidates against the
+15,534-account pool. Seventeen failed, including six duplicates, five large
+employers, three closed or dissolved businesses, two suppliers or rental firms
+and a referral network. Of 21 unresolved cases, seven lacked identity evidence,
+seven lacked location evidence, four lacked proof of activity, two had disputed
+ownership and one lacked trade evidence. Exact employee counts were unavailable
+for 98 businesses. Size ranges could still establish an exclusion.
+Support was 21/22 Washington, 41/78 Places, 28/37 without sites, 34/63 with
+sites, 30/48 plumbing and 32/52 HVAC. No map listings were drawn.
+
+**Qualification.** The second review reread 146 pages across all 60 eligible
+results. Every displayed contact value appeared on a live page. Eight routes
+were for the wrong offices and four remained unresolved. Twelve of 12 emails
+and 56 of 68 phones were supported. Both facts were present on 52 sites and
+attributable to the intended business on 50. Forty-nine locations passed
+all checks. Two had distinct regional pages but the same legal name, leaving
+48 distinct operators. The first 50 yielded 41 passes. The shortlist misses
+were a different city's phone and a general advice excerpt.
+
+### Last correction and replay at `55ed114`
+
+One site listed eight numbers followed by parenthesized town names. The
+app offered seven wrong lines and omitted the correct Montgomery number.
+It had treated a postal box as another office address. The correction matches
+each phone to its own town when several appear in a list and keeps mailing
+boxes from overriding separate phone evidence.
+
+All 60 previously eligible businesses survived read-only rescoring. Only
+the contact set for the 43rd reviewed firm changed. Seven incorrect routes
+were held and the independently corroborated local number became primary.
+The company's service instructions, contact page and office list all supported
+it. Using the original verdicts plus that separate observation yields
+**55/60 primary contacts (91.7%)**, **69/74 total contacts (93.2%)** and
+**49 distinct operators** meeting the combined criteria. The shortlist
+remains 8/10. One wrong-market primary and four unresolved routes remain.
+
+This is a targeted replay on the same evidence that revealed the defect.
+It neither reruns live discovery nor provides a new accuracy estimate. No
+replacement rows were sampled. The original live results above stand. The
+independent Colorado and historical extraction checks retained their scores.
+
+### Breadth and timing
+
+| Milestone | Active seconds | Original | Related | Confirmed | Checked | Eligible | Shortlist |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Comparison | 437.7 | 9,125 | 4,243 | 2,337 | 464 | 50 | 10 |
+| Final review | 569.5 | 10,340 | 5,194 | 2,377 | 600 | 60 | 10 |
+
+The review covered 15,682 source records and 15,534 project accounts.
+The original audience included 3,846 businesses without a website, 415
+provisional locations in 126 groups and 7,548 pending identities. None
+of the 10,340 had a recorded employee band. Of 600 completed checks, 60
+were eligible, 315 needed review, 74 were rejected and 151 failed.
+Another eight checks were in progress. The 60 eligible businesses used
+59 domains. The 100-discovery sample included 37 businesses without sites.
+
+| First source | Original candidates | Machine-confirmed | Eligible |
+| --- | ---: | ---: | ---: |
+| Washington Labor & Industries | 2,206 | 2,206 | 0 |
+| Overture Places | 8,074 | 144 | 50 |
+| OpenStreetMap | 60 | 27 | 10 |
+
+**Duplicate sensitivity.** Holding both sides of all 13 flagged pairs leaves
+2,351 machine confirmations. Also holding 15 address-only pairs leaves
+2,321. Both scenarios still exceed the 2,000 volume goal. Eligible counts
+would fall to 57 and 56 respectively. Neither scenario affects the shortlist.
+The review retains all 60 eligible results in the denominator. Of the 2,377
+confirmed operators, 2,031 were still awaiting deeper research. Washington
+provided 93% of confirmations, all from active registrations.
+
+**Retention on comparable inputs.** All 13,416 Places IDs matched the
+corresponding first 13,416 baseline IDs as a set. The baseline read eight
+additional row groups in the same file and edition, accounting for all 518
+remaining baseline Places IDs. The two live map samples shared 48 of 60 IDs.
+Twelve differed on each side. Twelve of 15 map requests failed across mirrors.
+Original versus related assignments were identical for all 13,464 shared
+source IDs. These observations leave map coverage and unvisited areas open.
+
+**Desktop reliability.** Both pinned milestone snapshots matched the UI totals
+and exact shortlist order. The app quit at 1.9 seconds during import and 6.1
+seconds during research. Two more checks completed between the second quit
+signal and that diagnostic copy. It was excluded from scoring. The same search
+resumed with zero lost memberships, evidence or jobs. Rank 11 was saved,
+filtered and reopened. The last copy had 10,488 original candidates and one
+saved result. All five copies passed hash, SQLite integrity and foreign-key
+checks. The review copy was 130,392,064 bytes. Its SHA-256 starts with
+`7d6a0b04444ae58f`. Private evidence is under `artifacts/verification/pinned`.
+The independent local Qwen fixture also passed on the tested build.
+
 ## What the seller can rely on
 
 * Discovery keeps identifiable businesses, including listings without websites.
@@ -29,7 +143,7 @@ accuracy. This report distinguishes the observations from the evidence review.
   Verify shared numbers, parent companies and franchise boundaries before
   acting. Manual review remains necessary even with a valid citation.
 
-## National AI receptionist test
+## Test design and earlier national attempts
 
 > I sell an AI receptionist to small businesses like plumbing and HVAC companies
 
@@ -37,8 +151,8 @@ The test submitted the normal desktop form in an empty US project. Original
 markets were plumbing and HVAC, threshold 70, quality band 4, shortlist 10.
 There were no fixtures, model calls, paid services, messages or form submissions
 to prospects. Known employers over 50 were outside scope. Unknown size stayed
-in discovery. All 9,125 original account size fields were unknown at the final
-checkpoint. Being small remains unverified without separate evidence.
+in discovery. All 9,125 original account size fields were unknown at the
+`21d94be` checkpoint. Being small remains unverified without separate evidence.
 
 | Build and observation | Active seconds | Original | Related | Confirmed original operators | Checked | Eligible | Shortlist |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -73,7 +187,7 @@ It cannot establish service territory or eligibility to contact. Twelve of
 all US coverage. Ten possible collisions across confirmed operators were flagged
 for review. The machine count precedes final manual duplicate adjudication.
 
-## Evidence review
+## Earlier evidence review at `21d94be`
 
 **The release criteria were missed.** The following are independent AI-assisted
 diagnostics on the frozen results, with no human certification.
@@ -264,7 +378,7 @@ Run validation only after independent reviewers complete the generated sheets.
 Start with the blind discovery and pool sheets. Then check the primary and
 every displayed alternate, two distinct citations, duplicates and exact
 shortlist membership. Keep the raw database, citations and sheets private.
-The archived local copy is under `artifacts/verification/frozen`. The review
+The earlier local copy is under `artifacts/verification/frozen`. Its review
 checkpoint SHA-256 starts with `0f14f2a54badb745`.
 
 The optional `PROSPECTOR_CSLB_LICENSE_MASTER_CSV` path accepts an official
@@ -274,10 +388,10 @@ California License Master CSV under 160 MiB modified within 30 days.
 `association`, `chamber`, `booking` and `registry`. The app checks the live
 page and its scope. The file itself supplies no proof or independent phone vote.
 
-The national checkpoint also predates changes preserving the age of cached
+The earlier checkpoint also predates changes preserving the age of cached
 registry evidence, checking direct Washington registrations by license and
 operator, and keeping research institution relationships separate. These have
-focused tests. A new national review is needed before making a release claim.
+focused tests. The latest national run used those changes.
 
 ## Release decision
 
