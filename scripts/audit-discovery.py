@@ -16,22 +16,18 @@ from pathlib import Path
 import re
 import sqlite3
 import unicodedata
+import tempfile
+
+from audit_snapshot import digest, groups, has_decisions, read_run
+from audit_review import REVIEW, ROUTE, COLLISION, validate_reviews
 
 SEED = 56823
 TARGET = 100
-FIT = 50
+FIT = 60
 
 
 def normalized(value):
     return "".join(c for c in unicodedata.normalize("NFKD", value or "").lower() if c.isalnum())
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def rank(run, group, key):
@@ -71,27 +67,6 @@ def draw(rows, run):
         for i in range(n):
             sample.append(group[(offset + i * len(group)) // n])
     return sorted(sample, key=lambda r: rank(run, "review", r["id"]))
-
-
-def population(db, run, threshold):
-    # Mirrors db/search_runs/pages.rs for an isolated empty project. The
-    # benchmark has no other projects or shared suppressions.
-    rows = db.execute("""
-        SELECT a.id,a.name,a.domain,a.website_url,a.location,a.employee_band,a.industry,
-               ra.discovery_source,ra.discovery_reason,ra.related,ra.score,ra.result_tier,
-               ra.state,ra.created_at,ra.matched_features_json,
-               (ra.state='qualified' AND ra.assessment_ok=1
-                AND ra.evidence_confidence IN ('medium','high') AND ra.score>=?
-                AND a.trashed_at IS NULL AND a.status!='suppressed'
-                AND NOT EXISTS(SELECT 1 FROM suppressions WHERE account_id=a.id)
-                AND NOT EXISTS(SELECT 1 FROM prospect_notes WHERE account_id=a.id AND decision='pass')
-               ) AS eligible
-        FROM search_run_accounts ra JOIN accounts a ON ra.account_id=a.id
-        WHERE ra.search_run_id=?
-        ORDER BY CASE WHEN ra.result_tier='strong' THEN 0 ELSE 1 END,
-                 ra.score DESC,ra.created_at,a.id
-    """, (threshold, run))
-    return [dict(r) for r in rows]
 
 
 def index_duplicates(db, cohort):
@@ -164,12 +139,20 @@ def review(db, row, conflicts, companies):
         SELECT source_name,source_url,external_id,location FROM discovery_locations
         WHERE account_id=? ORDER BY source_name,source_url""", (account,))]
     evidence = {r["id"]: dict(r) for r in db.execute("""
-        SELECT id,excerpt,source_url,retrieved_at,quality_flags,retired_at,source_kind
+        SELECT id,excerpt,source_url,retrieved_at,quality_flags,retired_at,source_kind,freshness
         FROM evidence WHERE account_id=? ORDER BY retrieved_at DESC,id""", (account,))}
     features = json.loads(row["matched_features_json"])
     size = next((f for f in features if f["ruleId"] == "company_size"), {})
     contacts = [dict(c) for c in db.execute("""
-        SELECT kind,value,evidence_id FROM contacts WHERE account_id=? ORDER BY kind,value""", (account,))]
+        SELECT id,kind,value,evidence_id FROM contacts WHERE account_id=? ORDER BY kind,value,id""", (account,))]
+
+    observations = []
+    if has_decisions(db):
+        observations = [dict(o) for o in db.execute("""
+            SELECT o.value,o.evidence_id,c.id contact_id FROM contact_observations o
+              JOIN evidence e ON e.id=o.evidence_id AND e.account_id=o.account_id
+              LEFT JOIN contacts c ON c.account_id=o.account_id AND c.value=o.value
+            WHERE o.account_id=? AND e.retired_at IS NULL ORDER BY o.value,o.evidence_id""", (account,))]
 
     def cite(key):
         item = evidence.get(key)
@@ -184,7 +167,22 @@ def review(db, row, conflicts, companies):
         return f'{feature["label"]} — {quotes or "Missing citation"}'
 
     signs = [signal(f) for f in features if f["component"] == "signal" and f["pointsAwarded"] > 0]
-    routes = [f'{c["kind"]} {c["value"]} — {cite(c["evidence_id"])}' for c in contacts]
+    usable = json.loads(row["usable_json"] or "{}")
+    primary = row["primary_contact_id"]
+    route_rows = []
+    for key in [primary] + sorted(k for k in usable if k != primary):
+        contact = next((c for c in contacts if c["id"] == key), {})
+        proofs = usable.get(key, [])
+        route_rows.append({
+            "company_id": account, "operator_id": row["operator_id"],
+            "route_id": key, "role": "primary" if key == primary else "alternate",
+            "kind": contact.get("kind"), "value": contact.get("value"),
+            "location": row["location"], "evidence_ids": json.dumps(proofs),
+            "citations": "\n".join(cite(e) for e in proofs)
+        })
+    routes = [f'{r["role"]} {r["kind"]} {r["value"]} — {r["citations"]}' for r in route_rows]
+    if not has_decisions(db):
+        routes = [f'unranked {c["kind"]} {c["value"]} — {cite(c["evidence_id"])}' for c in contacts]
     duplicate = {
         other: {"matches": matches, "name": companies[other]["name"],
                 "location": companies[other]["location"], "domain": companies[other]["domain"]}
@@ -201,11 +199,12 @@ def review(db, row, conflicts, companies):
             f'{item["name"]} ({item["location"]}) [{other}] {", ".join(item["matches"])}'
             for other,item in duplicate.items())
     }
-    fit = {"contact_and_source": "\n".join(routes), "first_signal": signs[0] if signs else "",
+    fit = {"operator_id": row["operator_id"], "primary_contact_id": primary,
+           "contact_and_source": "\n".join(routes), "first_signal": signs[0] if signs else "",
            "second_signal": signs[1] if len(signs)>1 else "",
            "other_signals": "\n".join(signs[2:])}
-    details = {"identity": identity, "sources": sources, "contacts": contacts,
-               "features": features, "evidence": evidence, "possible_duplicates": duplicate}
+    details = {"identity": identity, "routes": route_rows, "sources": sources, "contacts": contacts,
+               "features": features, "evidence": evidence, "observations": observations, "possible_duplicates": duplicate}
     return identity, fit, details
 
 
@@ -219,93 +218,132 @@ def audit(snapshot, output):
     if not snapshot.is_file() or Path(str(snapshot)+"-wal").exists():
         raise SystemExit("Use a closed SQLite backup from the isolated native-live driver.")
     before = digest(snapshot)
+    sidecar = snapshot.with_suffix(".json")
+    meta = json.loads(sidecar.read_text()) if sidecar.is_file() else {}
+    if meta and meta.get("snapshotSha256") != before:
+        raise SystemExit("Snapshot hash mismatch against the driver record.")
+    milestone = "early" if snapshot.stem.endswith("early") else (
+        "release" if snapshot.stem.endswith("checkpoint") else "diagnostic")
     uri = snapshot.resolve().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
-        report = collect(db, output)
+        # The baseline driver called the 2,000 / 50 milestone checkpoint.
+        if milestone == "release" and not has_decisions(db):
+            milestone = "early"
+        report = collect(db, output, milestone)
     if digest(snapshot) != before:
-        raise SystemExit("Snapshot changed. Discard these sheets and use an immutable copy.")
-    report["snapshotSha256"] = before
+        raise SystemExit("Snapshot changed during review preparation.")
+    report.update(snapshotSha256=before, capturedAt=meta.get("capturedAt"),
+                  sameTotals=meta.get("sameTotals"), sameOrder=meta.get("sameOrder"), milestone=milestone,
+                  driverSha256=digest(sidecar) if meta else None)
     with (output / "metrics.json").open("x", encoding="utf-8") as out:
         json.dump(report, out, indent=2, ensure_ascii=False)
     return report
 
 
-def collect(db, output):
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA trusted_schema=OFF")
-    runs = db.execute("""SELECT r.id,r.query,r.status,r.result_limit,b.json FROM search_runs r
-                        JOIN search_briefs b ON b.id=r.brief_id AND b.approved=1""").fetchall()
-    if len(runs) != 1 or db.execute("SELECT count(*) FROM search_runs").fetchone()[0] != 1:
-        raise SystemExit("Expected one approved search in an isolated snapshot.")
-    run = runs[0]["id"]
-    plan = json.loads(runs[0]["json"])
-    threshold = plan.get("qualificationThreshold", 70)
-    cohort = population(db, run, threshold)
+def collect(db, output, milestone):
+    record, plan, cohort = read_run(db)
+    run = record["id"]
+    original, eligible, counts = groups(db, cohort)
     companies = {r["id"]: r for r in cohort}
-    if len(companies) != len(cohort):
-        raise SystemExit("Repeated account IDs. Inspect the snapshot before drawing a sample.")
-    original = [r for r in cohort if not r["related"]]
-    eligible = [r for r in original if r["eligible"]]
     sample = draw(original, run)
-    # Keep the first ten in the desktop Qualified view before sampling the rest.
-    lead = eligible[:10]
-    remaining = sorted(eligible[10:], key=lambda r: rank(run, "fit", r["id"]))
-    qualified = lead + remaining[:FIT-len(lead)]
+    lead = [r for r in eligible if r["result_tier"] == "strong"]
+    if len(lead) > min(10, record["result_limit"]):
+        raise SystemExit("Shortlist exceeds its approved capacity.")
+    rest = sorted((r for r in eligible if r["result_tier"] != "strong"),
+                  key=lambda r: rank(run, "fit", r["id"]))
+    qualified = (lead + rest)[:50 if milestone == "early" else FIT]
     conflicts = index_duplicates(db, cohort)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     rows = {}
     with (output / "citations.jsonl").open("x", encoding="utf-8") as out:
         for item in sample + qualified:
             if item["id"] not in rows:
-                identity, fit, details = review(db, item, conflicts, companies)
-                rows[item["id"]] = (identity, fit)
-                print(json.dumps(details, ensure_ascii=False), file=out)
-    identity_fields = ["company_id","company","trade_to_check","location","website","size_to_check",
-                       "size_evidence","source","discovery_record","source_links","possible_duplicates"]
-    verdict = ["verified_identity","verified_trade","verified_us_location","active","unique_operator",
-               "observed_size_or_unknown","independent_source","review_date","reviewer","verdict","reason"]
-    write_csv(output/"discovery.csv", identity_fields + verdict, [rows[r["id"]][0] for r in sample])
-    write_csv(output/"qualification.csv", identity_fields +
-              ["contact_and_source","first_signal","second_signal","other_signals",
-               "current_verified_route","two_independent_facts"] + verdict,
+                rows[item["id"]] = review(db, item, conflicts, companies)
+                print(json.dumps(rows[item["id"]][2], ensure_ascii=False), file=out)
+    identity = ["company_id", "company", "trade_to_check", "location", "website", "source",
+                "discovery_record", "source_links", "possible_duplicates"]
+    # Only distribute discovery.csv and pool.csv to the initial reviewer. Size
+    # cues, app verdicts, grouping, usable contacts and fit citations stay hidden.
+    write_csv(output/"pool.csv", ["id", "name", "domain", "location"],
+              [{k: r[k] for k in ("id", "name", "domain", "location")}
+               for r in sorted(cohort, key=lambda r: r["id"])])
+    write_csv(output/"discovery.csv", identity + ["published_routes"] + REVIEW,
+              [{k: rows[r["id"]][0][k] for k in identity} for r in sample])
+    write_csv(output/"qualification.csv", identity + ["size_to_check", "size_evidence",
+              "operator_id", "primary_contact_id", "contact_and_source", "first_signal",
+              "second_signal", "other_signals", "fact_one", "fact_two"] + REVIEW,
               [{**rows[r["id"]][0], **rows[r["id"]][1]} for r in qualified])
+    write_csv(output/"routes.csv", ["company_id", "operator_id", "route_id", "role", "kind",
+              "value", "location", "evidence_ids", "citations"] + ROUTE,
+              [route for r in qualified for route in rows[r["id"]][2]["routes"]])
+    confirmed = {r["id"]: r["operator_id"] for r in original if r["operator_state"] == "confirmed"
+                 and r["operator_id"]}
+    collisions = []
+    for a in sorted(confirmed):
+        for b, reasons in conflicts(a).items():
+            if b in confirmed and a < b and confirmed[a] != confirmed[b]:
+                collisions.append({"left": a, "right": b, "reason_flags": ",".join(reasons)})
+    write_csv(output/"collisions.csv", ["left", "right", "reason_flags"] + COLLISION, collisions)
     report = {
         "review": "Pending independent human review. Counts alone cannot establish an audit result.",
         "instructions": [
-            "Audit discovery.csv first, without rank. Keep the original draw and mark unverifiable records as failures.",
-            "Check operator identity, current trade, US location, closures and all flagged duplicates against independent sources.",
-            "Unknown headcount is allowed as a preference only. Flag confirmed oversized businesses.",
-            "For qualification.csv verify each public route and two distinct, current facts tied to the offer.",
-            "Repeated wording or two descriptions of one booking action count once. A signal does not establish buying intent.",
-            "Do not contact companies. Record the source and reason for each decision."
+            "Distribute only discovery.csv and pool.csv for blind review. Keep every row in order.",
+            "Enter yes, no or unknown for checks. Use a number or unknown for headcount. Record a stable true_operator key.",
+            "Enter supported, fail or unresolved, an ISO date, reviewer, URL and reason. Use another reviewer for disputes.",
+            "published_routes: JSON list of {value,location,purpose,source} for each eligible route. Use [] or blocked if none or inaccessible.",
+            "Then review qualification.csv, routes.csv and collisions.csv. Copy two distinct shown fact labels into fact_one and fact_two.",
+            "On routes use yes/no/unknown for all checks. Missing primaries and unsupported alternates fail.",
+            "For cross-operator collisions enter same, distinct or unresolved. Never call, email or submit forms."
         ],
-        "seed": SEED, "run": run, "query": runs[0]["query"], "geography": plan.get("geography"),
-        "threshold":threshold, "status":runs[0]["status"],
-        "discovered":len(original), "withWebsite":sum(bool(r["website_url"]) for r in original),
-        "checked":sum(r["state"] not in {"discovered","researching","screening"} for r in original),
-        "related":len(cohort)-len(original), "qualified":len(eligible),
-        "shortlisted":sum(r["result_tier"]=="strong" for r in eligible),
-        "sampleMethod":"SHA-256 seed:run:group:identity, proportional systematic draw across trade, state and primary source within website groups. Reserve one row per nonempty website group.",
-        "cohortByStratum":distribution(original), "sampleByStratum":distribution(sample),
-        "sampleSize":len(sample), "withoutWebsiteInSample":sum(not r["website_url"] for r in sample),
-        "discoveryIds":[r["id"] for r in sample], "topTenIds":[r["id"] for r in lead],
-        "qualificationIds":[r["id"] for r in qualified],
-        "qualifiedReviewOrder":[r["id"] for r in lead+remaining],
-        "duplicateFlagsInSample":sum(bool(rows[r["id"]][0]["possible_duplicates"]) for r in sample),
-        "targets":{"discovered":2000,"qualified":50,"accuracyDraw":100,"requiredVerified":95}
+        "seed": SEED, "run": run, "query": record["query"], "geography": plan.get("geography"),
+        "threshold": plan.get("qualificationThreshold", 70), "band": plan.get("qualityBand", 4),
+        "limit": record["result_limit"], "status": record["status"],
+        "discovered": len(original), "withWebsite": sum(bool(r["website_url"]) for r in original),
+        "checked": counts["checked"], "confirmed": counts["confirmed"],
+        "related": len(cohort)-len(original), "qualified": len(eligible), "shortlisted": len(lead),
+        "sampleMethod": "Seeded proportional systematic draw by site, trade, state and source.",
+        "cohortByStratum": distribution(original), "sampleByStratum": distribution(sample),
+        "sampleSize": len(sample), "withoutWebsiteInSample": sum(not r["website_url"] for r in sample),
+        "discoveryIds": [r["id"] for r in sample], "topTenIds": [r["id"] for r in lead],
+        "qualificationIds": [r["id"] for r in qualified],
+        "qualifiedReviewOrder": [r["id"] for r in lead+rest],
+        "qualifiedDisplayOrder": [r["id"] for r in eligible],
+        "qualifiedOperators": [r["operator_id"] for r in lead+rest],
+        "collisionCount": len(collisions), "confirmedByAccount": confirmed,
+        "duplicateFlagsInSample": sum(bool(rows[r["id"]][0]["possible_duplicates"]) for r in sample),
+        "targets": {"confirmed": 2000, "fit": 50, "accuracyDraw": 100, "requiredVerified": 95,
+                    "primaryPercent": 95, "allUsablePercent": 95, "minimumObservations": 50}
     }
-    if runs[0]["query"] == "I sell an AI receptionist to small businesses like plumbing and HVAC companies":
+    if record["query"] == "I sell an AI receptionist to small businesses like plumbing and HVAC companies":
         report["tradeNameDiagnostic"] = name_screen(original, conflicts)
     return report
+
+
+def validate(snapshot, output):
+    # Reconstruct every immutable field from the database. Never trust the
+    # mutable answer sheets or an order copied from somebody else's run.
+    with tempfile.TemporaryDirectory() as folder:
+        reference = Path(folder)/"reference"
+        expected = audit(snapshot, reference)
+        if json.loads((output/"metrics.json").read_text()) != expected:
+            raise ValueError("Snapshot hash, protocol or frozen IDs changed")
+        return validate_reviews(reference, output, expected)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
-    parser.add_argument("--out", type=Path, help="A new private directory alongside the frozen database.")
+    parser.add_argument("--out", type=Path, help="Private directory alongside the frozen database.")
+    parser.add_argument("--validate", action="store_true", help="Validate completed independent sheets.")
     args = parser.parse_args()
     os.umask(0o077)
     folder = args.out or args.snapshot.with_suffix(".audit")
-    metrics = audit(args.snapshot, folder)
-    print(f'Original {metrics["discovered"]}, eligible {metrics["qualified"]}, related {metrics["related"]}.')
-    print(f'Independent review pending for {metrics["sampleSize"]} discoveries and {len(metrics["qualificationIds"])} qualified companies in {folder}.')
+    if args.validate:
+        try:
+            print(json.dumps(validate(args.snapshot, folder), indent=2))
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+    else:
+        metrics = audit(args.snapshot, folder)
+        print(f'Original {metrics["discovered"]}, confirmed {metrics["confirmed"]}, eligible {metrics["qualified"]}, related {metrics["related"]}.')
+        print(f'Independent review pending for {metrics["sampleSize"]} discoveries and {len(metrics["qualificationIds"])} qualified companies in {folder}.')
