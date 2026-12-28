@@ -2,7 +2,7 @@
 use super::{
     geography::Scope, parquet::Data, taxonomy, AppResult, DiscoveryResult, RELEASE, SOURCE,
 };
-use crate::{catalog, db, safety};
+use crate::{catalog, db, matcher, safety};
 use ::parquet::data_type::{ByteArrayType as Text, DoubleType as Number};
 use std::collections::BTreeSet;
 
@@ -58,6 +58,122 @@ fn valid(text: &str) -> bool {
         && !safety::looks_like_embedded_instruction(text)
 }
 
+fn active(status: &str, confidence: f64) -> bool {
+    status == "open" && (0.75..=1.).contains(&confidence)
+}
+
+fn closed_name(name: &str) -> bool {
+    let padded = format!(" {name} ");
+    name.ends_with(" closed")
+        || [
+            " permanently closed ",
+            " temporarily closed ",
+            " out of business ",
+            " ceased operations ",
+            " no longer in business ",
+        ]
+        .iter()
+        .any(|s| padded.contains(s))
+}
+// A directory may put parts counters and sales representatives in the
+// same category as contractors. Require positive service evidence only
+// where the name itself points to a different line of business.
+fn trade_conflict(category: &str, normalized_name: &str) -> bool {
+    if !matches!(category, "plumber" | "hvac") {
+        return false;
+    }
+    let name = format!(" {normalized_name} ");
+    let has = |terms: &[&str]| terms.iter().any(|term| name.contains(term));
+    let supply = normalized_name.ends_with(" supply")
+        || has(&[
+            " wholesale ",
+            " wholesaler ",
+            " wholesalers ",
+            " distributor ",
+            " distributors ",
+            " distribution ",
+            " supplier ",
+            " suppliers ",
+            " supplies ",
+            " supply house ",
+            " supply company ",
+            " supply co ",
+            " supply llc ",
+            " supply inc ",
+            " plumbing supply ",
+            " plumbers supply ",
+            " hvac supply ",
+            " equipment supply ",
+            " parts store ",
+            " showroom ",
+            " manufacturing ",
+            " manufacturer ",
+            " manufacturers ",
+            " sales agency ",
+            " sales representative ",
+            " equipment sales ",
+            " mechanical sales ",
+            " hvac sales ",
+            " sales reps ",
+            " sales representatives ",
+        ]);
+    let other_trade = has(&[
+        " appliance ",
+        " appliances ",
+        " kitchen and bath ",
+        " kitchen bath ",
+    ]) || (has(&[
+        " bath ",
+        " baths ",
+        " bathroom ",
+        " bathrooms ",
+        " shower ",
+        " showers ",
+    ]) && has(&[
+        " remodel ",
+        " remodeling ",
+        " remodelers ",
+        " renovations ",
+        " renovation ",
+        " refinishing ",
+        " conversion ",
+        " design ",
+    ]));
+    if !supply && !other_trade {
+        return false;
+    }
+    let contractor = match category {
+        "plumber" => has(&[
+            " plumbing ",
+            " plumber ",
+            " drain cleaning ",
+            " sewer repair ",
+            " rooter ",
+        ]),
+        _ => has(&[
+            " hvac ",
+            " heating ",
+            " cooling ",
+            " air conditioning ",
+            " furnace ",
+            " ac ",
+            " a c ",
+        ]),
+    };
+    let service = has(&[
+        " contractor ",
+        " contractors ",
+        " installation ",
+        " installers ",
+        " service ",
+        " services ",
+        " repair ",
+        " repairs ",
+        " maintenance ",
+    ]);
+    !(contractor && (!supply || service))
+}
+
 pub(super) fn decode(
     data: &Data<'_>,
     classes: &[String],
@@ -80,7 +196,7 @@ pub(super) fn decode(
     let datasets = data.column::<Text>("sources.list.element.dataset")?;
     let licenses = data.column::<Text>("sources.list.element.license")?;
     for i in 0..data.group.count {
-        if status.text(i) != "open" || !(0.75..=1.).contains(&score.number(i)) {
+        if !active(status.text(i), score.number(i)) {
             continue;
         }
         // The first matching segment wins, keeping original markets ahead of related ones.
@@ -92,6 +208,10 @@ pub(super) fn decode(
             continue;
         };
         let name = names.text(i).trim();
+        let normalized = matcher::normalized(name);
+        if closed_name(&normalized) || trade_conflict(category, &normalized) {
+            continue;
+        }
         // Broader listing classes require supporting identity evidence.
         let lower = name.to_lowercase();
         if match category.as_str() {
@@ -185,4 +305,69 @@ pub(super) fn decode(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_operating_status_confidence_and_explicit_name_closures() {
+        for status in [
+            "",
+            "unknown",
+            "temporarily_closed",
+            "permanently_closed",
+            "closed",
+        ] {
+            assert!(!active(status, 1.0));
+        }
+        for score in [0.749, 1.1, f64::NAN] {
+            assert!(!active("open", score));
+        }
+        assert!(active("open", 0.75));
+        for name in [
+            "North Inc (closed)",
+            "Permanently Closed - HVAC",
+            "Coast • out of business",
+        ] {
+            assert!(closed_name(&matcher::normalized(name)), "{name}");
+        }
+        assert!(!closed_name("closed loop heating"));
+    }
+
+    #[test]
+    fn separates_parts_counters_and_unrelated_repairs_from_field_service() {
+        for name in [
+            "All Appliance Repair",
+            "Coastal Plumbing Supply",
+            "HVAC Wholesalers",
+            "Manufacturer’s Representatives",
+            "Summit Mechanical Sales",
+            "North Bath Remodeling",
+            "Village Kitchen & Bath",
+            "Air Equipment Distributors",
+            "Valley Supply Co.",
+        ] {
+            let normalized = matcher::normalized(name);
+            assert!(trade_conflict("plumber", &normalized), "{name}");
+            assert!(trade_conflict("hvac", &normalized), "{name}");
+            assert!(!trade_conflict("hardware", &normalized), "{name}");
+        }
+    }
+
+    #[test]
+    fn does_not_require_keywords_or_exclude_mixed_service_contractors() {
+        for (key, name) in [
+            ("plumber", "Three Rivers LLC"),
+            ("hvac", "Air Supply Heating & Cooling"),
+            ("plumber", "Hill Plumbing Services and Supply"),
+            ("hvac", "HVAC Sales & Service"),
+            ("hvac", "Air Conditioning and Appliance Repair"),
+            ("plumber", "Lakeside Plumbing & Bath Remodeling"),
+            ("plumber", "Bathurst Drain Cleaning"),
+        ] {
+            assert!(!trade_conflict(key, &matcher::normalized(name)), "{name}");
+        }
+    }
 }

@@ -209,6 +209,13 @@ pub(super) fn match_account(
 ) -> AppResult<Option<String>> {
     let (source, record, url) = identity.unwrap_or_default();
     let record = record.filter(|id| !id.is_empty());
+    let counterpart = match source {
+        crate::overture::SOURCE => Some("OpenStreetMap"),
+        "OpenStreetMap" => Some(crate::overture::SOURCE),
+        _ => None,
+    };
+    // IN is a semijoin: a domain, ID and URL pointing at the same account
+    // produce a single candidate. Only distinct account IDs can tie.
     let mut statement = connection.prepare_cached(
         "SELECT a.id,a.name,a.domain,a.website_url,a.location,
             EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id
@@ -218,13 +225,14 @@ pub(super) fn match_account(
               AND (s.source_external_id IS NULL OR ?3 IS NULL OR s.source_external_id=?3)),
             EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id
               AND s.source_name=?2 AND s.source_external_id<>?3),
-            ?5 IS NOT NULL AND EXISTS(SELECT 1 FROM discovery_locations d WHERE d.account_id=a.id AND d.phone<>?5)
+            ?5 IS NOT NULL AND EXISTS(SELECT 1 FROM discovery_locations d WHERE d.account_id=a.id AND d.phone<>?5),
+            EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id AND s.source_name=?6)
          FROM accounts a WHERE a.id IN (
             SELECT id FROM accounts WHERE domain=?1
             UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_external_id=?3
             UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_record_url=?4 AND ?4<>'')",
     )?;
-    let mut rows = statement.query(params![domain, source, record, url, phone])?;
+    let mut rows = statement.query(params![domain, source, record, url, phone, counterpart])?;
     let mut best = None;
     let mut priority = 0;
     while let Some(row) = rows.next()? {
@@ -244,14 +252,24 @@ pub(super) fn match_account(
         }
         // Places IDs identify locations. Count a single operator when the
         // company site and name agree, preserving each location as evidence.
-        let same_operator = source == crate::overture::SOURCE
-            && (same_record || other_record)
+        let cross_map = row.get::<_, bool>(9)?;
+        let same_map_location = cross_map
+            && (!other_record || same_record)
+            && prior_location
+                .as_deref()
+                .zip(location)
+                .is_some_and(|(a, b)| {
+                    local_address(a).is_some_and(|city| Some(city) == local_address(b))
+                });
+        let same_operator = (same_map_location
+            || (source == crate::overture::SOURCE && (same_record || other_record)))
             && domain == prior_domain.as_deref()
             && domain.is_some_and(company_host)
             && prior_site.as_deref().zip(website).is_some_and(|(a, b)| {
                 site_identity(a).is_some_and(|site| Some(site) == site_identity(b))
             })
-            && business_name_key(&prior_name) == business_name_key(name);
+            && business_name_key(&prior_name.replace('&', " and "))
+                == business_name_key(&name.replace('&', " and "));
         if !same_operator
             && (conflicts(prior_location.as_deref(), location) || (!same_record && other_record))
         {
@@ -262,7 +280,8 @@ pub(super) fn match_account(
         } else if same_url && (record.is_some() || prior_name.eq_ignore_ascii_case(name)) {
             2
         } else if same_operator
-            || domain.is_some()
+            || !cross_map
+                && domain.is_some()
                 && prior_name.eq_ignore_ascii_case(name)
                 && prior_site
                     .as_deref()
@@ -283,16 +302,45 @@ pub(super) fn match_account(
     Ok(best)
 }
 
+// Only compare an explicit city and state. Metro aliases and a matching
+// state alone cannot establish that two branches are in the same city.
+fn local_address(location: &str) -> Option<(String, &'static str)> {
+    let mut parts = location.rsplit(',').map(str::trim);
+    let mut state = parts.next()?;
+    if matches!(
+        state.to_ascii_lowercase().as_str(),
+        "united states" | "united states of america" | "usa" | "us"
+    ) {
+        state = parts.next()?;
+    }
+    let full = crate::regions::place(state)?.state;
+    if state.len() != 2 && !state.eq_ignore_ascii_case(full) {
+        return None;
+    }
+    let city = parts.next()?.to_lowercase();
+    if parts.next().is_some() || city.is_empty() {
+        return None;
+    }
+    let city = city.trim_end_matches(" metro");
+    let expanded = city
+        .strip_prefix("mt. ")
+        .or_else(|| city.strip_prefix("mt "))
+        .map_or_else(|| city.to_string(), |suffix| format!("mount {suffix}"));
+    Some((expanded, full))
+}
+
 pub(super) fn business_name_key(name: &str) -> String {
     let mut words = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect::<Vec<_>>();
-    if words.len() > 1
+    while words.len() > 1
         && matches!(
             words.last().map(String::as_str),
-            Some("inc" | "llc" | "corp" | "corporation" | "company" | "co" | "ltd")
+            Some(
+                "inc" | "incorporated" | "llc" | "corp" | "corporation" | "company" | "co" | "ltd"
+            )
         )
     {
         words.pop();

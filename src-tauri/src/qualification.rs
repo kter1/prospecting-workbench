@@ -72,6 +72,82 @@ pub fn has_business_contact(package: &ProspectPackage) -> bool {
         .any(|contact| published_contact(package, contact))
 }
 
+/// Public place feeds can retain a previous owner's domain. Require a
+/// corroborating name on the actual site before using its sales signals.
+/// Generated discovery titles, keyword extracts and contacts cannot attest it.
+fn place_site_matches(package: &ProspectPackage) -> bool {
+    if !package.evidence.iter().any(|item| {
+        matches!(
+            item.source_kind.as_str(),
+            "overture_places_record" | "openstreetmap_record"
+        )
+    }) {
+        return true;
+    }
+    let Some(domain) = &package.account.domain else {
+        return true;
+    };
+    let name = matcher::normalized(&package.account.name);
+    let pages = package
+        .evidence
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.source_kind.as_str(),
+                "company_page" | "contact_page" | "leadership_page"
+            ) && official(package, item)
+        })
+        .map(|item| format!("{} {}", item.title, item.excerpt))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pages = matcher::normalized(&pages);
+    let host = matcher::normalized(domain.split('.').next().unwrap_or_default()).replace(' ', "");
+    let mut distinctive = false;
+    for word in name.split_whitespace() {
+        if word.len() < 3
+            || matches!(
+                word,
+                "the"
+                    | "and"
+                    | "inc"
+                    | "corp"
+                    | "llc"
+                    | "ltd"
+                    | "company"
+                    | "services"
+                    | "service"
+                    | "solutions"
+                    | "heating"
+                    | "conditioning"
+                    | "cooling"
+                    | "air"
+                    | "hvac"
+                    | "plumbing"
+                    | "plumber"
+                    | "plumbers"
+                    | "drain"
+                    | "sewer"
+                    | "repair"
+                    | "contractors"
+                    | "home"
+                    | "mechanical"
+                    | "electric"
+                    | "electrical"
+            )
+        {
+            continue;
+        }
+        distinctive = true;
+        if (word.len() >= 4 && host.contains(word))
+            || pages.split_whitespace().any(|token| token == word)
+        {
+            return true;
+        }
+    }
+    // Short brands and names made up entirely of trade words need a full match.
+    !distinctive && !name.is_empty() && format!(" {pages} ").contains(&format!(" {name} "))
+}
+
 pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> SearchQualification {
     // Only currently supported evidence may affect a decision. In particular
     // an earlier, superseded excerpt must not hide a newer page or block a
@@ -124,7 +200,9 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         })
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
-    let identity_pass = package.account.domain.is_some() || !identity_ids.is_empty();
+    let corroborated = place_site_matches(package);
+    let identity_pass =
+        corroborated && (package.account.domain.is_some() || !identity_ids.is_empty());
     let geography_pass = geography_matches(package, &brief.geography, &corpus);
     let recorded_elsewhere = recorded_in_another_state(package, &brief.geography);
     let excluded = brief
@@ -135,7 +213,9 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         HardGate {
             label: "Stable public identity".into(),
             status: if identity_pass { "pass" } else { "unknown" }.into(),
-            reason: if identity_pass {
+            reason: if !corroborated {
+                "The listed website does not confirm the public business name. Verify the company before using its website evidence.".into()
+            } else if identity_pass {
                 "A company domain or attributable public business record anchors this identity."
                     .into()
             } else {
@@ -630,10 +710,19 @@ pub(crate) fn supporting_statement<'a>(
         return matches(text).then_some(line);
     }
     static ANECDOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:i (?:called|booked|scheduled|had|needed|recommend)|my (?:call|appointment)|they (?:scheduled|booked|called)|scheduled (?:an|the) appointment for (?:me|us|the next day))\b").unwrap()
+        regex::Regex::new(r"(?i)\b(?:(?:i|we) (?:called|booked|scheduled|had|needed|recommend)|shout[ -]out to|my (?:call|appointment|mom|dad|husband|wife)|they (?:scheduled|booked|called|kept|show|showed|came|arrived)|scheduled (?:an|the) appointment for (?:me|us|the next day))\b").unwrap()
     });
     static PREVENTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:avoid|prevent|reduce|reducing|preventing|avoiding|minimize|fewer)\b(?:\s+\w+){0,5}\s+emergency\b").unwrap()
+    });
+    static RESPONSE_WINDOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:(?:within|in|allow|up to|at least|before|less than)\s+(?:\w+\s+){0,2}24[ -]hours?|24[ -]hours?(?:['’])?\s+(?:advance |prior )?(?:notice|response|cancellations?|before|in advance))\b").unwrap()
+    });
+    static GENERIC_CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:please )?(?:give us a call|call(?: us)?)(?: now| today)?(?: and(?: enjoy\b.*)?)?[\s:!.\d()+-]*$",
+        )
+        .unwrap()
     });
     // A previous version stored entire paragraphs. Never join words
     // across sentence boundaries to recover a missing signal on re-score.
@@ -650,7 +739,9 @@ pub(crate) fn supporting_statement<'a>(
         };
         matches(candidate)
             && !ANECDOTE.is_match(sentence)
-            && (id != "after_hours" || !PREVENTION.is_match(sentence))
+            && (id != "call_first" || !GENERIC_CALL.is_match(sentence))
+            && (id != "after_hours"
+                || !(PREVENTION.is_match(sentence) || RESPONSE_WINDOW.is_match(sentence)))
     })
 }
 
@@ -932,6 +1023,51 @@ fn weighted(icp: i64, signal: i64, persona: i64, evidence: i64) -> i64 {
 mod tests {
     use super::*;
     use crate::models::{Account, ContactPoint, Evidence, ProspectPackage, TargetSegment};
+
+    /// Reapply the current rules to the original qualified cohort without
+    /// making requests or modifying its frozen evidence. Counts alone cannot
+    /// establish distinct companies or independently verify their citations.
+    #[test]
+    #[ignore = "requires PROSPECTOR_AUDIT_DB pointing to a private, single-search snapshot"]
+    fn replay_frozen_qualification() {
+        use rusqlite::{Connection, OpenFlags};
+        let path = std::env::var_os("PROSPECTOR_AUDIT_DB").unwrap();
+        let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (run, brief_id): (String, String) = c
+            .query_row(
+                "SELECT id,brief_id FROM search_runs WHERE (SELECT count(*) FROM search_runs)=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let brief = db::get_search_brief(&c, &brief_id).unwrap();
+        let mut q = c.prepare("SELECT account_id FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND state='qualified'").unwrap();
+        let mut total = 0;
+        let mut retained = 0;
+        let mut domains = HashSet::new();
+        for row in q.query_map([&run], |r| r.get::<_, String>(0)).unwrap() {
+            let id = row.unwrap();
+            if !db::is_search_eligible(&c, &run, &id).unwrap() {
+                continue;
+            }
+            total += 1;
+            let p = db::get_package(&c, &id).unwrap();
+            let decision = assess_for_search(&p, &brief);
+            if decision.state == "qualified" && has_business_contact(&p) {
+                retained += 1;
+                if let Some(domain) = p.account.domain {
+                    domains.insert(domain);
+                }
+            } else {
+                eprintln!("Held for review {id}");
+            }
+        }
+        assert!(total > 0, "no eligible original companies in snapshot");
+        eprintln!(
+            "Previously eligible {total}, retained {retained}, distinct retained domains {}",
+            domains.len()
+        );
+    }
 
     fn package() -> ProspectPackage {
         ProspectPackage {
@@ -1353,12 +1489,50 @@ mod tests {
     }
 
     #[test]
+    fn place_website_needs_identity_corroboration_beyond_trade_terms() {
+        let mut p = package();
+        p.account.name = "Polar Heating And Air Conditioning".into();
+        let mut record = p.evidence[0].clone();
+        record.source_kind = "overture_places_record".into();
+        record.id = "overture".into();
+        record.title = p.account.name.clone();
+        p.evidence.push(record);
+        p.evidence[0].title = "Acme Heating and Air Conditioning".into();
+        let mut brief = brief_with(vec![], &[], "United States");
+        brief.positive_signals = crate::signals::default_focus();
+        for kind in ["overture_places_record", "openstreetmap_record"] {
+            p.evidence[1].source_kind = kind.into();
+            let result = assess_for_search(&p, &brief);
+            assert_ne!(result.state, "qualified");
+            assert!(result
+                .rejection_reasons
+                .iter()
+                .any(|reason| reason.contains("business name")));
+        }
+        p.evidence[0].title = "Contact Polar HVAC".into();
+        assert!(place_site_matches(&p));
+        p.evidence[0].freshness = "stale".into();
+        assert!(!place_site_matches(&p));
+    }
+
+    #[test]
     fn intake_rescore_rejects_questions_prevention_tips_and_customer_stories() {
         let mut package = package();
         let mut brief = brief_with(vec![], &[], "United States");
         brief.positive_signals = crate::signals::default_focus();
         for excerpt in [
             "Do you offer emergency plumbing services?",
+            "We called and scheduled a appointment for an estimate.",
+            "When you make an appointment, they show.",
+            "They kept my mom’s system running and scheduled service.",
+            "Shout out to my plumber for 24/7 service.",
+            "I hope to respond within 24 hours.",
+            "Emergency Services Provided Within 24 Hours",
+            "Please provide notice (at least 24 hours) for cancellations.",
+            "24 hours notice is required.",
+            "Call Us Now:",
+            "Give us a call today!",
+            "Call us now and enjoy our fantastic offers.",
             "A seasonal tune-up is a smart way to reduce emergency repairs.",
             "I called the plumber yesterday. They scheduled an appointment for the next day.",
             "Our technician will explain what to expect during your appointment.",

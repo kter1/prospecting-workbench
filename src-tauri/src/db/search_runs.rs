@@ -624,10 +624,12 @@ fn import_one(
         let mut stmt=transaction.prepare_cached("SELECT DISTINCT d.account_id FROM discovery_locations d JOIN accounts a ON a.id=d.account_id
           WHERE d.name_key=?1 AND (a.domain IS NULL OR ?2 IS NULL OR a.domain=?2)
            AND ((d.source_name=?3 AND d.external_id=?4)
-             OR (d.phone=?5 AND (d.location IS NULL OR ?6 IS NULL OR d.location=?6 COLLATE NOCASE))
-             OR (d.source_name<>?3 AND replace(lower(d.location),' metro,',',')=replace(lower(?6),' metro,',',')
-                AND (d.phone IS NULL OR ?5 IS NULL OR d.phone=?5)
-                AND ((a.domain=?2 AND a.website_url=?7) OR d.location GLOB '[0-9]* *')))
+             OR ((a.website_url IS NULL OR ?7 IS NULL OR a.website_url=?7)
+                 AND NOT EXISTS (SELECT 1 FROM source_identities i WHERE i.account_id=a.id
+                    AND i.source_name=?3 AND i.source_external_id<>?4)
+                 AND ((d.phone=?5 AND (d.location IS NULL OR ?6 IS NULL OR d.location=?6 COLLATE NOCASE))
+                    OR (d.source_name<>?3 AND d.location=?6 COLLATE NOCASE AND d.location GLOB '[0-9]* *'
+                        AND (d.phone IS NULL OR ?5 IS NULL OR d.phone=?5)))))
           LIMIT 2")?;
         let mut matches = stmt.query(params![
             key,

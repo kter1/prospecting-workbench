@@ -15,6 +15,7 @@ args.add_argument("--geography", default="United States")
 args.add_argument("--query", default="")
 args.add_argument("--snapshot-only", action="store_true", help="End a comparison at search completion.")
 args.add_argument("--no-restart", action="store_true", help="Diagnostic only. Skip restart checks.")
+args.add_argument("--reopen", type=pathlib.Path, help="Resume an interrupted private native run. Keep earlier attempts intact.")
 options = args.parse_args()
 if not options.snapshot_only and (options.query or options.geography != "United States"):
     args.error("Use --snapshot-only for comparison queries or a custom geography.")
@@ -26,8 +27,18 @@ elif options.no_restart:
     phases = ("diagnostic",)
 
 os.umask(0o077)
-root = pathlib.Path(tempfile.mkdtemp(prefix="prospector-live-")).resolve()
-(root / ".native-test").touch()
+prefix = ""
+if options.reopen:
+    root = options.reopen.resolve()
+    if (options.snapshot_only or options.no_restart or not (root / ".native-test").is_file()
+            or root.parent != pathlib.Path(tempfile.gettempdir()).resolve()
+            or not root.name.startswith("prospector-live-") or (root / "workspace").is_symlink()):
+        args.error("Reopening requires an isolated native test directory.")
+    phases = ("resume",)
+    prefix = f"reopen-{time.time_ns()}-"
+else:
+    root = pathlib.Path(tempfile.mkdtemp(prefix="prospector-live-")).resolve()
+    (root / ".native-test").touch()
 print("NATIVE private directory", root)
 run_id = None
 prior_ids = set()
@@ -40,7 +51,7 @@ def capture(label):
     found = list(root.glob("workspace/**/projects/default/prospecting.sqlite3"))
     if len(found) != 1:
         raise SystemExit("Expected exactly one private default database.")
-    output = root / (label + ".sqlite3")
+    output = root / (prefix + label + ".sqlite3")
     source = sqlite3.connect(found[0].as_uri() + "?mode=ro", uri=True, timeout=30)
     db = sqlite3.connect(output)
     try:
@@ -61,7 +72,17 @@ def capture(label):
         source.close()
 
 
-with (root / "events.jsonl").open("w", encoding="utf-8") as log:
+if options.reopen:
+    events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
+    run_id = next(e["run"] for e in events if e.get("run"))
+    started = next(e["at"] for e in events if e["event"] == "approve")
+    active = events[-1]["activeSeconds"]
+    baseline = root / "checkpoint.sqlite3"
+    if baseline.is_file():
+        with sqlite3.connect(baseline.as_uri() + "?mode=ro", uri=True) as old:
+            prior_ids.update(row[0] for row in old.execute(
+                "SELECT account_id FROM search_run_accounts WHERE search_run_id=?", (run_id,)))
+with (root / (prefix + "events.jsonl")).open("x", encoding="utf-8") as log:
     for phase in phases:
         status = None
         began = time.monotonic()

@@ -1326,6 +1326,65 @@ fn places_group_company_sites_but_keep_branch_and_tenant_evidence() {
 }
 
 #[test]
+fn cross_map_identity_uses_city_state_and_company_site_in_either_order() {
+    for reverse in [true, false] {
+        let mut c = open(Path::new(":memory:")).unwrap();
+        let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+        let mut osm = directory_fixture(8);
+        osm.source = "OpenStreetMap".into();
+        osm.source_url = "https://www.openstreetmap.org/node/8".into();
+        osm.location = Some("Mt. Pleasant, SC, United States".into());
+        osm.company_name = "Anchor Heating & Air Co., Inc.".into();
+        let mut place = directory_fixture(8);
+        place.company_name = "Anchor Heating and Air LLC".into();
+        place.location = Some("Mount Pleasant, South Carolina, United States".into());
+        place.website_url = Some("http://www.acme8.example/?utm_source=local".into());
+        let mut rows = [(osm, true), (place, false)];
+        if reverse {
+            rows.reverse();
+        }
+        let original = import_discovery_batch(&mut c, &run, &rows[..1], |_| Ok(())).unwrap();
+        set_suppression(&c, &original[0], true).unwrap();
+        // Replaying the same record matches the domain, ID and URL. It must
+        // not look like three different choices, or bypass a local block.
+        for _ in 0..2 {
+            assert_eq!(
+                import_discovery_batch(&mut c, &run, &rows, |_| Ok(())).unwrap(),
+                original
+            );
+        }
+        assert_eq!(list_source_identities(&c).unwrap().len(), 2);
+        assert!(get_package(&c, &original[0]).unwrap().suppressed);
+        assert!(!get_search_row(&c, &run, &original[0]).unwrap().related);
+    }
+}
+
+#[test]
+fn cross_map_matching_preserves_different_cities_states_and_branch_paths() {
+    for (city, site) in [
+        ("Sugar Land, TX", "https://acme1.example/"),
+        ("Houston, MO", "https://acme1.example/"),
+        ("Houston, TX", "https://acme1.example/north"),
+    ] {
+        let mut c = open(Path::new(":memory:")).unwrap();
+        let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+        let mut osm = directory_fixture(1);
+        osm.source = "OpenStreetMap".into();
+        osm.source_url = "https://www.openstreetmap.org/node/1".into();
+        osm.location = Some(city.into());
+        osm.website_url = Some(site.into());
+        let mut place = directory_fixture(1);
+        place.location = Some("Houston, Texas, United States".into());
+        assert_eq!(
+            import_discovery_batch(&mut c, &run, &[(osm, false), (place, false)], |_| Ok(()))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
 fn atomic_import_restores_cursor_and_deduplicates_original_related_and_site_less() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mixed.sqlite3");
