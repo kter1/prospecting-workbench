@@ -60,8 +60,10 @@ fn published_contact(package: &ProspectPackage, contact: &crate::models::Contact
             item.id == contact.evidence_id
                 && item.account_id == package.account.id
                 && current(item)
-                && (item.source_kind == "openstreetmap_record"
-                    || (item.source_kind != "user_import" && official(package, item)))
+                // A map phone is a research lead. add_contact upgrades its
+                // citation when the company publishes the same number.
+                && !matches!(item.source_kind.as_str(), "openstreetmap_record" | "user_import")
+                && official(package, item)
         })
 }
 
@@ -314,7 +316,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         reason: if has_route {
             "A published email address or business phone is backed by current evidence."
         } else {
-            "No current published business email or phone was found."
+            "No current business email or phone was confirmed on the company website."
         }
         .into(),
     });
@@ -1187,6 +1189,22 @@ mod tests {
             .features
             .iter()
             .any(|item| item.rule_id == "after_hours"));
+    }
+
+    #[test]
+    fn map_phone_requires_a_current_company_citation() {
+        let mut p = package();
+        let mut map = p.evidence[0].clone();
+        map.id = "map".into();
+        map.source_kind = "openstreetmap_record".into();
+        map.source_url = "https://www.openstreetmap.org/node/1".into();
+        p.contacts[0].evidence_id = map.id.clone();
+        p.evidence.push(map);
+        assert!(!has_business_contact(&p));
+        p.contacts[0].evidence_id = p.evidence[0].id.clone();
+        assert!(has_business_contact(&p));
+        p.evidence[0].freshness = "stale".into();
+        assert!(!has_business_contact(&p));
     }
 
     #[test]

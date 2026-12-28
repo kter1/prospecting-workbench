@@ -67,7 +67,8 @@ function routesFor(selected: ProspectPackage, evidence: Map<string, Evidence>, t
       !source ||
       !isCurrent(source) ||
       source.sourceKind === "user_import" ||
-      (source.sourceKind !== "openstreetmap_record" && !official(source))
+      source.sourceKind === "openstreetmap_record" ||
+      !official(source)
     )
       continue;
     const channel = contact.kind.endsWith("email") ? "Email" : "Call";

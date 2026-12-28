@@ -742,12 +742,55 @@ fn import_one(
     Ok(account_id)
 }
 
+/// Branches keep their own histories. A second location using the same
+/// brand, host and published channel needs an operator check before it can
+/// be counted as another outreach opportunity in the same audience.
+fn shares_qualified_contact(c: &Connection, run: &str, id: &str) -> AppResult<bool> {
+    let mut q = c.prepare_cached(
+        "SELECT DISTINCT a.name, b.name
+         FROM accounts a
+         JOIN search_run_accounts here ON here.account_id=a.id AND here.search_run_id=?1
+         JOIN accounts b ON b.domain=a.domain AND b.id<>a.id
+         JOIN search_run_accounts prior ON prior.account_id=b.id AND prior.search_run_id=?1
+            AND prior.related=here.related AND prior.state='qualified' AND prior.assessment_ok=1
+         JOIN contacts ca ON ca.account_id=a.id
+         JOIN contacts cb ON cb.account_id=b.id AND cb.value=ca.value
+         JOIN evidence ea ON ea.id=ca.evidence_id AND ea.account_id=a.id
+         JOIN evidence eb ON eb.id=cb.evidence_id AND eb.account_id=b.id
+         WHERE a.id=?2 AND a.domain IS NOT NULL AND ea.retired_at IS NULL AND eb.retired_at IS NULL
+           AND ea.source_kind<>'user_import' AND eb.source_kind<>'user_import'
+           AND ea.retrieved_at>=?3 AND eb.retrieved_at>=?3",
+    )?;
+    let cutoff = (Utc::now() - Duration::days(30)).to_rfc3339();
+    let mut rows = q.query(params![run, id, cutoff])?;
+    let brand = |name: &str| {
+        let base = [" - ", " – ", " — "]
+            .iter()
+            .fold(name, |s, sep| s.split_once(sep).map_or(s, |(head, _)| head));
+        accounts::business_name_key(&base.replace('&', " and "))
+    };
+    while let Some(row) = rows.next()? {
+        let key = brand(&row.get::<_, String>(0)?);
+        if !key.is_empty() && key == brand(&row.get::<_, String>(1)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn update_search_run_account(
     connection: &Connection,
     run_id: &str,
     account_id: &str,
-    update: SearchRunAccountUpdate<'_>,
+    mut update: SearchRunAccountUpdate<'_>,
 ) -> AppResult<()> {
+    let mut reasons = update.rejection_reasons.to_vec();
+    if update.state == "qualified" && shares_qualified_contact(connection, run_id, account_id)? {
+        update.state = "needs_review";
+        update.result_tier = "near_match";
+        update.rank = None;
+        reasons.push("Another qualified location shares this company name, website and contact. Check for an independent operator before treating it as a separate opportunity.".into());
+    }
     let assessment_ok = i64::from(update.assessment.is_some_and(assessment_is_promotable));
     let tier = if matches!(update.state, "rejected" | "failed") {
         "excluded"
@@ -757,7 +800,7 @@ pub fn update_search_run_account(
     connection.execute(
         "UPDATE search_run_accounts SET state=?3,score=?4,evidence_confidence=?5,rejection_reasons_json=?6,matched_features_json=?7,assessment_json=?8,rank=?9,result_tier=?10,assessment_ok=?11,updated_at=?12
          WHERE search_run_id=?1 AND account_id=?2",
-        params![run_id,account_id,update.state,update.score,update.confidence,serde_json::to_string(update.rejection_reasons)?,serde_json::to_string(update.features)?,update.assessment.map(serde_json::to_string).transpose()?,update.rank,tier,assessment_ok,now()],
+        params![run_id,account_id,update.state,update.score,update.confidence,serde_json::to_string(&reasons)?,serde_json::to_string(update.features)?,update.assessment.map(serde_json::to_string).transpose()?,update.rank,tier,assessment_ok,now()],
     )?;
     Ok(())
 }

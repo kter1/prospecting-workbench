@@ -1704,3 +1704,74 @@ fn ten_thousand_candidates_are_queryable_and_resume_without_reimport() {
         start.elapsed() - loaded
     );
 }
+
+#[test]
+fn branch_requires_corroboration_before_sharing_a_qualified_route() {
+    let mut c = open(Path::new(":memory:")).unwrap();
+    let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+    let base = seed_ranked_candidate(&mut c, &run, 1, 90);
+    let branch = seed_ranked_candidate(&mut c, &run, 2, 90);
+    let unrelated = seed_ranked_candidate(&mut c, &run, 3, 90);
+    for (id, name) in [
+        (&base, "Coast Heat and Air LLC"),
+        (&branch, "Coast Heat & Air - North"),
+        (&unrelated, "Bay Cooling"),
+    ] {
+        c.execute(
+            "UPDATE accounts SET domain='coast.example',name=?2 WHERE id=?1",
+            params![id, name],
+        )
+        .unwrap();
+    }
+    let refresh = |id: &str| {
+        let row = get_search_row(&c, &run, id).unwrap();
+        update_search_run_account(
+            &c,
+            &run,
+            id,
+            SearchRunAccountUpdate {
+                state: "qualified",
+                score: Some(90),
+                confidence: "high",
+                rejection_reasons: &[],
+                features: &[],
+                assessment: row.assessment.as_ref(),
+                rank: None,
+                result_tier: "near_match",
+            },
+        )
+        .unwrap();
+        get_search_row(&c, &run, id).unwrap()
+    };
+    assert_eq!(refresh(&branch).state, "qualified");
+    let mut last = String::new();
+    for id in [&base, &unrelated, &branch] {
+        last = upsert_evidence(
+            &c,
+            id,
+            "https://coast.example/contact",
+            "contact_record",
+            "Email",
+            "team@coast.example",
+            "high",
+        )
+        .unwrap();
+        add_contact(&c, id, "role_email", "team@coast.example", &last, "high").unwrap();
+    }
+    let held = refresh(&branch);
+    assert_eq!(held.state, "needs_review");
+    assert!(held
+        .rejection_reasons
+        .iter()
+        .any(|r| r.contains("independent operator")));
+    assert!(!is_search_eligible(&c, &run, &branch).unwrap());
+    assert_eq!(refresh(&unrelated).state, "qualified");
+    assert_eq!(refresh(&base).state, "qualified");
+    assert_eq!(list_accounts(&c).unwrap().len(), 3);
+    c.execute(
+        "UPDATE evidence SET retired_at=?2 WHERE id=?1",
+        params![last, now()],
+    )
+    .unwrap();
+    assert_eq!(refresh(&branch).state, "qualified");
+}

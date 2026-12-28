@@ -4,6 +4,7 @@ import { isDesktopRuntime } from "../api";
 import { openExternal } from "../lib/external";
 import type { ProspectPackage } from "../types";
 import { type Detail, workspace } from "../workspace";
+import { outreachState } from "./ProspectOutreach";
 import { ProspectsView } from "./ProspectsView";
 
 vi.mock("../api", () => ({ isDesktopRuntime: true }));
@@ -122,6 +123,19 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.resetAllMocks();
+});
+
+it("keeps map numbers out of outreach until the company confirms them", () => {
+  const selected = prospect();
+  const source = selected.evidence[1];
+  selected.contacts[0].kind = "company_main";
+  selected.contacts[0].value = "+12125550100";
+  source.sourceKind = "openstreetmap_record";
+  source.sourceUrl = "https://www.openstreetmap.org/node/1";
+  expect(outreachState(selected).routes).toHaveLength(0);
+  source.sourceKind = "contact_record";
+  source.sourceUrl = "https://studio.example/contact";
+  expect(outreachState(selected).routes).toHaveLength(1);
 });
 
 describe("ProspectsView", () => {
