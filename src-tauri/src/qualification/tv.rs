@@ -447,6 +447,19 @@ pub(super) fn assess(
             policy.route = Some((form, form.source_url.clone()));
         }
     }
+    // Never splice an open policy into another department’s route.
+    policy.route = policy.route.filter(|(row, route)| {
+        policy.television.is_some_and(|invitation| {
+            invitation.source_url == row.source_url
+                && super::purpose::restrictions_match(brief, &invitation.excerpt)
+                && (row.source_kind == "tv_form"
+                    || (crate::research::contacts::query_address(&package.account, route)
+                        && INVITE.is_match(&crate::matcher::normalized(
+                            &EMAIL.replace_all(&row.excerpt, " "),
+                        ))
+                        && FORMAT.is_match(&crate::matcher::normalized(&row.excerpt))))
+        })
+    });
     let mut features = Vec::new();
     let mut check =
         |id: &str, label: &str, confirmed: Option<&Evidence>, passed: String, missing: &str| {
@@ -474,7 +487,15 @@ pub(super) fn assess(
                         "signal"
                     }
                     .into(),
-                    value: "present".into(),
+                    value: if id == "tv_route" {
+                        policy
+                            .route
+                            .as_ref()
+                            .map(|(_, address)| address.clone())
+                            .unwrap_or_default()
+                    } else {
+                        "present".into()
+                    },
                     points_awarded: 25,
                     evidence_ids: vec![row.id.clone()],
                     confidence: "high".into(),
@@ -831,6 +852,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invitation_does_not_authorize_a_different_department_or_lapsed_policy() {
+        let (mut p, b) = fixture().await;
+        p.evidence.truncate(2);
+        let policy = p.evidence[1].clone();
+        p.evidence[1].excerpt = "We welcome queries for TV series.".into();
+        let mut other = policy.clone();
+        other.id = "other".into();
+        other.source_url = "https://fictionalstudio.example/department".into();
+        other.excerpt = "Send queries to queries@fictionalstudio.example.".into();
+        p.evidence.push(other);
+        assert_ne!(assess_for_search(&p, &b).state, "qualified");
+        p.evidence.pop();
+        for restriction in [
+            "Only accept horror.",
+            "Submissions from UK residents only.",
+            "Queries closed.",
+        ] {
+            p.evidence[1].excerpt = format!("{INVITATION} {restriction}");
+            assert_ne!(
+                assess_for_search(&p, &b).state,
+                "qualified",
+                "{restriction}"
+            );
+        }
+        p.evidence[1] = policy.clone();
+        p.evidence[1].retrieved_at = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+        assert_ne!(assess_for_search(&p, &b).state, "qualified");
+        p.evidence[1] = policy;
+        assert_eq!(assess_for_search(&p, &b).state, "qualified");
+    }
+
+    #[tokio::test]
     async fn closed_expired_restricted_and_wrong_format_overrule_an_invitation() {
         let (mut package, brief) = fixture().await;
         package.evidence.truncate(2);
@@ -866,6 +919,7 @@ mod tests {
             "We accept open TV queries. General press inquiries go to press@fictionalstudio.example.",
             "We accept TV queries until December 1 at queries@fictionalstudio.example.",
             "We welcome unsolicited TV queries at queries@other.example.",
+            "We welcome unsolicited TV queries at sales@fictionalstudio.example.",
             "We accept TV scripts at queries@fictionalstudio.example.",
             "We welcome TV queries, press inquiries to press@fictionalstudio.example.",
             "We invite open TV queries. Send film queries to film@fictionalstudio.example.",

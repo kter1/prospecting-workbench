@@ -3,6 +3,9 @@
 //! ordinary map, import, website or free-form excerpt is never a second vote.
 use super::{current, db, official, place_site_matches};
 use crate::models::{ContactPoint, Evidence, ProspectPackage};
+use crate::research::contacts::{
+    another_office, contains_email, contains_phone, local_line, scoped_line,
+};
 use std::collections::HashSet;
 
 fn field<'a>(row: &'a Evidence, key: &str) -> Option<&'a str> {
@@ -91,6 +94,64 @@ fn conflicting_market<'a>(location: &str, pages: impl Iterator<Item = (&'a str, 
     repeated
 }
 
+pub(super) fn site_issue(package: &ProspectPackage) -> Option<&'static str> {
+    use crate::matcher::Text;
+    static CLOSED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:permanently closed|closed permanently|ceased (?:trading|operations)|out of business|no longer (?:operating|in business)|has been sold to|under new ownership)\b").unwrap()
+    });
+    package.account.domain.as_ref()?;
+    let mapped = package.evidence.iter().any(|e| {
+        matches!(
+            e.source_kind.as_str(),
+            "overture_places_record" | "openstreetmap_record"
+        )
+    });
+    let local = package
+        .account
+        .location
+        .as_deref()
+        .and_then(|s| s.split_once(','))
+        .filter(|(city, state)| {
+            mapped
+                && !city.is_empty()
+                && !city.ends_with(" metro")
+                && crate::regions::place(state).is_some()
+        });
+    let mut confirmed = false;
+    for row in &package.evidence {
+        if !matches!(
+            row.source_kind.as_str(),
+            "company_page" | "contact_page" | "contact_record" | "leadership_page"
+        ) || !official(package, row)
+        {
+            continue;
+        }
+        if CLOSED.is_match(&row.excerpt) {
+            return Some(
+                "The website reports closure or changed ownership. Verify the current operator.",
+            );
+        }
+        if let Some((city, _)) = local {
+            let city = city
+                .trim()
+                .to_lowercase()
+                .replace("mt. ", "mount ")
+                .replace("mt ", "mount ");
+            let place = format!("{} {}", row.title, row.excerpt)
+                .to_lowercase()
+                .replace("mt. ", "mount ")
+                .replace("mt ", "mount ");
+            if Text::new(&place).mentions(&city) {
+                confirmed = true;
+            }
+        }
+    }
+    if local.is_some() && !confirmed {
+        return Some("The business website does not confirm the listed office or service area.");
+    }
+    None
+}
+
 /// Expiration is checked again when the user opens or acts on a result.
 pub(crate) fn verified_site(package: &ProspectPackage) -> bool {
     package.account.domain.is_some()
@@ -101,6 +162,7 @@ pub(crate) fn verified_site(package: &ProspectPackage) -> bool {
             ) && official(package, row)
         })
         && place_site_matches(package)
+        && site_issue(package).is_none()
         && !(package.evidence.iter().any(|e| {
             matches!(
                 e.source_kind.as_str(),
@@ -149,9 +211,17 @@ fn corroborated_phone(package: &ProspectPackage, value: &str) -> Vec<String> {
             // A current disagreement over the main line has to be researched.
             return vec![];
         }
-        if let Some(origin) = field(row, "origin=") {
-            origins.insert(origin.to_lowercase());
-            publications.insert(db::normalize_public_url(&row.source_url));
+        if !contains_phone(&row.excerpt, &number) {
+            return vec![];
+        }
+        if let Some(origin) = field(row, "upstream=").or_else(|| field(row, "origin=")) {
+            let Some(publisher) = db::normalize_domain(&row.source_url) else {
+                continue;
+            };
+            origins.insert(
+                db::normalize_domain(origin).unwrap_or_else(|| crate::matcher::normalized(origin)),
+            );
+            publications.insert(publisher);
             citations.push(row.id.clone());
         }
     }
@@ -195,43 +265,40 @@ pub(crate) fn contact_evidence_ids(
     if !valid || !verified_site(package) {
         return vec![];
     }
-    if contact.kind == "company_main" {
+    let mut local = Vec::new();
+    if !contact.kind.ends_with("email") {
         let number = db::normalize_us_phone(&contact.value);
-        let conflict = package.evidence.iter().any(|row| {
-            (row.source_kind == "verified_phone_record"
+        let mut elsewhere = false;
+        for row in &package.evidence {
+            if row.source_kind == "verified_phone_record"
                 && claimed(row, package)
-                && field(row, "phone=").and_then(db::normalize_us_phone) != number)
-                || (row.source_kind == "contact_record"
-                    && official(package, row)
-                    && crate::research::contacts::another_office(
-                        &package.account,
-                        &row.excerpt,
-                        &contact.value,
-                    ))
-        });
-        if conflict {
+                && field(row, "phone=").and_then(db::normalize_us_phone) != number
+            {
+                return vec![];
+            }
+            if row.source_kind == "contact_record" && official(package, row) {
+                if another_office(&package.account, &row.excerpt, &contact.value) {
+                    elsewhere = true;
+                } else if local_line(&package.account, &row.excerpt, &contact.value) {
+                    local.push(row.id.clone());
+                }
+            }
+        }
+        if elsewhere && local.is_empty() {
             return vec![];
         }
     }
-    package
+    let mut ids = package
         .evidence
         .iter()
         .filter(|row| {
             row.id == contact.evidence_id
                 && crate::research::contacts::allowed_purpose(&row.excerpt, &contact.value)
                 && (!contact.kind.ends_with("email")
-                    || (row
-                        .excerpt
-                        .to_ascii_lowercase()
-                        .contains(&contact.value.to_ascii_lowercase())
+                    || (contains_email(&row.excerpt, &contact.value)
                         && !matches!(row.source_kind.as_str(), "careers_page" | "company_news")))
-                && (row.source_kind != "contact_record"
-                    || contact.kind.ends_with("email")
-                    || crate::research::contacts::scoped_line(
-                        &package.account,
-                        &row.excerpt,
-                        &contact.value,
-                    ))
+                && (contact.kind.ends_with("email")
+                    || scoped_line(&package.account, &row.excerpt, &contact.value))
                 && matches!(
                     row.source_kind.as_str(),
                     "company_page"
@@ -244,7 +311,13 @@ pub(crate) fn contact_evidence_ids(
                 && official(package, row)
         })
         .map(|row| row.id.clone())
-        .collect()
+        .collect::<Vec<_>>();
+    if !ids.is_empty() {
+        ids.extend(local);
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    ids
 }
 
 #[cfg(test)]

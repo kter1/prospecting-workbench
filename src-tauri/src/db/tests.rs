@@ -1323,14 +1323,14 @@ fn places_group_company_sites_but_keep_branch_and_tenant_evidence() {
         record(8, "https://south.goodman.example/"),
     ];
     let ids = import_discovery_batch(&mut c, &run, &rows, |_| Ok(())).unwrap();
-    assert_eq!(ids.len(), 6);
+    assert_eq!(ids.len(), 8);
     assert_eq!(
         ids,
         import_discovery_batch(&mut c, &run, &rows, |_| Ok(())).unwrap()
     );
     assert_eq!(list_source_identities(&c).unwrap().len(), 8);
-    assert_eq!(get_package(&c, &ids[0]).unwrap().evidence.len(), 2);
-    assert!(!get_search_row(&c, &run, &ids[0]).unwrap().related);
+    assert_eq!(get_package(&c, &ids[0]).unwrap().evidence.len(), 1);
+    assert!(get_search_row(&c, &run, &ids[0]).unwrap().related);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use regex::Regex;
 use crate::models::{FitFeature, HardGate, ProspectPackage, SearchBrief};
 
 static HEADCOUNT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:(under|below|less than|fewer than|up to|at most|over|more than|at least|between|from)\s+)?([0-9][0-9,]*)(?:\s*(?:-|–|to|and)\s*([0-9][0-9,]*))?(\+)?\s+(?:full[- ]time\s+)?(?:employees?|staff members?|people on staff)\b").unwrap()
+    Regex::new(r"(?i)\b(?:(under|below|less than|fewer than|up to|at most|over|more than|at least|between|from)\s+)?([0-9][0-9,]*)(?:\s*(?:-|–|to|and)\s*([0-9][0-9,]*))?(\+)?\s+(?:full[- ]time\s+)?(?:employees?|staff members?|people on staff|team members?|workers?)\b").unwrap()
 });
 
 fn range(caps: regex::Captures<'_>) -> Option<(u32, u32)> {
@@ -76,6 +76,8 @@ pub(super) fn assess(
     };
     let mut matches = Vec::new();
     let mut misses = Vec::new();
+    let mut uncertain = Vec::new();
+    let mut observations = std::collections::BTreeSet::new();
     for row in &package.evidence {
         if !super::official(package, row)
             || !matches!(
@@ -125,17 +127,26 @@ pub(super) fn assess(
             {
                 continue;
             }
+            let dated = row.retrieved_at.get(..10).unwrap_or("unknown date");
+            let reported = match max {
+                u32::MAX => format!("{min}+"),
+                _ if min == max => min.to_string(),
+                _ => format!("{min}–{max}"),
+            };
+            observations.insert(format!("{reported} employees (checked {dated})"));
             if allowed.iter().any(|&(low, high)| min >= low && max <= high) {
                 matches.push(row.id.clone());
             } else if !allowed.is_empty()
                 && allowed.iter().all(|&(low, high)| max < low || min > high)
             {
                 misses.push(row.id.clone());
+            } else {
+                uncertain.push(row.id.clone());
             }
         }
     }
-    let confirmed = !matches.is_empty() && misses.is_empty();
-    let mismatch = matches.is_empty() && !misses.is_empty();
+    let confirmed = !matches.is_empty() && misses.is_empty() && uncertain.is_empty();
+    let mismatch = matches.is_empty() && !misses.is_empty() && uncertain.is_empty();
     let range = if required {
         brief.company_sizes.join(" or ")
     } else {
@@ -148,7 +159,15 @@ pub(super) fn assess(
     } else {
         format!("No unambiguous company headcount confirms {range} employees.")
     };
-    if required || mismatch {
+    let reason = if observations.is_empty() {
+        reason
+    } else {
+        format!(
+            "{} {reason}",
+            observations.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    };
+    if required || mismatch || (!matches.is_empty() && !misses.is_empty()) {
         gates.push(HardGate {
             label: format!("Required size ({range} employees)"),
             status: if confirmed {
@@ -175,7 +194,7 @@ pub(super) fn assess(
         }
         .into(),
         points_awarded: if confirmed { 10 } else { 0 },
-        evidence_ids: matches.into_iter().chain(misses).collect(),
+        evidence_ids: matches.into_iter().chain(misses).chain(uncertain).collect(),
         confidence: if confirmed || mismatch { "high" } else { "low" }.into(),
     });
 }

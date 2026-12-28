@@ -42,12 +42,21 @@ fn group(r: &DiscoveryResult, id: &str) -> String {
         .fold(r.company_name.as_str(), |s, sep| {
             s.split_once(sep).map_or(s, |(head, _)| head)
         });
-    let brand = accounts::business_name_key(&name.replace('&', " and "));
-    let link = r
+    let mut brand = accounts::business_name_key(&name.replace('&', " and "));
+    let domain = r
         .domain
         .as_deref()
         .and_then(normalize_domain)
-        .or_else(|| r.business_phone.as_deref().and_then(normalize_us_phone));
+        .filter(|d| accounts::company_host(d));
+    if let Some((host, _)) = domain.as_deref().and_then(|s| s.split_once('.')) {
+        // Keep franchisees visible as distinct offices while investigating
+        // a shared brand that adds different local services to each name.
+        let stem = accounts::business_name_key(host);
+        if stem.len() >= 4 && brand.starts_with(&stem) {
+            brand = stem;
+        }
+    }
+    let link = domain.or_else(|| r.business_phone.as_deref().and_then(normalize_us_phone));
     match link {
         Some(v) if brand.len() >= 4 => format!("brand:{}", key(&format!("{brand}|{v}"))),
         _ => id.to_owned(),
@@ -117,7 +126,26 @@ pub(crate) fn observe(
     let timely = expiry.as_deref().map_or(true, |d| {
         chrono::DateTime::parse_from_rfc3339(d).is_ok_and(|when| when > Utc::now())
     });
+    // Do not stamp an observation with this account's identity simply
+    // because a caller supplied its id. Corroboration must match the office.
+    let scope_matches = if v.is_null() || cached.is_some() {
+        false
+    } else {
+        let account = get_account(c, id)?;
+        let key = |s: &str| accounts::business_name_key(&s.replace('&', " and "));
+        let source_name = key(&r.company_name);
+        !source_name.is_empty()
+            && key(&account.name) == source_name
+            && account.location.as_deref().is_some_and(|here| {
+                (!here.is_empty() && here.eq_ignore_ascii_case(loc))
+                    || accounts::local_address(here)
+                        .zip(accounts::local_address(loc))
+                        .is_some_and(|(a, b)| a == b)
+            })
+    };
     let authority = timely
+        && scope_matches
+        && field(v, "operatorId").is_some()
         && cached.is_none()
         && v["authoritative"] == true
         && v["verifiedTrade"] == true
@@ -197,7 +225,12 @@ pub(crate) fn observe(
         retire_source(c, id, &r.source_url, Some("verified_phone_record"))?;
     }
     retire_source(c, id, &r.source_url, Some("verified_fit_record"))?;
-    if bad || withdrawn || loc.is_empty() || normalize_public_url(&r.source_url).is_none() {
+    if bad
+        || withdrawn
+        || !scope_matches
+        || loc.is_empty()
+        || normalize_public_url(&r.source_url).is_none()
+    {
         return Ok(());
     }
     let scope = key(&format!("office:{id}"));
@@ -210,6 +243,11 @@ pub(crate) fn observe(
         ];
         if let Some(when) = &expiry {
             flags.push(format!("expires={when}"));
+        }
+        if kind == "verified_phone_record" {
+            if let Some(origin) = field(v, "phoneUpstream") {
+                flags.push(format!("upstream={origin}"));
+            }
         }
         flags.push(format!("record={source_id}"));
         let eid = upsert_evidence(c, id, &r.source_url, kind, &r.source, excerpt, "high")?;
@@ -233,7 +271,11 @@ pub(crate) fn observe(
         )?;
     }
     if let (Some(origin), Some(phone)) = (
-        field(v, "phoneOrigin").filter(|_| v["phoneIndependent"] == true),
+        field(v, "phoneOrigin").filter(|_| {
+            v["phoneIndependent"] == true
+                && v["profileChecked"] != true
+                && accounts::local_address(loc).is_some()
+        }),
         r.business_phone.as_deref().and_then(normalize_us_phone),
     ) {
         let eid = store(
@@ -285,11 +327,65 @@ pub(crate) fn expire_registrations(c: &Connection) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) fn routes(pkg: &ProspectPackage) -> (Option<String>, BTreeMap<String, Vec<String>>) {
+type Routes = (Option<String>, BTreeMap<String, Vec<String>>);
+
+pub(crate) fn routes(pkg: &ProspectPackage) -> Routes {
+    select_routes(pkg, None)
+}
+
+fn select_routes(
+    pkg: &ProspectPackage,
+    decision: Option<&qualification::SearchQualification>,
+) -> Routes {
+    let invitation = decision.is_some_and(|d| {
+        d.assessment.hard_gates.iter().any(|g| {
+            matches!(
+                g.label.as_str(),
+                "Official query route" | "Literary query permission"
+            )
+        })
+    });
+    let policy = decision
+        .and_then(|d| (d.state == "qualified").then_some(d))
+        .and_then(|d| {
+            d.features
+                .iter()
+                .find(|f| matches!(f.rule_id.as_str(), "tv_route" | "literary_route"))
+        });
     let mut contacts = BTreeMap::new();
     let mut sorted = vec![];
     for contact in &pkg.contacts {
-        let refs = qualification::contact_evidence_ids(pkg, contact);
+        let mut refs = qualification::contact_evidence_ids(pkg, contact);
+        if invitation {
+            let Some(route) = policy.filter(|f| f.value.eq_ignore_ascii_case(&contact.value))
+            else {
+                continue;
+            };
+            // An otherwise valid business contact is not a submission route.
+            // Require a live citation to the invited channel in this policy.
+            if contact.account_id != pkg.account.id
+                || pkg.suppressed
+                || !contact.kind.ends_with("email")
+                || !crate::research::contacts::query_address(&pkg.account, &contact.value)
+                || !pkg.evidence.iter().any(|row| {
+                    route.evidence_ids.contains(&row.id)
+                        && qualification::official(pkg, row)
+                        && crate::research::contacts::contains_email(&row.excerpt, &contact.value)
+                })
+            {
+                continue;
+            }
+            refs.clone_from(&route.evidence_ids);
+            refs.sort_unstable();
+            refs.dedup();
+        } else if contact.value.split_once('@').is_some_and(|(local, _)| {
+            matches!(
+                local,
+                "query" | "queries" | "submissions" | "pitches" | "scripts"
+            )
+        }) {
+            continue;
+        }
         if refs.is_empty() {
             continue;
         }
@@ -317,6 +413,40 @@ pub(crate) fn routes(pkg: &ProspectPackage) -> (Option<String>, BTreeMap<String,
         sorted.into_iter().min().map(|(_, _, _, id)| id.clone()),
         contacts,
     )
+}
+
+/// Revalidate the current search and require the saved decision to
+/// authorize the same invitation. A successful lookup never widens access.
+pub(crate) fn permitted_routes(c: &Connection, pkg: &ProspectPackage) -> AppResult<Routes> {
+    if pkg.suppressed || pkg.account.trashed_at.is_some() {
+        return Ok(Routes::default());
+    }
+    let Some(context) = &pkg.discovery_context else {
+        return Ok(routes(pkg));
+    };
+    let run = &context.search_run_id;
+    let (brief_id,stored):(String,Option<String>)=c.query_row(
+        "SELECT r.brief_id, (SELECT d.usable_json FROM operator_decisions d WHERE d.search_run_id=r.id AND d.account_id=?2 AND d.state='confirmed') FROM search_runs r WHERE r.id=?1",
+        params![run,pkg.account.id], |r|Ok((r.get(0)?,r.get(1)?)))?;
+    let brief = scoped(c, run, &pkg.account.id, &get_search_brief(c, &brief_id)?)?;
+    if !brief.approved {
+        return Ok(Routes::default());
+    }
+    let decision = qualification::assess_for_search(pkg, &brief);
+    let (primary, mut usable) = select_routes(pkg, Some(&decision));
+    if qualification::invitation_search(&brief) {
+        if decision.state != "qualified" {
+            return Ok(Routes::default());
+        }
+        let prior: BTreeMap<String, Vec<String>> =
+            serde_json::from_str(stored.as_deref().unwrap_or("{}"))?;
+        usable.retain(|id, refs| {
+            prior
+                .get(id)
+                .is_some_and(|old| refs.iter().all(|r| old.contains(r)))
+        });
+    }
+    Ok((primary.filter(|id| usable.contains_key(id)), usable))
 }
 
 pub(crate) fn details(c: &Connection, run: &str, id: &str) -> rusqlite::Result<Option<Value>> {
@@ -348,7 +478,7 @@ pub(crate) fn assess(
       params![run,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let (old, operator, why) =
         prior.unwrap_or_else(|| ("pending".into(), id.clone(), String::new()));
-    let (primary, usable) = routes(pkg);
+    let (primary, usable) = select_routes(pkg, Some(decision));
     let site = qualification::verified_site(pkg);
     let confirmed_phone = account.domain.is_none() && !usable.is_empty();
     let in_scope = decision
@@ -501,6 +631,7 @@ pub(crate) async fn lookup(state: &crate::AppState, run: &str, account: &Account
     if version(&tx)? != before
         || observation(&tx)?.as_ref() != Some(&raw)
         || search_run_is_cancelled(&tx, run)?
+        || !crate::workflow::lookup_allowed(&tx, run, id)?
         || get_package(&tx, id)?.suppressed
     {
         return Ok(());
@@ -642,7 +773,15 @@ mod tests {
         other.provenance = Some(json!({"phoneIndependent":true,"phoneOrigin":"survey"}));
         observe(&c, &run, &id, &other, None).unwrap();
         check(&c, false);
+        other.provenance =
+            Some(json!({"phoneIndependent":true,"phoneOrigin":"board","phoneUpstream":"survey"}));
+        observe(&c, &run, &id, &other, None).unwrap();
+        check(&c, false);
         other.provenance = Some(json!({"phoneIndependent":true,"phoneOrigin":"board"}));
+        other.location = Some("Town 2, Colorado, United States".into());
+        observe(&c, &run, &id, &other, None).unwrap();
+        check(&c, false);
+        other.location = first.location.clone();
         for (value, ok) in [
             (Some("+13035550141"), true),
             (None, false),

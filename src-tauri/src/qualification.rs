@@ -8,6 +8,9 @@ use crate::models::{
 use crate::regions;
 use crate::{catalog, db, signals};
 mod contacts;
+mod purpose;
+#[cfg(test)]
+mod regressions;
 mod size;
 mod tv;
 pub(crate) use contacts::{contact_evidence_ids, verified_site};
@@ -111,9 +114,17 @@ fn place_site_matches(package: &ProspectPackage) -> bool {
         .collect::<Vec<_>>()
         .join(" ");
     let pages = matcher::normalized(&pages);
+    let location = matcher::normalized(package.account.location.as_deref().unwrap_or(""));
+    let area = location.split_whitespace().collect::<HashSet<_>>();
     let mut distinctive = HashSet::new();
+    let mut local_only = false;
     for word in name.split_whitespace() {
+        if area.contains(word) && word.len() >= 3 {
+            local_only = true;
+            continue;
+        }
         if word.len() < 3
+            || word.chars().all(|c| c.is_ascii_digit())
             || matches!(
                 word,
                 "the"
@@ -157,10 +168,37 @@ fn place_site_matches(package: &ProspectPackage) -> bool {
     }
     // Short brands and names made up entirely of trade words need a full match.
     if distinctive.is_empty() {
-        return !name.is_empty() && format!(" {pages} ").contains(&format!(" {name} "));
+        return !local_only
+            && !name.is_empty()
+            && format!(" {pages} ").contains(&format!(" {name} "));
     }
     let page_words = pages.split_whitespace().collect::<HashSet<_>>();
     page_words.intersection(&distinctive).count() >= distinctive.len().min(2)
+}
+
+// Different labels on the same underlying intake claim are not independent.
+fn claim_key(rule: &str, quote: &str) -> String {
+    let text = Text::new(quote);
+    if intake_rule(rule) {
+        if rule == "intake_hiring" {
+            return "hiring".into();
+        }
+        if URGENT.is_match(quote) || text.mentions("urgent") || text.mentions("24/7") {
+            return "emergency availability".into();
+        }
+        if SCHEDULING.is_match(quote) {
+            return "scheduling".into();
+        }
+    }
+    matcher::normalized(quote)
+}
+
+pub(crate) fn invitation_search(brief: &SearchBrief) -> bool {
+    signals::is_tv_search(brief)
+        || brief
+            .positive_signals
+            .iter()
+            .any(|rule| rule.id == "accepting_submissions")
 }
 
 pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> SearchQualification {
@@ -168,7 +206,8 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
     // an earlier, superseded excerpt must not hide a newer page or block a
     // match, and a policy older than a week needs to be rechecked.
     let tv = signals::is_tv_search(brief);
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(if tv { 7 } else { 30 });
+    let cutoff =
+        chrono::Utc::now() - chrono::Duration::days(if invitation_search(brief) { 7 } else { 30 });
     let eligible = |row: &crate::models::Evidence| {
         row.account_id == package.account.id
             && current(row)
@@ -219,7 +258,8 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         })
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
-    let corroborated = place_site_matches(package);
+    let site_issue = contacts::site_issue(package);
+    let corroborated = place_site_matches(package) && site_issue.is_none();
     let identity_pass = corroborated && (verified_site(package) || !identity_ids.is_empty());
     let geography_pass = geography_matches(package, &brief.geography, &corpus);
     let recorded_elsewhere = recorded_in_another_state(package, &brief.geography);
@@ -231,7 +271,9 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         HardGate {
             label: "Stable public identity".into(),
             status: if identity_pass { "pass" } else { "unknown" }.into(),
-            reason: if !corroborated {
+            reason: if let Some(reason) = site_issue {
+                reason.into()
+            } else if !corroborated {
                 "The listed website does not confirm the public business name. Verify the company before using its website evidence.".into()
             } else if identity_pass {
                 "A company domain or attributable public business record anchors this identity."
@@ -275,6 +317,9 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
     }
 
     let mut features = Vec::new();
+    if invitation_search(brief) {
+        purpose::literary_gate(package, brief, &mut hard_gates, &mut features);
+    }
     for segment in brief.segments.iter().chain(&brief.related_segments) {
         let (label, evidence_ids) = if segment.id == catalog::GENERAL_BUSINESS
             && segment.label == catalog::GENERAL_BUSINESS_LABEL
@@ -316,7 +361,11 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
                 label,
                 component: "icp".into(),
                 value: "present".into(),
-                points_awarded: if features.is_empty() { 70 } else { 0 },
+                points_awarded: if features.iter().any(|f| f.component == "icp") {
+                    0
+                } else {
+                    70
+                },
                 evidence_ids,
                 confidence: "high".into(),
             });
@@ -334,7 +383,10 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         });
     }
     size::assess(package, brief, &mut hard_gates, &mut features);
-    let has_route = has_business_contact(package);
+    let invited_email = features
+        .iter()
+        .any(|f| f.rule_id == "literary_route" && f.component == "policy");
+    let has_route = has_business_contact(package) || invited_email;
     hard_gates.push(HardGate {
         label: "Published business contact".into(),
         status: if has_route { "pass" } else { "unknown" }.into(),
@@ -351,6 +403,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
     // than the row id, because the same line can be stored under two rows.
     let mut awarded_excerpts = HashSet::new();
     let mut awarded_keywords = HashSet::new();
+    let mut awarded_claims = HashSet::new();
     for rule in &brief.positive_signals {
         let matched = signal_matches(package, &texts, &rule.id, &rule.keywords);
         let mut available = matched
@@ -364,6 +417,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
                         && !RAPID_RESPONSE.is_match(quote))
             })
             .filter(|(_, quote)| !awarded_excerpts.contains(&matcher::normalized(quote)))
+            .filter(|(_, quote)| !awarded_claims.contains(&claim_key(&rule.id, quote)))
             .collect::<Vec<_>>();
         available.sort_by_key(|(item, _)| {
             !(item.source_kind == "rule_excerpt" && item.title == rule.label)
@@ -398,6 +452,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         // and "submissions" must still be available to the submissions rule.
         if let Some((first, quote)) = available.first() {
             awarded_excerpts.insert(matcher::normalized(quote));
+            awarded_claims.insert(claim_key(&rule.id, quote));
             awarded_keywords.insert(keywords);
             features.push(FitFeature {
                 rule_id: rule.id.clone(),
@@ -411,6 +466,18 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         }
     }
 
+    if brief.positive_signals.iter().any(|r| intake_rule(&r.id)) {
+        static EXISTING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\b(?:our (?:existing |current )?(?:answering service|call cent(?:er|re)|virtual receptionist)|we (?:have|use) (?:an? )?(?:answering service|call cent(?:er|re)|virtual receptionist))\b").unwrap()
+        });
+        if let Some(row) = package
+            .evidence
+            .iter()
+            .find(|row| official(package, row) && EXISTING.is_match(&row.excerpt))
+        {
+            features.push(FitFeature{rule_id:"existing_intake".into(),label:"An existing answering service may already cover calls. Which requests, if any, still need coverage?".into(),component:"context".into(),value:"contrary".into(),points_awarded:0,evidence_ids:vec![row.id.clone()],confidence:"medium".into()});
+        }
+    }
     let icp_fit = features
         .iter()
         .filter(|item| item.component == "icp")
@@ -424,7 +491,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         .sum::<i64>()
         .clamp(0, 100);
     let persona_fit = persona_score(package, &brief.target_personas);
-    let evidence_contactability = evidence_score(package, identity_pass);
+    let evidence_contactability = evidence_score(package, identity_pass, invited_email);
     let signals = features
         .iter()
         .filter(|feature| {
@@ -495,6 +562,15 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         "needs_review"
     }
     .to_string();
+    if state != "qualified" {
+        features.retain(|f| f.rule_id != "literary_route");
+        if let Some(gate) = hard_gates
+            .iter_mut()
+            .find(|g| g.label == "Literary query permission" && g.status == "pass")
+        {
+            gate.reason = "Hold the route until eligibility is rechecked.".into();
+        }
+    }
     let reasons = features
         .iter()
         .filter(|feature| !feature.evidence_ids.is_empty())
@@ -553,7 +629,7 @@ pub fn assess_for_play(package: &ProspectPackage, play: &SalesPlay) -> FitAssess
     };
     let signal_relevance = (package.signals.len() as i64 * 25).clamp(0, 100);
     let persona_fit = persona_score(package, &play.target_personas);
-    let evidence_contactability = evidence_score(package, package.account.domain.is_some());
+    let evidence_contactability = evidence_score(package, package.account.domain.is_some(), false);
     let failed = hard_gates.iter().any(|gate| gate.status == "fail");
     FitAssessment {
         hard_gates,
@@ -816,8 +892,16 @@ pub(crate) fn supporting_statement<'a>(
         r"(?i)\b(?:emergenc(?:y|ies)|dispatch\w*|repairs?|plumb\w*|technicians?|dental|veterinary|assistance|service[s]?|support|answer\w*|respond\w*|on[ -]call|hotline|delivery|urgent care|contractors?|heating|cooling|maintenance|response|appointments?|estimates?|consultations?|book|scheduling)\b"
     ).unwrap()
     });
+    static UNSUPPORTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:highest priority|you should|tips (?:for|to)|what to do|how to|frequently asked questions|(?:he|she) (?:called|scheduled|booked|arrived|answered)|after i |when i |they beat|couldn.t be happier|five stars|review by|customer testimonial|the technician was|to fill out (?:the )?application|salary requirements|you(?: are|.re) working with)\b").unwrap()
+    });
+    static HIRING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:hiring|vacancy|position open|job opening|join our team|we(?: are|.re) (?:looking|seeking)|now accepting applications)\b").unwrap()
+    });
     let operational = |s: &str| {
-        if NON_SERVICE.is_match(s) || (id != "intake_hiring" && PERSONAL_OR_RECRUITING.is_match(s))
+        if NON_SERVICE.is_match(s)
+            || UNSUPPORTED.is_match(s)
+            || (id != "intake_hiring" && PERSONAL_OR_RECRUITING.is_match(s))
         {
             return false;
         }
@@ -831,7 +915,7 @@ pub(crate) fn supporting_statement<'a>(
                     && !(s.to_ascii_lowercase().starts_with("to ")
                         && s.split_whitespace().count() <= 5)
             }
-            "intake_hiring" => !s.to_lowercase().contains("fee"),
+            "intake_hiring" => HIRING.is_match(s) && !s.to_lowercase().contains("fee"),
             _ => true,
         }
     };
@@ -1078,13 +1162,14 @@ fn persona_score(package: &ProspectPackage, personas: &[String]) -> i64 {
     }
 }
 
-fn evidence_score(package: &ProspectPackage, identity_pass: bool) -> i64 {
+fn evidence_score(package: &ProspectPackage, identity_pass: bool, invited_email: bool) -> i64 {
     let identity = if identity_pass { 35 } else { 0 };
     let evidence = (package.evidence.len() as i64 * 12).clamp(0, 25);
-    let contact = if package
-        .contacts
-        .iter()
-        .any(|item| item.kind.contains("email") && published_contact(package, item))
+    let contact = if invited_email
+        || package
+            .contacts
+            .iter()
+            .any(|item| item.kind.contains("email") && published_contact(package, item))
     {
         40
     } else if package
@@ -1189,7 +1274,7 @@ mod tests {
         );
     }
 
-    fn package() -> ProspectPackage {
+    pub(super) fn package() -> ProspectPackage {
         ProspectPackage {
             account: Account {
                 id: "a".into(),
@@ -1224,7 +1309,7 @@ mod tests {
                 source_url: "https://acme.example".into(),
                 source_kind: "company_page".into(),
                 title: "Emergency plumbing".into(),
-                excerpt: "Acme provides 24 hour emergency plumbing. Call now for service.".into(),
+                excerpt: "Acme provides 24 hour emergency plumbing. Call now for service. Office: 212-555-0100.".into(),
                 retrieved_at: crate::db::now(),
                 published_at: None,
                 content_hash: "h".into(),
@@ -1331,7 +1416,7 @@ mod tests {
             .any(|item| item.rule_id == "after_hours"));
     }
 
-    fn independent_publications() -> (ProspectPackage, SearchBrief) {
+    pub(super) fn independent_publications() -> (ProspectPackage, SearchBrief) {
         let mut p = package();
         p.account.domain = None;
         p.account.website_url = None;
@@ -1656,7 +1741,11 @@ mod tests {
         assert_ne!(result.state, "qualified");
     }
 
-    fn brief_with(segments: Vec<TargetSegment>, personas: &[&str], geography: &str) -> SearchBrief {
+    pub(super) fn brief_with(
+        segments: Vec<TargetSegment>,
+        personas: &[&str],
+        geography: &str,
+    ) -> SearchBrief {
         SearchBrief {
             related_segments: vec![],
             id: "b".into(),

@@ -251,8 +251,8 @@ pub(super) fn match_account(
         if conflicts(prior_domain.as_deref(), domain) || (!same_record && row.get::<_, bool>(8)?) {
             continue;
         }
-        // Places IDs identify locations. Count a single operator when the
-        // company site and name agree, preserving each location as evidence.
+        // A provider's distinct places are distinct offices. Shared domains
+        // are reversible grouping hints, not a reason to collapse records.
         let cross_map = row.get::<_, bool>(9)?;
         let same_map_location = cross_map
             && (!other_record || same_record)
@@ -262,8 +262,7 @@ pub(super) fn match_account(
                 .is_some_and(|(a, b)| {
                     local_address(a).is_some_and(|city| Some(city) == local_address(b))
                 });
-        let same_operator = (same_map_location
-            || (source == crate::overture::SOURCE && (same_record || other_record)))
+        let same_operator = same_map_location
             && domain == prior_domain.as_deref()
             && domain.is_some_and(company_host)
             && prior_site.as_deref().zip(website).is_some_and(|(a, b)| {
@@ -282,7 +281,13 @@ pub(super) fn match_account(
             2
         } else if same_operator
             || !cross_map
-                && domain.is_some()
+                && (identity.is_none()
+                    || prior_location
+                        .as_deref()
+                        .and_then(local_address)
+                        .zip(location.and_then(local_address))
+                        .is_some_and(|(a, b)| a == b))
+                && domain.is_some_and(company_host)
                 && prior_name.eq_ignore_ascii_case(name)
                 && prior_site
                     .as_deref()
@@ -305,7 +310,7 @@ pub(super) fn match_account(
 
 // Only compare an explicit city and state. Metro aliases and a matching
 // state alone cannot establish that two branches are in the same city.
-fn local_address(location: &str) -> Option<(String, &'static str)> {
+pub(super) fn local_address(location: &str) -> Option<(String, &'static str)> {
     let mut parts = location.rsplit(',').map(str::trim);
     let mut state = parts.next()?;
     if matches!(
@@ -322,7 +327,9 @@ fn local_address(location: &str) -> Option<(String, &'static str)> {
     if parts.next().is_some() || city.is_empty() {
         return None;
     }
-    let city = city.trim_end_matches(" metro");
+    if city.ends_with(" metro") {
+        return None;
+    }
     let expanded = city
         .strip_prefix("mt. ")
         .or_else(|| city.strip_prefix("mt "))
@@ -349,7 +356,7 @@ pub(super) fn business_name_key(name: &str) -> String {
     words.concat()
 }
 
-fn company_host(domain: &str) -> bool {
+pub(super) fn company_host(domain: &str) -> bool {
     ![
         "google.com",
         "facebook.com",

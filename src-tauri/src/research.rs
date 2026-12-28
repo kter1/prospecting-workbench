@@ -156,6 +156,37 @@ const TV_PATHS: &[&str] = &[
     "policies",
 ];
 
+fn publishing(focus: &[QualificationRule]) -> bool {
+    focus.iter().any(|rule| rule.id == "accepting_submissions")
+}
+
+fn page_priority(path: &str, focus: &[QualificationRule]) -> bool {
+    if path.contains("/blog") || path.contains("/news/") {
+        return false;
+    }
+    path.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            focus.iter().any(|rule| match rule.id.as_str() {
+                "search_office_priority" => matches!(
+                    word,
+                    "contact" | "locations" | "offices" | "branches" | "office" | "location"
+                ),
+                "search_service_priority" => matches!(
+                    word,
+                    "service"
+                        | "services"
+                        | "book"
+                        | "booking"
+                        | "schedule"
+                        | "appointments"
+                        | "appointment"
+                        | "request"
+                ),
+                _ => false,
+            })
+        })
+}
+
 fn tv_requested(focus: &[QualificationRule]) -> bool {
     focus.iter().any(|rule| rule.id.starts_with("tv_"))
 }
@@ -169,7 +200,7 @@ impl Crawl<'_> {
 
     async fn robots_for(&self, url: &Url) -> AppResult<String> {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        let live_policy = tv_requested(self.focus);
+        let live_policy = tv_requested(self.focus) || publishing(self.focus);
         if !live_policy {
             if let Some(text) = self.cache.robots(&host) {
                 return Ok(text);
@@ -250,7 +281,7 @@ impl Crawl<'_> {
         };
         let root = Url::parse(&root)?;
         let tv = tv_requested(self.focus);
-        let force_live = force_live || tv;
+        let force_live = force_live || tv || publishing(self.focus);
         let robots = self.robots_for(&root).await?;
         if !robots.is_empty() && !robots_allows(&robots, root.path()) {
             return Err(AppError::Message(
@@ -278,6 +309,12 @@ impl Crawl<'_> {
             let focus_words = self
                 .focus
                 .iter()
+                .filter(|rule| {
+                    !matches!(
+                        rule.id.as_str(),
+                        "search_office_priority" | "search_service_priority"
+                    )
+                })
                 .flat_map(|rule| rule.keywords.iter())
                 .flat_map(|keyword| {
                     keyword
@@ -303,6 +340,16 @@ impl Crawl<'_> {
                         return None;
                     }
                     let path = link.path().to_ascii_lowercase();
+                    if publishing(self.focus)
+                        && ["submissions", "queries", "agents", "guidelines"]
+                            .iter()
+                            .any(|s| path.contains(s))
+                    {
+                        return Some((50, link));
+                    }
+                    if page_priority(&path, self.focus) {
+                        return Some((40, link));
+                    }
                     if tv && TV_PATHS.iter().any(|part| path.contains(part)) {
                         return Some((50, link));
                     }
@@ -572,7 +619,7 @@ pub(crate) fn extract_facts(
             facts.push(citation);
         }
     }
-    if tv_requested(focus) {
+    if tv_requested(focus) || publishing(focus) {
         static POLICY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
             r"(?i)submiss|submit|query|queries|pitch|unsolicited|represent|agent|writer|attachment|one[- ]page|bible|screenplay|logline|deadline|opening|clos(ed|ing)|television|pilot|series|script|materials|release form|production (company|studio)|produce TV|TV (show|idea)|@").unwrap()
@@ -611,9 +658,65 @@ pub(crate) fn extract_facts(
         if !excerpt.is_empty() {
             facts.push(line_fact("tv_policy", page.title.clone(), excerpt, ""));
         }
+        // These citations stay bound to the policy. They are never
+        // general business contacts, even after a purpose change.
+        for policy in facts.iter_mut().filter(|f| f.source_kind == "tv_policy") {
+            for line in policy
+                .excerpt
+                .lines()
+                .filter(|line| line.to_ascii_lowercase().contains("quer"))
+            {
+                for address in contacts::EMAIL.find_iter(line) {
+                    let email = address.as_str().to_ascii_lowercase();
+                    if contacts::query_address(account, &email) {
+                        policy
+                            .contacts
+                            .push(("work_email".into(), email, "high".into()));
+                    }
+                }
+            }
+        }
         if let Some(labels) = &page.tv_form {
             facts.push(line_fact("tv_form", page.title.clone(), labels.clone(), ""));
         }
+    }
+    // Retain local scope and contrary evidence beyond the 500-character
+    // page excerpt. A context-only record never mints a route or a signal.
+    static ISSUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:permanently closed|closed permanently|ceased operations|under new ownership|no longer operating|out of business|answering service|call cent(?:er|re)|virtual receptionist|do not (?:accept|offer)|referral service|wholesale only)\b").unwrap()
+    });
+    let city = account
+        .location
+        .as_deref()
+        .and_then(|s| s.split_once(','))
+        .map(|(s, _)| {
+            s.trim()
+                .to_lowercase()
+                .replace("mt. ", "mount ")
+                .replace("mt ", "mount ")
+        });
+    for (line, _) in lines
+        .iter()
+        .filter(|(line, _)| {
+            line.chars().count() <= 500
+                && (ISSUE.is_match(line)
+                    || city.as_ref().is_some_and(|city| {
+                        !city.is_empty()
+                            && line
+                                .to_lowercase()
+                                .replace("mt. ", "mount ")
+                                .replace("mt ", "mount ")
+                                .contains(city)
+                    }))
+        })
+        .take(8)
+    {
+        facts.push(line_fact(
+            "contact_record",
+            page.title.clone(),
+            line.to_string(),
+            "",
+        ));
     }
     static HEADCOUNT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -645,6 +748,15 @@ pub(crate) fn extract_facts(
     });
     let rule_lines = statements.as_deref().unwrap_or(&lines);
     let mut support_count = vec![0; rule_lines.len()];
+    let focus = focus
+        .iter()
+        .filter(|r| {
+            !matches!(
+                r.id.as_str(),
+                "search_office_priority" | "search_service_priority"
+            )
+        })
+        .collect::<Vec<_>>();
     let supporting = focus
         .iter()
         .map(|rule| {

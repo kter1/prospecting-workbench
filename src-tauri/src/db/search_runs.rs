@@ -629,7 +629,7 @@ fn import_one(
              OR ((a.website_url IS NULL OR ?7 IS NULL OR a.website_url=?7)
                  AND NOT EXISTS (SELECT 1 FROM source_identities i WHERE i.account_id=a.id
                     AND i.source_name=?3 AND i.source_external_id<>?4)
-                 AND ((d.phone=?5 AND (d.location IS NULL OR ?6 IS NULL OR d.location=?6 COLLATE NOCASE))
+                 AND ((d.phone=?5 AND trim(d.location)<>'' AND d.location=?6 COLLATE NOCASE)
                     OR (d.source_name<>?3 AND d.location=?6 COLLATE NOCASE AND d.location GLOB '[0-9]* *'
                         AND (d.phone IS NULL OR ?5 IS NULL OR d.phone=?5)))))
           LIMIT 2")?;

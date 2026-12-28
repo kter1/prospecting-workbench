@@ -13,7 +13,7 @@ pub struct ContactBlock {
     locality: Option<String>,
 }
 
-static EMAIL: LazyLock<Regex> =
+pub(super) static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b").unwrap());
 static PHONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -129,6 +129,107 @@ pub(crate) fn allowed_purpose(quote: &str, value: &str) -> bool {
 
 const MAX_BLOCKS: usize = 48;
 
+// Submission inboxes need their own permission check. Reject unrelated
+// departments even when a policy page is published on the correct domain.
+pub(crate) fn query_address(account: &Account, email: &str) -> bool {
+    let Some(domain) = account.domain.as_deref() else {
+        return false;
+    };
+    email.split_once('@').is_some_and(|(local, host)| {
+        (domain == host || host.ends_with(&format!(".{domain}")))
+            && allowed_purpose("Business email", email)
+            && !matches!(
+                local,
+                "sales"
+                    | "support"
+                    | "careers"
+                    | "marketing"
+                    | "casting"
+                    | "talent"
+                    | "finance"
+                    | "rights"
+                    | "agents"
+                    | "booking"
+                    | "events"
+            )
+    })
+}
+
+pub(crate) fn contains_email(quote: &str, email: &str) -> bool {
+    EMAIL
+        .find_iter(quote)
+        .any(|m| m.as_str().eq_ignore_ascii_case(email))
+}
+
+pub(crate) fn contains_phone(quote: &str, value: &str) -> bool {
+    let Some(expected) = normalized_phone(value) else {
+        return false;
+    };
+    PHONE
+        .find_iter(quote)
+        .any(|m| normalized_phone(m.as_str()).as_ref() == Some(&expected))
+}
+
+fn same_city(actual: &str, expected: &str) -> bool {
+    let normalize = |s: &str| {
+        matcher::normalized(s)
+            .split_whitespace()
+            .map(|word| match word {
+                "mt" => "mount",
+                "st" => "saint",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    normalize(actual) == normalize(expected)
+}
+
+// Require the same value next to the requested office, not just somewhere
+// in the same contact page, before accepting a shared switchboard.
+pub(crate) fn local_line(account: &Account, quote: &str, value: &str) -> bool {
+    let Some((city, _)) = account.location.as_deref().and_then(|s| s.split_once(',')) else {
+        return false;
+    };
+    let Some(number) = normalized_phone(value) else {
+        return false;
+    };
+    if city.is_empty()
+        || city.ends_with(" metro")
+        || !allowed_purpose(quote, value)
+        || !scoped_line(account, quote, &number)
+    {
+        return false;
+    }
+    if let Some(local) = city_menu(account, quote, &number) {
+        return local;
+    }
+    if PHONE
+        .find_iter(quote)
+        .any(|m| normalized_phone(m.as_str()).as_deref() != Some(number.as_str()))
+    {
+        return false;
+    }
+    let text = Text::new(quote);
+    if text.mentions(&format!("{city} office")) || text.mentions(&format!("{city} branch")) {
+        return true;
+    }
+    let Some(expected) = account.location.as_deref().and_then(crate::regions::place) else {
+        return false;
+    };
+    ADDRESS.captures_iter(quote).any(|a| {
+        let place = &quote[..a.get(1).unwrap().end()];
+        let n = city.split_whitespace().count();
+        let words = place.split_whitespace().collect::<Vec<_>>();
+        let label = words[words.len().saturating_sub(n)..].join(" ");
+        crate::regions::place(&a[2]).is_some_and(|p| p.state == expected.state)
+            && same_city(&label, city)
+            && PHONE
+                .find_iter(quote)
+                .any(|m| m.start().abs_diff(a.get(0).unwrap().end()) <= 96)
+    })
+}
+
 // Some sites publish a menu of "number (town)" links. All anchors can
 // share the same surrounding text. Match the label immediately following
 // each number, never the mere presence of the expected town in the menu.
@@ -151,8 +252,24 @@ fn city_menu(account: &Account, quote: &str, value: &str) -> Option<bool> {
             continue;
         };
         let label = matcher::normalized(&captures[1]);
+        if matches!(
+            label.as_str(),
+            "sales"
+                | "support"
+                | "main"
+                | "scheduling"
+                | "office"
+                | "fax"
+                | "tel"
+                | "local"
+                | "phone"
+                | "toll free"
+                | "service"
+        ) {
+            continue;
+        }
         if normalized_phone(m.as_str()).as_deref() == Some(value) {
-            if label == city {
+            if same_city(&label, &city) {
                 matched = true;
             } else {
                 different = true;
@@ -160,8 +277,9 @@ fn city_menu(account: &Account, quote: &str, value: &str) -> Option<bool> {
         }
         labels.insert(label);
     }
-    (labels.len() > 1 && labels.contains(&city) && (matched || different))
-        .then_some(matched && !different)
+    // An explicit listing at each office is positive evidence of a shared
+    // line. A menu of other towns never authorizes the current office.
+    (labels.len() > 1 && (matched || different)).then_some(matched)
 }
 
 // Bare city labels in branch selectors often omit "office". A short

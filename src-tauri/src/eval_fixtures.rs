@@ -354,10 +354,18 @@ pub const CASES: &[Case] = &[
                 ],
             },
             Site {
-                name: "Westside Talent Partners",
+                name: "Willow Literary Agency",
                 location: "Los Angeles, United States",
                 record: WIKIDATA_AGENCY,
                 relevant: true,
+                pages: &[("/submissions", "Willow Literary Agency", "We represent screenwriters and television writers.\nWe are accepting query letters for original pilot scripts. Send queries to queries@willowliteraryagency.example.")],
+            },
+            Site {
+                name: "Westside Talent Partners",
+                location: "Los Angeles, United States",
+                record: WIKIDATA_AGENCY,
+                // A general inbox cannot authorize a pilot query.
+                relevant: false,
                 pages: &[
                     ("/", "Westside Talent Partners", "A boutique agency representing writers, directors and showrunners.\nOur literary department reviews screenplay submissions year round.\nContact info@westsidetalentpartners.example"),
                 ],
