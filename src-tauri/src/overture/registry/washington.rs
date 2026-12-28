@@ -84,11 +84,16 @@ pub(crate) async fn wa_batch(
         return Err(error("Unsupported Washington geography or trade."));
     }
     let resume = cursor.map(serde_json::from_str::<Cursor>).transpose()?;
-    let (index, bytes) = cached(Source::Wa, client).await?;
+    let (index, bytes, checked) = cached(Source::Wa, client).await?;
     let geography = geography.to_owned();
     let categories = categories.to_vec();
     tokio::task::spawn_blocking(move || {
-        page(&index, &categories, &geography, resume, bytes, PAGE_SIZE)
+        page(&index, &categories, &geography, resume, bytes, PAGE_SIZE).map(|mut batch| {
+            for (_, row) in &mut batch.rows {
+                stamp_record(row, &checked);
+            }
+            batch
+        })
     })
     .await
     .map_err(|_| error("Washington license processing interrupted."))?
@@ -204,6 +209,33 @@ Other Type LLC,STU130,EC,77 TEST ST,Seattle,WA,98101,,2099-09-01,L,SM,,A,7777777
 Backflow Only LLC,VWX131,PC,88 TEST ST,Seattle,WA,98101,,2099-09-01,L,30,,A,888888888,2000-01-01
 Suspended LLC,YZA132,PC,99 TEST ST,Seattle,WA,98101,,2099-09-01,L,02,,S,999999999,2000-01-01
 Future Plumbing LLC,BZA157,PC,99 TEST ST,Seattle,WA,98101,,2099-09-01,L,02,,A,989898989,2098-10-01";
+
+    #[test]
+    fn register_refresh_preserves_provenance_and_holds_ownership_changes() {
+        let index = parse(Source::Wa, SAMPLE.as_bytes()).unwrap();
+        let entry = index.values().flatten().find(|e| e.id == "ABC123").unwrap();
+        let original = record(Source::Wa, entry, "plumber");
+        let checked = "2026-11-20T00:00:00Z";
+        let fresh = washington_record(&index, &original, checked).unwrap();
+        assert_eq!(
+            fresh.provenance.as_ref().unwrap()["registryCheckedAt"],
+            checked
+        );
+        assert_eq!(fresh.business_phone, original.business_phone);
+        assert_eq!(fresh.provenance.as_ref().unwrap()["active"], true);
+        let transfer = parse(
+            Source::Wa,
+            SAMPLE.replace("111111111", "333333333").as_bytes(),
+        )
+        .unwrap();
+        let held = washington_record(&transfer, &original, checked).unwrap();
+        assert_eq!(held.business_phone, None);
+        assert_eq!(held.provenance.as_ref().unwrap()["status"], "unconfirmed");
+        assert!(washington_record(&index, &held, checked)
+            .unwrap()
+            .business_phone
+            .is_some());
+    }
 
     #[test]
     fn only_registered_local_trades() {

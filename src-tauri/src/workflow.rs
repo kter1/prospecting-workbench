@@ -465,6 +465,7 @@ async fn check_watch(
 // Expiry is a local eligibility decision. A paused monitor makes no requests
 // and cannot turn the last successful visit into permanent permission.
 fn expire(c: &Connection) -> AppResult<()> {
+    db::verification::expire_registrations(c)?;
     let rows = c
         .prepare(
             "SELECT w.run_id,w.account_id,w.brief_id FROM watch_entries w

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{catalog, matcher::Text, signals};
 use overture::Batch;
+use serde_json::{json, Value};
 
 fn categories(b: &SearchBrief) -> Vec<String> {
     b.segments
@@ -205,7 +206,7 @@ pub(super) async fn fetch(
                 .push("Selected producer sites. A submission policy is required.".into());
         }
         "wikidata" => wiki(state, b, t, &mut page).await?,
-        "ror" => ror(state, t, &mut page).await?,
+        "ror" => ror(state, b, t, &mut page).await?,
         _ => return Err(invalid("Unsupported discovery source.")),
     }
     Ok(page)
@@ -278,7 +279,7 @@ async fn wiki(state: &AppState, b: &SearchBrief, t: &Task, page: &mut Batch) -> 
     }
     Ok(())
 }
-async fn ror(state: &AppState, t: &Task, page: &mut Batch) -> AppResult<()> {
+async fn ror(state: &AppState, b: &SearchBrief, t: &Task, page: &mut Batch) -> AppResult<()> {
     let university = t.target == "university";
     let mut params = vec![(
         "filter",
@@ -319,61 +320,9 @@ async fn ror(state: &AppState, t: &Task, page: &mut Batch) -> AppResult<()> {
         .as_array()
         .ok_or_else(|| invalid("Invalid registry response"))?;
     for record in records {
-        let Some(name) = record["names"]
-            .as_array()
-            .and_then(|names| {
-                names.iter().find(|v| {
-                    v["types"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == "ror_display"))
-                })
-            })
-            .and_then(|v| v["value"].as_str())
-        else {
-            continue;
-        };
-        let Some(id) = record["id"]
-            .as_str()
-            .filter(|v| v.starts_with("https://ror.org/"))
-        else {
-            continue;
-        };
-        let geo = &record["locations"][0]["geonames_details"];
-        if record["status"] != "active"
-            || geo["country_code"] != "US"
-            || !name
-                .to_lowercase()
-                .contains(if university { "university" } else { "research" })
-        {
-            continue;
+        if let Some(row) = ror_candidate(record, b, &t.target) {
+            page.rows.push((t.target.clone(), row));
         }
-        let site = record["links"]
-            .as_array()
-            .and_then(|a| a.iter().find(|v| v["type"] == "website"))
-            .and_then(|v| v["value"].as_str())
-            .and_then(db::normalize_public_url);
-        let location = format!(
-            "{}, {}, United States",
-            geo["name"].as_str().unwrap_or_default(),
-            geo["country_subdivision_name"].as_str().unwrap_or_default()
-        );
-        page.rows.push((
-            t.target.clone(),
-            DiscoveryResult {
-                provenance: None,
-                source: "ROR".into(),
-                company_name: name.into(),
-                domain: site.as_deref().and_then(db::normalize_domain),
-                website_url: site,
-                external_id: Some(id.into()),
-                reason: format!("Active US Research Organization Registry entry in {location}."),
-                source_url: id.into(),
-                source_external_id: Some(id.into()),
-                business_phone: None,
-                location: Some(location),
-                identity_confidence: Some("medium".into()),
-            },
-        ));
     }
     if records.len() == 20
         && n.saturating_mul(20) < root["number_of_results"].as_u64().unwrap_or_default() as usize
@@ -381,4 +330,280 @@ async fn ror(state: &AppState, t: &Task, page: &mut Batch) -> AppResult<()> {
         page.next_cursor = Some((n + 1).to_string());
     }
     Ok(())
+}
+
+// Keep ROR IDs scoped to the issuing registry. A relationship identifies
+// another organization, never an alias, website or permitted contact.
+fn ror_id(value: &Value) -> Option<&str> {
+    static ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^https://ror\.org/0[0-9a-hjkmnp-tv-z]{6}[0-9]{2}$").unwrap()
+    });
+    value.as_str().filter(|id| ID.is_match(id))
+}
+
+fn ror_segment(target: &str, name: &str, types: &Value) -> bool {
+    let Some(kinds) = types.as_array() else {
+        return false;
+    };
+    let name = crate::matcher::normalized(name);
+    let has = |kind: &str| kinds.iter().any(|v| v == kind);
+    let supports = |allowed: &[&str]| {
+        kinds
+            .iter()
+            .all(|v| v.as_str().is_some_and(|kind| allowed.contains(&kind)))
+    };
+    match target {
+        "university" => {
+            has("education")
+                && supports(&["education", "funder", "nonprofit", "government"])
+                && (name.ends_with(" university") || name.starts_with("university of "))
+                && !name.split_whitespace().any(|part| {
+                    matches!(
+                        part,
+                        "hospital"
+                            | "association"
+                            | "alumni"
+                            | "foundation"
+                            | "system"
+                            | "society"
+                            | "press"
+                            | "library"
+                            | "department"
+                            | "center"
+                            | "institute"
+                            | "museum"
+                            | "school"
+                    )
+                })
+        }
+        "research_institute" => {
+            (has("facility") || has("nonprofit") || has("government") || has("education"))
+                && supports(&["facility", "nonprofit", "government", "education", "funder"])
+                && name.split_whitespace().any(|word| word == "research")
+                && (name.ends_with(" institute")
+                    || name.ends_with(" center")
+                    || name.ends_with(" centre")
+                    || name.starts_with("institute for ")
+                    || name.starts_with("center for ")
+                    || name.starts_with("centre for "))
+        }
+        _ => false,
+    }
+}
+
+fn ror_candidate(record: &Value, b: &SearchBrief, target: &str) -> Option<DiscoveryResult> {
+    let keyword = match target {
+        "university" => "university",
+        "research_institute" => "research",
+        _ => return None,
+    };
+    let id = ror_id(&record["id"])?;
+    let name = record["names"].as_array()?.iter().find(|v| {
+        v["types"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "ror_display"))
+    })?["value"]
+        .as_str()?
+        .trim();
+    let locations = record["locations"].as_array()?;
+    let geo = &locations
+        .iter()
+        .find(|loc| loc["geonames_details"]["country_code"] == "US")?["geonames_details"];
+    if record["status"] != "active" || !name.to_lowercase().contains(keyword) {
+        return None;
+    }
+    let city = geo["name"].as_str().unwrap_or_default().trim();
+    let state = geo["country_subdivision_name"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    let location = [city, state, "United States"]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let site = record["links"]
+        .as_array()
+        .and_then(|a| a.iter().find(|v| v["type"] == "website"))
+        .and_then(|v| v["value"].as_str())
+        .and_then(db::normalize_public_url);
+    let mut row = DiscoveryResult {
+        provenance: None,
+        source: "ROR".into(),
+        company_name: name.into(),
+        domain: site.as_deref().and_then(db::normalize_domain),
+        website_url: site,
+        external_id: Some(id.into()),
+        reason: format!("Active US Research Organization Registry entry in {location}."),
+        source_url: id.into(),
+        source_external_id: Some(id.into()),
+        business_phone: None,
+        location: Some(location),
+        identity_confidence: Some("medium".into()),
+    };
+    let edges = record["relationships"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let relationships = edges
+        .iter()
+        .filter_map(|edge| {
+            let kind = edge["type"].as_str()?;
+            let other = ror_id(&edge["id"])?;
+            (other != id
+                && matches!(
+                    kind,
+                    "parent" | "child" | "successor" | "predecessor" | "related"
+                ))
+            .then(|| json!({"type":kind, "id":other}))
+        })
+        .collect::<Vec<_>>();
+    // The broad keyword search remains useful even if the exact type, office
+    // or current ownership is uncertain. Only corroborated rows count.
+    let consistent_state = regions::place(state).is_some_and(|place| {
+        place.state.eq_ignore_ascii_case(state)
+            && geo["country_subdivision_code"]
+                .as_str()
+                .map_or(true, |code| {
+                    regions::place(code).is_some_and(|coded| coded.state == place.state)
+                })
+    });
+    let verified = b.approved
+        && b.segments.iter().any(|s| s.id == target)
+        && locations.len() == 1
+        && !city.is_empty()
+        && !city.eq_ignore_ascii_case("unknown")
+        && consistent_state
+        && in_scope(b, &row)
+        && !edges.iter().any(|edge| edge["type"] == "successor")
+        && ror_segment(target, name, &record["types"]);
+    row.provenance = Some(json!({
+        "operatorId":id, "status":"active", "authoritative":true,
+        "types":record["types"], "relationships":relationships,
+        "category":target, "verifiedTrade":verified
+    }));
+    Some(row)
+}
+
+#[cfg(test)]
+mod ror_tests {
+    use super::*;
+
+    async fn approved(query: &str) -> SearchBrief {
+        let mut b = local_model::interpret_search_brief(query, None, "United States", 10, None)
+            .await
+            .unwrap();
+        b.approved = true;
+        b
+    }
+
+    fn record() -> Value {
+        json!({
+            "id":"https://ror.org/01abcde42", "status":"active", "types":["education","funder"],
+            "names":[{"types":["ror_display"],"value":"North Bay University"}],
+            "locations":[{"geonames_details":{"country_code":"US","country_subdivision_name":"Maine","country_subdivision_code":"ME","name":"Portland"}}],
+            "links":[{"type":"website","value":"https://campus.example/"}],
+            "relationships":[{"type":"child","id":"https://ror.org/02abcde43"}]
+        })
+    }
+
+    #[tokio::test]
+    async fn related_ids_remain_distinct_even_at_one_site() {
+        let b = approved("I sell training software to universities").await;
+        let mut input = record();
+        let parent = ror_candidate(&input, &b, "university").unwrap();
+        let data = parent.provenance.as_ref().unwrap();
+        assert_eq!(data["verifiedTrade"], true);
+        assert_eq!(data["operatorId"], input["id"]);
+        assert_eq!(data["relationships"], input["relationships"]);
+        input["id"] = json!("https://ror.org/02abcde43");
+        input["relationships"] = json!([{"type":"parent","id":"https://ror.org/01abcde42"}]);
+        let child = ror_candidate(&input, &b, "university").unwrap();
+        assert_ne!(child.source_external_id, parent.source_external_id);
+        assert_eq!(
+            child.provenance.as_ref().unwrap()["relationships"],
+            input["relationships"]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = db::open(&dir.path().join("ror.sqlite3")).unwrap();
+        let run = db::create_search_run(&c, &b).unwrap();
+        let batch = [(parent, false), (child, false)];
+        for _ in 0..2 {
+            db::import_discovery_batch(&mut c, &run.id, &batch, |_| Ok(())).unwrap();
+        }
+        let count: i64 = c.query_row("SELECT count(DISTINCT operator_id) FROM operator_decisions WHERE state='confirmed' AND primary_contact_id IS NULL AND usable_json='{}'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM accounts", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_matches_stay_discoverable_without_confirmation() {
+        let mut b = approved("I sell equipment to research institutes").await;
+        let mut input = record();
+        input["names"][0]["value"] = json!("North Bay Research Institute");
+        input["types"] = json!(["facility"]);
+        let verified = |r: &Value, brief: &SearchBrief| {
+            ror_candidate(r, brief, "research_institute")
+                .unwrap()
+                .provenance
+                .unwrap()["verifiedTrade"]
+                == true
+        };
+        assert!(verified(&input, &b));
+        b.geography = "Portland, OR".into();
+        assert!(!verified(&input, &b));
+        b.geography = "Portland, ME".into();
+        assert!(verified(&input, &b));
+        let mut uncertain = input.clone();
+        uncertain["locations"][0]["geonames_details"]["country_subdivision_code"] = json!("OR");
+        assert!(!verified(&uncertain, &b));
+        uncertain = input.clone();
+        uncertain["locations"][0]["geonames_details"]["name"] = json!("");
+        assert!(!verified(&uncertain, &b));
+        input["types"] = json!(["company"]);
+        assert!(!verified(&input, &b));
+        input["types"] = json!(["nonprofit"]);
+        input["names"][0]["value"] = json!("North Bay Research Association");
+        assert!(!verified(&input, &b));
+        assert!(!ror_segment(
+            "university",
+            "North Bay University Hospital",
+            &json!(["education"])
+        ));
+        assert!(!ror_segment(
+            "university",
+            "North Bay University",
+            &json!(["healthcare"])
+        ));
+    }
+
+    #[tokio::test]
+    async fn succession_never_supplies_identity_or_a_contact_route() {
+        let b = approved("I sell training software to universities").await;
+        let mut input = record();
+        input["links"] = json!([]);
+        input["relationships"] = json!([
+            {"type":"successor","id":"https://ror.org/02abcde43","url":"https://other.example"},
+            {"type":"parent","id":"https://ror.org/01abcde42"},
+            {"type":"child","id":"https://ror.org/invalid"}
+        ]);
+        let row = ror_candidate(&input, &b, "university").unwrap();
+        let data = row.provenance.unwrap();
+        assert_eq!(data["operatorId"], input["id"]);
+        assert_eq!(data["verifiedTrade"], false);
+        assert_eq!(
+            data["relationships"],
+            json!([{"type":"successor","id":"https://ror.org/02abcde43"}])
+        );
+        assert!(row.website_url.is_none() && row.business_phone.is_none());
+        input["status"] = json!("inactive");
+        assert!(ror_candidate(&input, &b, "university").is_none());
+        input["status"] = json!("active");
+        input["id"] = json!("https://ror.org/01abcde42?redirect=other");
+        assert!(ror_candidate(&input, &b, "university").is_none());
+    }
 }

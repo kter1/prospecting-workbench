@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 pub(crate) use washington::{wa_batch, wa_supported};
+pub(crate) const WA_LABEL: &str = "Washington Labor & Industries";
 
 pub(super) fn valid_phone(raw: &str) -> Option<String> {
     if !raw
@@ -81,7 +82,7 @@ impl Source {
     fn label(self) -> &'static str {
         match self {
             Self::Ny => "NYC Department of Buildings",
-            Self::Wa => "Washington Labor & Industries",
+            Self::Wa => WA_LABEL,
             Self::Or => "Oregon Construction Contractors Board",
             Self::Ca => "California Contractors State License Board",
         }
@@ -433,14 +434,14 @@ fn parse(source: Source, body: &[u8]) -> AppResult<Index> {
 
 struct Cached {
     when: Instant,
-    outcome: Result<Arc<Index>, String>,
+    outcome: Result<(Arc<Index>, String), String>,
 }
 static NY: Mutex<Option<Cached>> = Mutex::const_new(None);
 static WA: Mutex<Option<Cached>> = Mutex::const_new(None);
 static OR: Mutex<Option<Cached>> = Mutex::const_new(None);
 static CA: Mutex<Option<Cached>> = Mutex::const_new(None);
 
-async fn load(source: Source, client: &Client) -> AppResult<(Index, u64)> {
+async fn load(source: Source, client: &Client) -> AppResult<(Index, u64, String)> {
     if source == Source::Ca {
         // CSLB uses an interactive public portal. A user-provided official
         // Master CSV is the only supported path. Never automate its forms.
@@ -458,7 +459,7 @@ async fn load(source: Source, client: &Client) -> AppResult<(Index, u64)> {
                     .modified()
                     .ok()
                     .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|d| d < Duration::from_secs(31 * 86400))
+                    .is_some_and(|d| d < Duration::from_secs(30 * 86400))
             {
                 return Err(error("Choose a recent CSLB master CSV under 160 MiB."));
             }
@@ -467,7 +468,11 @@ async fn load(source: Source, client: &Client) -> AppResult<(Index, u64)> {
             if body.len() as u64 > MAX {
                 return Err(error("CSLB file too large."));
             }
-            Ok((parse(source, &body)?, 0))
+            Ok((
+                parse(source, &body)?,
+                0,
+                chrono::DateTime::<Utc>::from(meta.modified()?).to_rfc3339(),
+            ))
         })
         .await
         .map_err(|_| error("CSLB parse interrupted."))?;
@@ -512,12 +517,12 @@ async fn load(source: Source, client: &Client) -> AppResult<(Index, u64)> {
         }
         body.extend_from_slice(&chunk);
     }
-    tokio::task::spawn_blocking(move || Ok((parse(source, &body)?, body.len() as u64)))
+    tokio::task::spawn_blocking(move || Ok((parse(source, &body)?, body.len() as u64, db::now())))
         .await
         .map_err(|_| error("Registry verification interrupted."))?
 }
 
-async fn cached(source: Source, client: &Client) -> AppResult<(Arc<Index>, u64)> {
+async fn cached(source: Source, client: &Client) -> AppResult<(Arc<Index>, u64, String)> {
     let state = match source {
         Source::Ny => &NY,
         Source::Wa => &WA,
@@ -537,16 +542,16 @@ async fn cached(source: Source, client: &Client) -> AppResult<(Arc<Index>, u64)>
             return v
                 .outcome
                 .clone()
-                .map(|index| (index, 0))
+                .map(|(index, checked)| (index, 0, checked))
                 .map_err(AppError::Message);
         }
     }
     let mut bytes = 0;
     let outcome = load(source, client)
         .await
-        .map(|(index, length)| {
+        .map(|(index, length, checked)| {
             bytes = length;
-            Arc::new(index)
+            (Arc::new(index), checked)
         })
         .map_err(|e| e.to_string());
     *cache = Some(Cached {
@@ -554,7 +559,7 @@ async fn cached(source: Source, client: &Client) -> AppResult<(Arc<Index>, u64)>
         outcome: outcome.clone(),
     });
     outcome
-        .map(|index| (index, bytes))
+        .map(|(index, checked)| (index, bytes, checked))
         .map_err(AppError::Message)
 }
 
@@ -648,7 +653,7 @@ fn record(source: Source, e: &Entry, trade: &str) -> DiscoveryResult {
         identity_confidence: Some("high".into()),
         source_url: source.citation().to_owned(),
         reason: format!(
-            "{description} {} ({}), {location}. Public business record from {label}.",
+            "{description} {} ({}), {location}. Trade to check: {trade}. Public business record from {label}.",
             e.id, e.class
         ),
     }
@@ -686,16 +691,65 @@ pub(crate) async fn registry_lookup(
         }
         _ => return Ok(vec![]),
     };
-    let (index, _) = cached(source, client).await?;
-    Ok(find(
-        &index,
-        source,
-        company,
-        city,
-        plumbing,
-        phone,
-        address_key,
-    ))
+    let (index, _, checked) = cached(source, client).await?;
+    let mut results = find(&index, source, company, city, plumbing, phone, address_key);
+    for r in &mut results {
+        stamp_record(r, &checked);
+    }
+    Ok(results)
+}
+
+fn stamp_record(row: &mut DiscoveryResult, checked: &str) {
+    if let Some(v) = &mut row.provenance {
+        v["registryCheckedAt"] = json!(checked);
+    }
+}
+
+// A direct registration must keep the same license, business id, trade,
+// name and city. A transfer or an omission holds the old office for review.
+fn washington_record(
+    index: &Index,
+    listed: &DiscoveryResult,
+    checked: &str,
+) -> Option<DiscoveryResult> {
+    let v = listed.provenance.as_ref()?;
+    let ubi = v["operatorId"].as_str()?;
+    let trade = v["category"].as_str()?;
+    let license = listed.source_external_id.as_deref()?;
+    let city = listed.location.as_deref()?.split_once(',')?.0;
+    let current = index
+        .get(&(key(&listed.company_name), matcher::normalized(city)))
+        .into_iter()
+        .flatten()
+        .find(|e| {
+            e.id == license
+                && e.operator_id.as_deref() == Some(ubi)
+                && ((trade == "plumber" && e.plumber) || (trade == "hvac" && e.hvac))
+                && e.expiration.map_or(true, |d| d >= Utc::now().date_naive())
+        });
+    let mut row = if let Some(e) = current {
+        record(Source::Wa, e, trade)
+    } else {
+        let mut held = listed.clone();
+        held.business_phone = None;
+        held.provenance = Some(
+            json!({"operatorId":ubi,"category":trade,"status":"unconfirmed","phoneIndependent":false}),
+        );
+        held.reason="The latest active register did not confirm this license and office. Checking ownership.".into();
+        held
+    };
+    stamp_record(&mut row, checked);
+    Some(row)
+}
+
+pub(crate) async fn refresh_washington(
+    client: &Client,
+    listed: &DiscoveryResult,
+) -> AppResult<Vec<DiscoveryResult>> {
+    let (index, _, checked) = cached(Source::Wa, client).await?;
+    Ok(washington_record(&index, listed, &checked)
+        .into_iter()
+        .collect())
 }
 
 #[cfg(test)]

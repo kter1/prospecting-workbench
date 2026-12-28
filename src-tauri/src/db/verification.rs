@@ -5,6 +5,9 @@ use crate::qualification;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+const REGISTERED_INTAKE: &str = "Active business and trade matched to an official record.";
+const REGISTERED_REVIEW: &str = "Active registered operator.";
+
 fn field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v[k].as_str()
         .map(str::trim)
@@ -58,7 +61,18 @@ pub(crate) fn observe(
     r: &DiscoveryResult,
     cached: Option<&str>,
 ) -> AppResult<()> {
-    let stamp = cached.map(str::to_owned).unwrap_or_else(now);
+    let v = r.provenance.as_ref().unwrap_or(&Value::Null);
+    let registry_date = field(v, "registryCheckedAt");
+    let stamp = registry_date
+        .or(cached)
+        .map(str::to_owned)
+        .unwrap_or_else(now);
+    if registry_date.is_some()
+        && !chrono::DateTime::parse_from_rfc3339(&stamp)
+            .is_ok_and(|when| when <= Utc::now() && when > Utc::now() - chrono::Duration::days(30))
+    {
+        return Ok(());
+    }
     let source_id = r
         .source_external_id
         .as_deref()
@@ -72,7 +86,10 @@ pub(crate) fn observe(
     {
         return Ok(());
     }
-    if prior.as_ref().map_or(true, |(_, old)| old != &data) {
+    // Store a new source edition once. Reading the same in-memory index
+    // again must never resurrect a withdrawn citation or change its date.
+    let replay = registry_date.is_some() && prior.as_ref().is_some_and(|(date, _)| date == &stamp);
+    if !replay && prior.as_ref().map_or(true, |(_, old)| old != &data) {
         cached_write(
             c,
             "INSERT OR IGNORE INTO business_observations VALUES(?1,?2,?3,?4,?5,?6)",
@@ -86,7 +103,6 @@ pub(crate) fn observe(
             ],
         )?;
     }
-    let v = r.provenance.as_ref().unwrap_or(&Value::Null);
     let group = group(r, id);
     let loc = r.location.as_deref().unwrap_or("");
     let expiry = field(v, "expiration")
@@ -120,10 +136,7 @@ pub(crate) fn observe(
             "This source no longer shows an active business. Check current ownership.",
         )
     } else if authority {
-        (
-            "confirmed",
-            "Active business and trade matched to an official record.",
-        )
+        ("confirmed", REGISTERED_INTAKE)
     } else {
         ("pending", "Checking business, trade and ownership.")
     };
@@ -135,7 +148,16 @@ pub(crate) fn observe(
           revision=operator_decisions.revision+1
         WHERE excluded.state<>'pending' AND (operator_decisions.state<>excluded.state OR operator_decisions.operator_id<>excluded.operator_id)",
         params![run,id,operator,group,status,reason,stamp])?;
-    if bad {
+    let withdrawn = field(v, "status") == Some("unconfirmed");
+    let reason = if withdrawn {
+        let msg = "The active register no longer confirms this office. Checking ownership.";
+        cached_write(c,"UPDATE operator_decisions SET state='pending',reason=?3,revision=revision+1,updated_at=?4
+            WHERE search_run_id=?1 AND account_id=?2 AND state='confirmed'",params![run,id,msg,stamp])?;
+        msg
+    } else {
+        reason
+    };
+    if bad || withdrawn {
         cached_write(
             c,
             "UPDATE operator_decisions SET primary_contact_id=NULL,usable_json='{}'
@@ -155,7 +177,7 @@ pub(crate) fn observe(
             WHERE search_run_id=?1 AND state='qualified' AND account_id IN
             (SELECT account_id FROM operator_decisions WHERE search_run_id=?1 AND group_key=?2 AND state='provisional')",params![run,group])?;
     }
-    if cached.is_some() || v.is_null() {
+    if cached.is_some() || v.is_null() || replay {
         return Ok(());
     }
     // Metadata is supplied by our source adapters, never by the offer,
@@ -175,7 +197,7 @@ pub(crate) fn observe(
         retire_source(c, id, &r.source_url, Some("verified_phone_record"))?;
     }
     retire_source(c, id, &r.source_url, Some("verified_fit_record"))?;
-    if bad || loc.is_empty() || normalize_public_url(&r.source_url).is_none() {
+    if bad || withdrawn || loc.is_empty() || normalize_public_url(&r.source_url).is_none() {
         return Ok(());
     }
     let scope = key(&format!("office:{id}"));
@@ -192,8 +214,8 @@ pub(crate) fn observe(
         flags.push(format!("record={source_id}"));
         let eid = upsert_evidence(c, id, &r.source_url, kind, &r.source, excerpt, "high")?;
         c.execute(
-            "UPDATE evidence SET quality_flags=?1 WHERE account_id=?2 AND id=?3",
-            params![serde_json::to_string(&flags)?, id, eid],
+            "UPDATE evidence SET quality_flags=?1,retrieved_at=?4,first_seen_at=min(COALESCE(first_seen_at,?4),?4) WHERE account_id=?2 AND id=?3",
+            params![serde_json::to_string(&flags)?, id, eid,stamp],
         )?;
         Ok(eid)
     };
@@ -238,6 +260,28 @@ pub(crate) fn observe(
             }
         }
     }
+    Ok(())
+}
+
+/// Intake can confirm thousands of operators before the first crawl. Keep
+/// those counts current even if a site-less operator never qualifies. The
+/// watch workflow re-evaluates qualified rows with the full route policy.
+pub(crate) fn expire_registrations(c: &Connection) -> AppResult<()> {
+    c.execute("UPDATE operator_decisions AS d
+        SET state='pending',reason='Registration needs another check.',revision=revision+1,
+          primary_contact_id=NULL, usable_json='{}',updated_at=?1
+        WHERE d.state='confirmed' AND d.reason IN (?2,?3)
+          AND NOT EXISTS (SELECT 1 FROM search_run_accounts AS a
+            WHERE a.search_run_id=d.search_run_id AND a.account_id=d.account_id AND a.state='qualified')
+          AND NOT EXISTS (SELECT 1 FROM evidence AS e
+            WHERE e.account_id=d.account_id AND e.source_kind='verified_identity_record'
+              AND e.retired_at IS NULL AND e.freshness='fresh'
+              AND julianday(e.retrieved_at) BETWEEN julianday(?1)-30 AND julianday(?1)
+              AND EXISTS (SELECT 1 FROM json_each(e.quality_flags) WHERE value='registered='||d.operator_id)
+              AND NOT EXISTS (SELECT 1 FROM json_each(e.quality_flags)
+                WHERE (value LIKE 'expires=%' AND coalesce(julianday(substr(value,9)),0)<=julianday(?1))
+                   OR value IN ('stale','contradictory','retired','retracted','conflict','expired')))",
+        params![now(),REGISTERED_INTAKE,REGISTERED_REVIEW])?;
     Ok(())
 }
 
@@ -331,7 +375,7 @@ pub(crate) fn assess(
         } else if mismatched {
             ("excluded", "The company is outside the approved search.")
         } else if registered {
-            ("confirmed", "Active registered operator.")
+            ("confirmed", REGISTERED_REVIEW)
         } else if confirmed_phone && in_scope {
             (
                 "confirmed",
@@ -393,8 +437,9 @@ pub(crate) async fn lookup(state: &crate::AppState, run: &str, account: &Account
     };
     let id = &account.id;
     let observation = |c: &Connection| -> AppResult<Option<String>> {
-        Ok(c.query_row("SELECT details_json FROM business_observations WHERE account_id=?1 AND source IN ('Overture Places','OpenStreetMap') ORDER BY observed_at DESC LIMIT 1",
-        [id],|r|r.get(0)).optional()?)
+        Ok(c.query_row("SELECT details_json FROM business_observations WHERE account_id=?1 AND source IN ('Overture Places','OpenStreetMap',?2)
+        ORDER BY source=?2, observed_at DESC LIMIT 1",
+        params![id,crate::overture::WA_LABEL],|r|r.get(0)).optional()?)
     };
     let version = |c: &Connection| -> AppResult<_> {
         Ok(c.query_row(
@@ -427,15 +472,19 @@ pub(crate) async fn lookup(state: &crate::AppState, run: &str, account: &Account
     let listed: DiscoveryResult = serde_json::from_str(&raw)?;
     let v = listed.provenance.as_ref().unwrap_or(&Value::Null);
     let trade = field(v, "category").unwrap_or(&listed.reason);
-    let registry = crate::overture::registry_lookup(
-        &state.client,
-        &account.name,
-        location,
-        trade,
-        listed.business_phone.as_deref(),
-        field(v, "addressKey"),
-    )
-    .await;
+    let registry = if listed.source == crate::overture::WA_LABEL {
+        crate::overture::refresh_washington(&state.client, &listed).await
+    } else {
+        crate::overture::registry_lookup(
+            &state.client,
+            &account.name,
+            location,
+            trade,
+            listed.business_phone.as_deref(),
+            field(v, "addressKey"),
+        )
+        .await
+    };
     let mut records = crate::public_claims::lookup(&state.client, account, &listed).await;
     let source_error = match registry {
         Ok(rows) => {
@@ -607,6 +656,56 @@ mod tests {
             check(&c, ok);
         }
     }
+    #[test]
+    fn replaying_an_index_cannot_renew_or_restore_an_old_registration() {
+        let mut c = open(&std::path::PathBuf::from(":memory:")).unwrap();
+        let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
+        let mut row = office(1);
+        let stamp = (Utc::now() - chrono::Duration::hours(5)).to_rfc3339();
+        row.source = crate::overture::WA_LABEL.into();
+        row.provenance = Some(json!({"operatorId":"label","registryCheckedAt":stamp,
+           "active":true,"authoritative":true,"verifiedTrade":true}));
+        let id = import_discovery_result(&mut c, &run, &row).unwrap();
+        let identity = || {
+            c.query_row("SELECT retrieved_at FROM evidence WHERE account_id=?1 AND source_kind='verified_identity_record' AND retired_at IS NULL",[&id], |r|r.get::<_,String>(0)).optional().unwrap()
+        };
+        assert_eq!(identity().as_ref(), Some(&stamp));
+        observe(&c, &run, &id, &row, None).unwrap();
+        assert_eq!(identity().as_ref(), Some(&stamp));
+        expire_registrations(&c).unwrap();
+        assert_eq!(page(&c, &run, "").accounts.len(), 1);
+        let states = || {
+            c.query_row(
+                "SELECT state FROM operator_decisions WHERE search_run_id=?1 AND account_id=?2",
+                params![run, id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(states(), "confirmed");
+        c.execute("UPDATE evidence SET quality_flags=json_insert(quality_flags,'$[#]','expires=2001-01-01T00:00:00Z') WHERE source_kind='verified_identity_record' AND account_id=?1",[&id]).unwrap();
+        expire_registrations(&c).unwrap();
+        assert_eq!(states(), "pending");
+        row.provenance.as_mut().unwrap()["registryCheckedAt"] = json!(now());
+        observe(&c, &run, &id, &row, None).unwrap();
+        assert_eq!(states(), "confirmed");
+        let mut missing = row.clone();
+        missing.provenance =
+            Some(json!({"operatorId":"label","status":"unconfirmed","registryCheckedAt":now()}));
+        observe(&c, &run, &id, &missing, None).unwrap();
+        observe(&c, &run, &id, &row, None).unwrap();
+        assert_eq!(identity(), None);
+        assert_eq!(
+            c.query_row(
+                "SELECT state FROM operator_decisions WHERE search_run_id=?1 AND account_id=?2",
+                params![run, id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "pending"
+        );
+    }
+
     #[test]
     fn switching_to_paged_results_preserves_group_counts_and_filtering() {
         let mut c = open(Path::new(":memory:")).unwrap();
