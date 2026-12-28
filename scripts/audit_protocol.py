@@ -37,7 +37,7 @@ import sqlite3
 import tempfile
 
 from audit_holdout import load, score_panel
-from audit_review import public_url, require
+from audit_review import TRADES_QUERY, public_url, require
 from audit_snapshot import describe, digest
 
 BLIND = ("metrics.json", "discovery.csv", "confirmed.csv", "pool.csv")
@@ -218,6 +218,10 @@ def control_snapshot(folder, row, locked):
         return False
     manifest = read(path.parent / "manifest.json")
     settings = manifest["settings"]
+    # With no custom query native-live.js selects the built-in trades example.
+    query = settings["query"]
+    if row["cohort"] == "trades" and query == "":
+        query = TRADES_QUERY
     if (manifest["phases"] != ["snapshot"] or manifest["binarySha256"] != row["binarySha256"]
             or (row["cohort"] == "unseen" and any(
                 settings[k] != locked[k] for k in ("query", "geography")))):
@@ -235,7 +239,7 @@ def control_snapshot(folder, row, locked):
         return False
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
-        return db.execute("SELECT query FROM search_runs").fetchone()[0] == settings["query"]
+        return bool(query) and db.execute("SELECT query FROM search_runs").fetchone()[0] == query
 
 
 def cross_checks(rows, build):

@@ -19,7 +19,7 @@ import unicodedata
 import tempfile
 
 from audit_snapshot import digest, groups, has_decisions, read_run
-from audit_review import REVIEW, ROUTE, COLLISION, identity, require, sheets, validate_reviews
+from audit_review import REVIEW, ROUTE, COLLISION, TRADES_QUERY, identity, require, sheets, validate_reviews
 from audit_protocol import attest, driver, inventory, proof_hashes, read
 from datetime import datetime, timezone
 
@@ -361,7 +361,7 @@ def collect(db, output, milestone):
         "targets": {"confirmed": 2000, "fit": 50, "accuracyDraw": 100, "requiredVerified": 95,
                     "primaryPercent": 95, "allUsablePercent": 95, "minimumObservations": 50}
     }
-    if record["query"] == "I sell an AI receptionist to small businesses like plumbing and HVAC companies":
+    if record["query"] == TRADES_QUERY:
         report["tradeNameDiagnostic"] = name_screen(original, conflicts)
     return report
 

@@ -6,6 +6,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
+TRADES_QUERY = "I sell an AI receptionist to small businesses like plumbing and HVAC companies"
 NOTES = ["independent_source", "review_date", "reviewer", "disputed", "second_reviewer", "verdict", "reason"]
 IDENTITY = ["verified_identity", "verified_trade", "verified_us_location", "active", "unique_operator"]
 REVIEW = IDENTITY + ["observed_size_or_unknown", "true_operator"] + NOTES
@@ -331,8 +332,7 @@ def validate_reviews(reference, output, report):
                       if row["company_id"] in report["topTenIds"])
     gates = {
         "protocol": (report["threshold"] == 70 and report["limit"] == 10 and report["band"] == 4
-                     and report["geography"] == "United States" and report["query"] ==
-                     "I sell an AI receptionist to small businesses like plumbing and HVAC companies"),
+                     and report["geography"] == "United States" and report["query"] == TRADES_QUERY),
         "releaseSnapshot": report["milestone"] == "release" and report["sameTotals"] is True
                            and report["sameOrder"] is True
                            and (report["status"] == "complete" or

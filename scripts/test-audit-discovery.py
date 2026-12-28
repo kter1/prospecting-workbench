@@ -87,6 +87,19 @@ def read_csv(path):
         return list(csv.DictReader(file))
 
 
+def control_result(path, cohort, manifest):
+    event = dict(run="run", event="snapshot", result="pass", status="complete")
+    stamp = NOW.isoformat()
+    original = describe(path, event, stamp)[0]
+    event.update(original["counts"], shortlistIds=original["shortlist"])
+    meta = describe(path, event, stamp)[0]
+    path.with_suffix(".json").write_text(json.dumps(meta))
+    row = dict(cohort=cohort, snapshot=path.name, snapshotSha256=meta["snapshotSha256"],
+               binarySha256=manifest["binarySha256"], eligible=meta["counts"]["qualified"],
+               shortlist=len(meta["shortlist"]))
+    return row, meta
+
+
 class AuditTests(unittest.TestCase):
     def test_source_overlap_requires_unchanged_payload_and_keeps_shared_memberships(self):
         from audit_snapshot import digest
@@ -389,15 +402,7 @@ class AuditTests(unittest.TestCase):
             locked = dict(query="test", geography="City")
             manifest = dict(binarySha256="a"*64, phases=["snapshot"], settings=locked)
             (root / "manifest.json").write_text(json.dumps(manifest))
-            event = dict(run="run", event="snapshot", result="pass", status="complete")
-            stamp = NOW.isoformat()
-            original = describe(path, event, stamp)[0]
-            event.update(original["counts"], shortlistIds=original["shortlist"])
-            meta = describe(path, event, stamp)[0]
-            path.with_suffix(".json").write_text(json.dumps(meta))
-            row = dict(cohort="unseen", snapshot=path.name, snapshotSha256=meta["snapshotSha256"],
-                       binarySha256="a"*64, eligible=meta["counts"]["qualified"],
-                       shortlist=len(meta["shortlist"]))
+            row, meta = control_result(path, "unseen", manifest)
             self.assertTrue(control_snapshot(root, row, locked))
             self.assertFalse(control_snapshot(root, row, dict(locked, query="other")))
             self.assertFalse(control_snapshot(root, row, dict(locked, geography="another state")))
@@ -406,6 +411,24 @@ class AuditTests(unittest.TestCase):
             meta["ui"]["shortlistIds"].reverse()
             path.with_suffix(".json").write_text(json.dumps(meta))
             self.assertFalse(control_snapshot(root, row, locked))
+
+    def test_default_trades_button_requires_the_actual_example(self):
+        from audit_protocol import control_snapshot
+        from audit_review import TRADES_QUERY
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "snapshot.sqlite3"
+            prepare(path, 62)
+            manifest = dict(binarySha256="b"*64, phases=["snapshot"],
+                            settings=dict(query="", geography="Durango, CO"))
+            (root / "manifest.json").write_text(json.dumps(manifest))
+            for query in ("other", TRADES_QUERY):
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("UPDATE search_runs SET status='complete',query=?", (query,))
+                    db.execute("UPDATE search_briefs SET json=json_set(json,'$.geography','Durango, CO')")
+                    db.commit()
+                row, _ = control_result(path, "trades", manifest)
+                self.assertEqual(control_snapshot(root, row, {}), query == TRADES_QUERY)
 
     def test_extension_and_contact_review_required_for_credit(self):
         item = dict(value="3035550110 ext. 21", location="Denver", purpose="company_main",
