@@ -19,9 +19,12 @@ import unicodedata
 import tempfile
 
 from audit_snapshot import digest, groups, has_decisions, read_run
-from audit_review import REVIEW, ROUTE, COLLISION, validate_reviews
+from audit_review import REVIEW, ROUTE, COLLISION, identity, require, sheets, validate_reviews
+from audit_protocol import attest, driver, inventory, proof_hashes, read
+from datetime import datetime, timezone
 
 SEED = 56823
+CONFIRMED_SEED = 56824
 TARGET = 100
 FIT = 60
 
@@ -30,8 +33,8 @@ def normalized(value):
     return "".join(c for c in unicodedata.normalize("NFKD", value or "").lower() if c.isalnum())
 
 
-def rank(run, group, key):
-    return hashlib.sha256(f"{SEED}:{run}:{group}:{key}".encode()).digest()
+def rank(run, group, key, seed=SEED):
+    return hashlib.sha256(f"{seed}:{run}:{group}:{key}".encode()).digest()
 
 
 def stratum(row):
@@ -44,7 +47,7 @@ def stratum(row):
             (pieces and pieces[-1]) or "unknown", row["discovery_source"])
 
 
-def draw(rows, run):
+def draw(rows, run, seed=SEED):
     """Proportional systematic sampling, preserving small no-site strata.
 
     Allocate between site and no-site populations first. Within each, order
@@ -62,11 +65,22 @@ def draw(rows, run):
     for site, n in [(False, no_site), (True, total - no_site)]:
         if not n:
             continue
-        group = sorted(by_site[site], key=lambda r: (stratum(r), rank(run, "within", r["id"])))
-        offset = int.from_bytes(rank(run, "offset", int(site)), "big") % len(group)
+        group = sorted(by_site[site], key=lambda r: (stratum(r), rank(run, "within", r["id"], seed)))
+        offset = int.from_bytes(rank(run, "offset", int(site), seed), "big") % len(group)
         for i in range(n):
             sample.append(group[(offset + i * len(group)) // n])
-    return sorted(sample, key=lambda r: rank(run, "review", r["id"]))
+    return sorted(sample, key=lambda r: rank(run, "review", r["id"], seed))
+
+
+def operator_draw(original, run):
+    """One seeded location per distinct operator, independent of rank and contactability."""
+    operators = defaultdict(list)
+    for row in original:
+        if row["operator_state"] == "confirmed" and row["operator_id"]:
+            operators[row["operator_id"]].append(row)
+    choices = [min(rows, key=lambda r: rank(run, "office", r["id"], CONFIRMED_SEED))
+               for rows in operators.values()]
+    return draw(choices, run, CONFIRMED_SEED)
 
 
 def index_duplicates(db, cohort):
@@ -149,7 +163,7 @@ def review(db, row, conflicts, companies):
     observations = []
     if has_decisions(db):
         observations = [dict(o) for o in db.execute("""
-            SELECT o.value,o.evidence_id,c.id contact_id FROM contact_observations o
+            SELECT o.value,o.evidence_id,c.id contact_id,c.kind FROM contact_observations o
               JOIN evidence e ON e.id=o.evidence_id AND e.account_id=o.account_id
               LEFT JOIN contacts c ON c.account_id=o.account_id AND c.value=o.value
             WHERE o.account_id=? AND e.retired_at IS NULL ORDER BY o.value,o.evidence_id""", (account,))]
@@ -214,6 +228,28 @@ def distribution(rows):
             for (site, trade, area, source), count in sorted(table.items())]
 
 
+def source_counts(original, eligible, confirmed):
+    """Concentration of acquisition channels, distinct from a same-input ablation."""
+    counts = defaultdict(Counter)
+    sources = Counter(row["discovery_source"] for row in original)
+    for row in original:
+        counts[row["discovery_source"]]["discoveries"] += 1
+    for row in eligible:
+        counts[row["discovery_source"]]["eligible"] += 1
+    operators = defaultdict(set)
+    for row in original:
+        if row["id"] in confirmed:
+            operators[row["discovery_source"]].add(confirmed[row["id"]])
+    for source in sources:
+        counts[source]["confirmed"] = len(operators[source])
+    dominant = max(sources, key=lambda s: (len(operators[s]), sources[s], s), default=None)
+    return {"byAcquisitionSource": dict(counts), "largestByConfirmed": dominant,
+            "withoutLargest": {
+                "discovered": sum(n for source, n in sources.items() if source != dominant),
+                "confirmed": len(set().union(*(v for k, v in operators.items() if k != dominant))),
+                "eligible": sum(r["discovery_source"] != dominant for r in eligible)}}
+
+
 def audit(snapshot, output):
     if not snapshot.is_file() or Path(str(snapshot)+"-wal").exists():
         raise SystemExit("Use a closed SQLite backup from the isolated native-live driver.")
@@ -246,6 +282,7 @@ def collect(db, output, milestone):
     original, eligible, counts = groups(db, cohort)
     companies = {r["id"]: r for r in cohort}
     sample = draw(original, run)
+    operator_sample = operator_draw(original, run)
     lead = [r for r in eligible if r["result_tier"] == "strong"]
     if len(lead) > min(10, record["result_limit"]):
         raise SystemExit("Shortlist exceeds its approved capacity.")
@@ -256,26 +293,33 @@ def collect(db, output, milestone):
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     rows = {}
     with (output / "citations.jsonl").open("x", encoding="utf-8") as out:
-        for item in sample + qualified:
+        for item in sample + operator_sample + qualified:
             if item["id"] not in rows:
                 rows[item["id"]] = review(db, item, conflicts, companies)
                 print(json.dumps(rows[item["id"]][2], ensure_ascii=False), file=out)
     identity = ["company_id", "company", "trade_to_check", "location", "website", "source",
                 "discovery_record", "source_links", "possible_duplicates"]
-    # Only distribute discovery.csv and pool.csv to the initial reviewer. Size
+    # Only distribute the blind sheets and pool.csv to the initial reviewer. Size
     # cues, app verdicts, grouping, usable contacts and fit citations stay hidden.
     write_csv(output/"pool.csv", ["id", "name", "domain", "location"],
               [{k: r[k] for k in ("id", "name", "domain", "location")}
                for r in sorted(cohort, key=lambda r: r["id"])])
     write_csv(output/"discovery.csv", identity + ["published_routes"] + REVIEW,
               [{k: rows[r["id"]][0][k] for k in identity} for r in sample])
+    write_csv(output/"confirmed.csv", identity + REVIEW,
+              [{k: rows[r["id"]][0][k] for k in identity} for r in operator_sample])
     write_csv(output/"qualification.csv", identity + ["size_to_check", "size_evidence",
               "operator_id", "primary_contact_id", "contact_and_source", "first_signal",
               "second_signal", "other_signals", "fact_one", "fact_two"] + REVIEW,
               [{**rows[r["id"]][0], **rows[r["id"]][1]} for r in qualified])
-    write_csv(output/"routes.csv", ["company_id", "operator_id", "route_id", "role", "kind",
-              "value", "location", "evidence_ids", "citations"] + ROUTE,
+    route_fields = ["company_id", "operator_id", "route_id", "role", "kind",
+                    "value", "location", "evidence_ids", "citations"] + ROUTE
+    write_csv(output/"routes.csv", route_fields,
               [route for r in qualified for route in rows[r["id"]][2]["routes"]])
+    scored = {r["id"] for r in qualified}
+    write_csv(output/"recovery.csv", route_fields,
+              [route for r in sample if r["id"] not in scored
+               for route in rows[r["id"]][2]["routes"] if route["route_id"]])
     confirmed = {r["id"]: r["operator_id"] for r in original if r["operator_state"] == "confirmed"
                  and r["operator_id"]}
     collisions = []
@@ -287,15 +331,18 @@ def collect(db, output, milestone):
     report = {
         "review": "Pending independent human review. Counts alone cannot establish an audit result.",
         "instructions": [
-            "Distribute only discovery.csv and pool.csv for blind review. Keep every row in order.",
-            "Enter yes, no or unknown for checks. Use a number or unknown for headcount. Record a stable true_operator key.",
+            "Distribute discovery.csv and confirmed.csv separately with neutral names and pool.csv for blind review. Keep every row in order.",
+            "Enter yes, no or unknown for checks. Use headcount, range (11-50), lower bound (51+) or unknown. Record a stable true_operator key.",
             "Enter supported, fail or unresolved, an ISO date, reviewer, URL and reason. Use another reviewer for disputes.",
-            "published_routes: JSON list of {value,location,purpose,source} for each eligible route. Use [] or blocked if none or inaccessible.",
-            "Then review qualification.csv, routes.csv and collisions.csv. Copy two distinct shown fact labels into fact_one and fact_two.",
+            "published_routes: JSON list of {value,location,purpose,source} for each eligible route. Keep phone extensions. Match office and contact kind exactly. Use [] or blocked if none or inaccessible.",
+            "Lock blind sheets with --lock-inventory before revealing qualification.csv, routes.csv, recovery.csv and collisions.csv. Copy two distinct shown fact labels into fact_one and fact_two.",
             "On routes use yes/no/unknown for all checks. Missing primaries and unsupported alternates fail.",
             "For cross-operator collisions enter same, distinct or unresolved. Never call, email or submit forms."
         ],
         "seed": SEED, "run": run, "query": record["query"], "geography": plan.get("geography"),
+        "confirmedSeed": CONFIRMED_SEED, "confirmedIds": [r["id"] for r in operator_sample],
+        "confirmedByStratum": distribution(operator_sample),
+        "sourceConcentration": source_counts(original, eligible, confirmed) if has_decisions(db) else None,
         "threshold": plan.get("qualificationThreshold", 70), "band": plan.get("qualityBand", 4),
         "limit": record["result_limit"], "status": record["status"],
         "discovered": len(original), "withWebsite": sum(bool(r["website_url"]) for r in original),
@@ -319,7 +366,7 @@ def collect(db, output, milestone):
     return report
 
 
-def validate(snapshot, output):
+def validate(snapshot, output, release=None, lock=False):
     # Reconstruct every immutable field from the database. Never trust the
     # mutable answer sheets or an order copied from somebody else's run.
     with tempfile.TemporaryDirectory() as folder:
@@ -327,23 +374,52 @@ def validate(snapshot, output):
         expected = audit(snapshot, reference)
         if json.loads((output/"metrics.json").read_text()) != expected:
             raise ValueError("Snapshot hash, protocol or frozen IDs changed")
-        return validate_reviews(reference, output, expected)
+        if lock:
+            now = datetime.now(timezone.utc)
+            for filename in ("discovery.csv", "confirmed.csv"):
+                for row in sheets(reference, output, filename, REVIEW + ["published_routes"]):
+                    identity(row, now)
+                    if filename == "discovery.csv":
+                        require(row["published_routes"] == "blocked" or
+                                isinstance(json.loads(row["published_routes"]), list), "Inventory required")
+            return {"inventoryLocked": inventory(output, write=True)}
+        result = validate_reviews(reference, output, expected)
+        result["gates"].update(driver(snapshot, expected))
+        result["gates"]["blindInventory"] = inventory(output)
+        if release:
+            attest(snapshot, output, result, release, validate)
+        result["auditPassed"] = all(result["gates"].values())
+        return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("--out", type=Path, help="Private directory alongside the frozen database.")
-    parser.add_argument("--validate", action="store_true", help="Validate completed independent sheets.")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--validate", action="store_true", help="Validate completed independent sheets.")
+    actions.add_argument("--lock-inventory", action="store_true", help="Seal both blind sheets before unblinding.")
+    actions.add_argument("--proof-hashes", type=Path, help="Print digests of both reviews and private release exhibits.")
+    parser.add_argument("--release", type=Path, help="With --validate, check the proof directory described by audit_protocol.py.")
     args = parser.parse_args()
     os.umask(0o077)
     folder = args.out or args.snapshot.with_suffix(".audit")
-    if args.validate:
+    if args.release and not args.validate:
+        parser.error("--release requires --validate")
+    if args.validate or args.lock_inventory or args.proof_hashes:
         try:
-            print(json.dumps(validate(args.snapshot, folder), indent=2))
-        except ValueError as exc:
+            if args.proof_hashes:
+                proof = read(args.proof_hashes / "proof.json")
+                repeat_output = (args.proof_hashes / proof["repeat"]).with_suffix(".audit")
+                result = proof_hashes(folder, repeat_output, args.proof_hashes)
+            else:
+                result = validate(args.snapshot, folder, args.release, args.lock_inventory)
+            print(json.dumps(result, indent=2))
+            if args.release and not result["auditPassed"]:
+                raise SystemExit(1)
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
             raise SystemExit(str(exc))
     else:
         metrics = audit(args.snapshot, folder)
         print(f'Original {metrics["discovered"]}, confirmed {metrics["confirmed"]}, eligible {metrics["qualified"]}, related {metrics["related"]}.')
-        print(f'Independent review pending for {metrics["sampleSize"]} discoveries and {len(metrics["qualificationIds"])} qualified companies in {folder}.')
+        print(f'Independent review pending for {metrics["sampleSize"]} discoveries, {len(metrics["confirmedIds"])} confirmed and {len(metrics["qualificationIds"])} qualified companies in {folder}.')

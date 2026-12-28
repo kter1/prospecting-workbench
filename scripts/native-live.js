@@ -64,7 +64,11 @@
       root.dataset.confirmed ?? one('[data-stage="confirmed"]')?.dataset.count ?? -1
     );
     check(
-      Number.isInteger(candidates) && Number.isInteger(confirmed) && confirmed <= candidates,
+      Number.isInteger(candidates) &&
+        candidates === values.discovered &&
+        Number.isInteger(confirmed) &&
+        confirmed >= 0 &&
+        confirmed <= candidates,
       "Invalid candidate or confirmed operator count"
     );
     const shortlist = one('.discovery-list[aria-label="Shortlist"][aria-busy="false"]');
@@ -73,7 +77,7 @@
         ? Array.from(shortlist.querySelectorAll(".discovery-row"), (row) => row.dataset.id)
         : null,
       candidates,
-      confirmed: confirmed < 0 ? null : confirmed,
+      confirmed,
       run: root.dataset.runId,
       status: root.dataset.runStatus,
       importing: root.dataset.importing === "true",
@@ -163,6 +167,18 @@
       candidates = Math.max(candidates, observed.candidates);
       const s = observed.status === "complete" ? await settled(first.run, candidates) : observed;
       check(s.run === first.run && s.shortlist <= 10, "Search identity or shortlist limit changed");
+      if (s.status === "complete" && s.shortlistIds === null) {
+        one('[data-stage="shortlist"]').click();
+        await wait("loading completed shortlist", () => ready() && stats().shortlistIds !== null);
+        continue;
+      }
+      if (s.status === "complete" || (s.candidates >= 2000 && s.qualified >= 50))
+        check(
+          s.shortlistIds?.length === s.shortlist &&
+            s.shortlistIds.every(Boolean) &&
+            new Set(s.shortlistIds).size === s.shortlist,
+          "Missing or duplicate shortlist IDs at a scored milestone"
+        );
       if (phase !== "snapshot" && !early && s.candidates >= 2000 && s.qualified >= 50) {
         await report("early", {
           ...s,

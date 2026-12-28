@@ -65,8 +65,12 @@ prior_ids = set()
 prior_proof = set()
 prior_jobs = set()
 milestones = set()
+panel = pathlib.Path(__file__).resolve().parent.parent / "artifacts/markets/panel/manifest.json"
 with (root / (prefix + "manifest.json")).open("x") as manifest:
     json.dump({"created": datetime.now(timezone.utc).isoformat(), "seed": 56823,
+               "confirmedSeed": 56824, "protocol": 2,
+               "panelSha256": digest(panel) if panel.is_file() else None,
+               "browserDriverSha256": digest(pathlib.Path(__file__).with_suffix(".js")),
                "binarySha256": digest(binary), "phases": phases,
                "settings": vars(options), "early": [2000, 50], "release": [2000, 60],
                "driverSha256": digest(pathlib.Path(__file__))}, manifest, default=str, indent=2)
@@ -111,9 +115,9 @@ def capture(label, event):
     prior_jobs.update(jobs)
     milestones.add(label)
     print(f"NATIVE {label} verified {len(ids)} memberships in {output}, UI totals match={meta['sameTotals']}")
-    if label == "snapshot" and (not meta["sameTotals"] or meta.get("sameOrder") is False):
+    if label == "snapshot" and (not meta["sameTotals"] or meta["sameOrder"] is not True):
         raise SystemExit(f"Completed results differed from the saved database. See {output}")
-    if label in ("early", "checkpoint") and (not meta["sameTotals"] or meta.get("sameOrder") is False):
+    if label in ("early", "checkpoint") and (not meta["sameTotals"] or meta["sameOrder"] is not True):
         print("NATIVE competing update, retaining unverified snapshot for diagnosis only.")
 
 
@@ -204,6 +208,7 @@ with (root / (prefix + "events.jsonl")).open("x", encoding="utf-8") as log:
                     if run_id and run_id != event["run"]:
                         raise SystemExit("Search was replaced during relaunch.")
                     run_id = event["run"]
+                event["result"] = status
                 event["activeSeconds"] = active + time.monotonic() - began if started else None
                 event["elapsedSeconds"] = (event["at"] - started) / 1000 if started else None
                 if event["event"] in {"early", "checkpoint"}:

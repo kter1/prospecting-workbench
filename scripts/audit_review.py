@@ -60,12 +60,23 @@ def decision(row, now, collision=False):
 def identity(row, now):
     supported = decision(row, now)
     require(all(row[k] in ("yes", "no", "unknown") for k in IDENTITY), "Missing identity check")
-    size = row["observed_size_or_unknown"]
-    require(size == "unknown" or size.isdecimal(), "Use a numeric headcount or unknown")
+    lower, upper = size_bounds(row["observed_size_or_unknown"])
     if supported:
         require(row["true_operator"].strip() and all(row[k] == "yes" for k in IDENTITY)
-                and (size == "unknown" or int(size) <= 50), "Unsupported identity or oversized employer")
+                and (lower is None or (upper is not None and upper <= 50)),
+                "Unsupported identity, uncertain size range or oversized employer")
     return supported
+
+
+def size_bounds(value):
+    if value == "unknown":
+        return None, None
+    match = re.fullmatch(r"(\d+)(?:[-–](\d+)|(\+))?", value)
+    require(match, "Use a numeric headcount, range, lower bound or unknown")
+    lower = int(match[1])
+    upper = None if match[3] else int(match[2] or match[1])
+    require(upper is None or upper >= lower, "Invalid size range")
+    return lower, upper
 
 
 def fresh(e, when):
@@ -105,32 +116,59 @@ def route_result(row, record, when, now):
     ids = json.loads(row["evidence_ids"])
     require(row["route_id"] and row["value"] and ids and all(row[k] == "yes" for k in checks),
             "Unverified primary or alternate")
-    origins, offices = set(), set()
+    origins, offices, publications = set(), set(), set()
     for key in ids:
         item = record["evidence"].get(key)
         fresh(item, when)
         if not record["identity"]["website"]:
-            flags = dict(flag.split("=", 1) for flag in json.loads(item["quality_flags"]) if "=" in flag)
+            pairs = [flag.split("=", 1) for flag in json.loads(item["quality_flags"]) if "=" in flag]
+            flags = dict(pairs)
+            require(len(flags) == len(pairs), "Conflicting site-less citation flags")
             require(item["source_kind"] == "verified_phone_record" and flags.get("origin")
                     and flags.get("operator") == row["company_id"] and flags.get("location")
                     and route_key(flags.get("phone", "")) == route_key(row["value"]),
                     "Wrong operator, office or phone in site-less citation")
-            origins.add(flags["origin"].casefold())
+            origin = flags.get("upstream", flags["origin"]).strip().casefold()
+            require(origin not in ("", "unknown", "none", "unverified"), "Untraceable upstream origin")
+            origins.add((urlsplit(origin).hostname or origin).removeprefix("www.").rstrip("/"))
+            publications.add(urlsplit(item["source_url"]).hostname.casefold().removeprefix("www."))
             offices.add(flags["location"])
     if not record["identity"]["website"]:
-        require(len(origins) >= 2 and len(offices) == 1, "Two independent phone sources required")
+        require(len(origins) >= 2 and len(publications) >= 2 and len(offices) == 1,
+                "Two independent phone sources required")
     return True
 
 
-def route_key(raw):
-    if "@" in raw:
-        return ("email", raw.strip())
-    digits = re.sub(r"\D", "", raw)
-    require(len(digits) >= 10, "Invalid phone in blind route inventory")
-    return ("phone", digits[1:] if len(digits) >= 11 and digits[0] == "1" else digits)
+def route_key(raw, extension=""):
+    value = raw.strip()
+    if value.startswith("'+"):  # Formula escaping in exported CSV cells.
+        value = value[1:]
+    if "@" in value:
+        require(not extension and re.fullmatch(r"[^\s@]+@[^\s@]+", value), "Invalid email")
+        return ("email", value)
+    match = re.fullmatch(r"(\+?[0-9().\s-]+?)(?:\s*(?:;ext=|ext(?:ension)?\.?|x|#)\s*([0-9]+))?",
+                         value, re.I)
+    require(match, "Invalid phone in blind route inventory")
+    digits = re.sub(r"\D", "", match[1])
+    require(not value.startswith("+") or (len(digits) == 11 and digits.startswith("1")),
+            "Unexpected country code in US phone")
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    require(len(digits) == 10, "Invalid US phone in blind route inventory")
+    require(isinstance(extension, str) and re.fullmatch(r"[0-9]*", extension)
+            and (not match[2] or not extension or extension == match[2]),
+            "Missing or conflicting extension")
+    return ("phone", digits, match[2] or extension)
 
 
-def recovery(rows, records):
+def scoped_key(operator, office, purpose, value, extension=""):
+    require(all(isinstance(part, str) and part.strip() for part in (operator, office, purpose, value)),
+            "Missing operator, location, purpose or value")
+    return (operator.strip().casefold(), office.strip().casefold(),
+            purpose.strip().casefold(), route_key(value, extension))
+
+
+def recovery(rows, records, reviewed=frozenset()):
     # Each reviewer lists eligible public routes before seeing the app's choices.
     counts = defaultdict(Counter)
     all_keys = set()
@@ -145,25 +183,41 @@ def recovery(rows, records):
             continue
         inventory = json.loads(row["published_routes"])
         require(isinstance(inventory, list), "Blind public route list required")
-        extracted = {route_key(c["value"]) for c in record["contacts"] + record["observations"]}
-        usable = {route_key(c["value"]) for c in record["routes"] if c["value"] and c["citations"]}
+        account = row["company_id"]
+        operator = row["true_operator"].strip().casefold()
+        extracted, usable = set(), set()
+        if (operator and row["verdict"] == "supported"
+                and account == record["identity"]["company_id"]):
+            for item in record["contacts"] + record["observations"] + record["routes"]:
+                if item.get("company_id", account) != account:
+                    continue
+                try:
+                    route = scoped_key(item.get("operator", operator),
+                                       item.get("location", record["identity"]["location"]),
+                                       item.get("purpose") or item.get("kind"), item.get("value"),
+                                       item.get("extension", ""))
+                except ValueError:
+                    continue  # A malformed observation is not a recovered channel.
+                extracted.add(route)
+                if item.get("citations") and (account, item.get("route_id")) in reviewed:
+                    usable.add(route)
         for item in inventory:
             require(isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k].strip()
                     for k in ("value", "location", "purpose", "source")) and public_url(item["source"]),
                     "Public route inventory lacks source, location or purpose")
-            key = route_key(item["value"])
-            operator = row["true_operator"].strip().casefold()
-            require(operator, "Public routes require an operator key")
-            unique = (operator, key, item["location"].casefold(), item["purpose"].casefold())
+            require(item.get("operator", operator).strip().casefold() == operator,
+                    "Operator mismatch in blind route inventory")
+            unique = scoped_key(operator, item["location"], item["purpose"], item["value"],
+                                item.get("extension", ""))
             if unique in all_keys:
                 continue
             all_keys.add(unique)
-            group = counts[bucket + "." + key[0]]
+            group = counts[bucket + "." + unique[-1][0]]
             group["eligible"] += 1
-            group["extracted"] += int(key in extracted)
-            group["confirmed"] += int(key in usable)
-            group["missed"] += int(key not in usable)
-            if key in usable and operator not in served:
+            group["extracted"] += int(unique in extracted)
+            group["confirmed"] += int(unique in usable)
+            group["missed"] += int(unique not in usable)
+            if unique in usable and operator not in served:
                 firms["operatorsWithCorrectRoute"] += 1
                 served.add(operator)
     for site in ("site", "noSite"):
@@ -181,14 +235,23 @@ def validate_reviews(reference, output, report):
     records = {r["identity"]["company_id"]: r for r in
                map(json.loads, (reference/"citations.jsonl").read_text().splitlines())}
     discovery = sheets(reference, output, "discovery.csv", REVIEW + ["published_routes"])
+    sampled = sheets(reference, output, "confirmed.csv", REVIEW)
     qualified = sheets(reference, output, "qualification.csv", REVIEW + ["fact_one", "fact_two"])
     routes = sheets(reference, output, "routes.csv", ROUTE)
+    recovered = sheets(reference, output, "recovery.csv", ROUTE)
     collisions = sheets(reference, output, "collisions.csv", COLLISION)
+    all_reviews = discovery + sampled + qualified + routes + recovered + collisions
     primary = {}
     usable = []
-    for row in routes:
+    decisions = {}
+    for row in routes + recovered:
         key = row["company_id"]
         valid = route_result(row, records[key], at, now)
+        pair = (key, row["route_id"])
+        require(decisions.setdefault(pair, valid) == valid, "Inconsistent channel verdicts")
+    for row in routes:
+        key = row["company_id"]
+        valid = decisions[(key, row["route_id"])]
         if row["role"] == "primary":
             primary[key] = valid
         if row["route_id"]:
@@ -197,7 +260,7 @@ def validate_reviews(reference, output, report):
     verdicts = {}
     errors = Counter()
     breakdown = defaultdict(Counter)
-    for name, rows in (("discovery", discovery), ("fit", qualified)):
+    for name, rows in (("discovery", discovery), ("confirmed", sampled), ("fit", qualified)):
         seen = set()
         outcomes = []
         for row in rows:
@@ -235,37 +298,67 @@ def validate_reviews(reference, output, report):
         if r["verdict"] == "same":
             parents[root(confirmed[r["left"]])] = root(confirmed[r["right"]])
         unresolved += int(r["verdict"] == "unresolved")
-    excluded = {root(confirmed[r["company_id"]]) for r in discovery + qualified
-                if r["company_id"] in confirmed and
-                (any(r[k] == "no" for k in IDENTITY[:-1]) or
-                 (r["observed_size_or_unknown"].isdigit() and int(r["observed_size_or_unknown"]) > 50))}
+    unresolved += sum(r["verdict"] == "distinct" and root(confirmed[r["left"]]) ==
+                      root(confirmed[r["right"]]) for r in collisions)
+    excluded = set()
+    declared, aliases = defaultdict(set), defaultdict(set)
+    for sheet in (discovery, sampled, qualified):
+        for row in sheet:
+            key = row["company_id"]
+            if key not in confirmed:
+                continue
+            operator = root(confirmed[key])
+            lower, upper = size_bounds(row["observed_size_or_unknown"])
+            if (any(row[k] != "yes" for k in IDENTITY)
+                    or lower is not None and (upper is None or upper > 50)
+                    or sheet is not qualified and row["verdict"] != "supported"):
+                excluded.add(operator)
+            if row["verdict"] == "supported":
+                actual = row["true_operator"].strip().casefold()
+                declared[operator].add(actual)
+                aliases[actual].add(operator)
+    unresolved += sum(len(group) > 1 for group in (*declared.values(), *aliases.values()))
     corrected = len({root(k) for k in parents} - excluded) if report["confirmed"] is not None else None
     good = sum(verdicts["discovery"])
+    supported = sum(verdicts["confirmed"])
     fit = verdicts["fit"]
     lead = fit[:report["shortlisted"]]
+    recovery_report = recovery(discovery, records, {pair for pair, passed in decisions.items() if passed})
+    disputes = sum(r["disputed"] == "yes" for r in all_reviews)
+    approved = [root(confirmed[row["company_id"]]) for row, ok in zip(qualified, fit)
+                if ok and row["company_id"] in confirmed]
+    lead_routes = all(decisions[(row["company_id"], row["route_id"])] for row in routes
+                      if row["company_id"] in report["topTenIds"])
     gates = {
         "protocol": (report["threshold"] == 70 and report["limit"] == 10 and report["band"] == 4
                      and report["geography"] == "United States" and report["query"] ==
                      "I sell an AI receptionist to small businesses like plumbing and HVAC companies"),
         "releaseSnapshot": report["milestone"] == "release" and report["sameTotals"] is True
-                           and report["sameOrder"] is not False
+                           and report["sameOrder"] is True
                            and (report["status"] == "complete" or
                                 ((report["confirmed"] or 0) >= 2000 and report["qualified"] >= 60)),
         "volume": (corrected or 0) >= 2000 and not unresolved,
         "accuracy": good >= 95 and len(discovery) == 100,
+        "confirmedAccuracy": supported >= 95 and len(sampled) == 100,
+        "noDisputes": not unresolved and not disputes,
+        "distinctOperators": len(set(approved) - excluded) == sum(fit),
+        "recovery": any(group["confirmed"] for group in recovery_report.values()),
+        "bothMilestones": False, "restarts": False, "restore": False, "holdouts": False,
+        "reconciliation": False, "humanReview": False, "repeat": False,
         "fit": sum(fit) >= 50,
-        "shortlist": bool(lead) and all(lead),
+        "shortlist": bool(lead) and all(lead) and lead_routes,
         "primary": len(primary) >= 50 and sum(primary.values())*100 >= 95*len(primary),
         "allUsable": len(usable) >= 50 and sum(usable)*100 >= 95*len(usable)
     }
     return {
         "gates": gates, "auditPassed": all(gates.values()), "correctedAppCount": corrected,
-        "unresolvedCollisions": unresolved, "discovery": [good, len(discovery)],
+        "unresolvedCollisions": unresolved, "disputes": disputes, "discovery": [good, len(discovery)],
+        "confirmedAccuracy": [supported, len(sampled)],
         "fit": [sum(fit), len(fit)], "first50": [sum(fit[:50]), len(fit[:50])],
         "shortlistSupported": [sum(lead), len(lead)], "filled": [len(lead), 10],
         "primary": [sum(primary.values()), len(primary)] if report["confirmed"] is not None else None,
         "allUsable": [sum(usable), len(usable)] if report["confirmed"] is not None else None,
         "errors": errors, "breakdown": dict(breakdown),
         "unknownHeadcount": sum(r["observed_size_or_unknown"] == "unknown" for r in discovery),
-        "contactRecovery": recovery(discovery, records)
+        "contactRecovery": recovery_report
     }

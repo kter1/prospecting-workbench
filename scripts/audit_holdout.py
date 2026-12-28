@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 
 from audit_snapshot import digest
-from audit_review import require
+from audit_review import public_url, require, scoped_key
 
 
 def load(path):
@@ -54,11 +54,12 @@ def tally(keys, answers, observations):
                 split[operator].add(app["group"])
         else:
             false_positives += int(accepted)
-        references = set(truth["routes"])
+        require(truth["expected"] or not truth["routes"], "Negative control cannot grant routes")
+        references = {(key, route) for route in truth["routes"]}
         eligible.update(references)
-        extracted.update(references.intersection(app["extracted"]))
-        usable.update(references.intersection(app["usable"]))
-        wrong_routes += len(set(app["usable"]) - references)
+        extracted.update(references.intersection((key, route) for route in app["extracted"]))
+        usable.update(references.intersection((key, route) for route in app["usable"]))
+        wrong_routes += len(set(app["usable"]) - set(truth["routes"]))
     return {
         "expected": expected, "recovered": len(recovered), "wronglyExcluded": excluded,
         "falseAcceptances": false_positives, "wrongRoutes": wrong_routes,
@@ -81,12 +82,76 @@ def compare(answers, baseline, candidate):
         result[market] = {
             "before": before, "after": after, "lostListings": len(original - recovered),
             "lostRoutes": len(old - new),
-            "coveragePassed": original <= recovered and not any(after[k] for k in
+            "blocked": sum(candidate[k].get("blocked") is True for k in keys),
+            "coveragePassed": bool(recovered) and original <= recovered and not any(after[k] for k in
                 ("falseAcceptances", "wrongRoutes", "falseMerges", "falseSplits")),
             "contactPassed": (old <= new and (len(new) > len(old) or len(old) == before["eligibleRoutes"]))
                              if before["eligibleRoutes"] else None
         }
     return result
+
+
+def complete_panel(answers, result):
+    """Every region and both market sizes must contribute independent operators."""
+    required = {(region, kind) for region in ("Northeast", "Midwest", "South", "West")
+                for kind in ("urban", "small")} | {("sealed", "offer")}
+    markets = defaultdict(list)
+    for row in answers.values():
+        markets[row["market"]].append(row)
+    if len(markets) != len(required) or markets.keys() != result.keys():
+        return False
+    seen = set()
+    no_registry = no_site = False
+    for market, cases in markets.items():
+        strata = {(r["region"], r["kind"]) for r in cases}
+        if len(strata) != 1 or not strata <= required or strata & seen:
+            return False
+        seen |= strata
+        positives = {r["operator"] for r in cases if r["expected"]}
+        negatives = {r["operator"] for r in cases if not r["expected"]}
+        score = result[market]
+        if (len(positives) < 10 or not negatives or positives & negatives
+                or score["coveragePassed"] is not True or score["contactPassed"] is not True):
+            return False
+        if ("sealed", "offer") not in strata:
+            no_registry |= all(r.get("registry") is False for r in cases)
+            no_site |= any(r.get("site") is False and r["expected"] for r in cases)
+    return seen == required and no_registry and no_site
+
+
+def score_panel(cases, answers, baseline, candidate, build):
+    """Release comparisons use structured contacts. Bare string keys are diagnostic only."""
+    require(cases.keys() == answers.keys() == baseline.keys() == candidate.keys(),
+            "Incomplete panel or changed roster")
+    for key, truth in answers.items():
+        case = cases[key]
+        require(all(case[k] == truth[k] for k in ("market", "region", "kind", "recordSha256", "expected")),
+                "Substituted market or control")
+        require(type(truth["site"]) is bool and type(truth["registry"]) is bool
+                and truth["operator"].strip() and public_url(truth["source"])
+                and truth["reviewer"].strip() and truth["disputed"] is False,
+                "Unreviewed holdout")
+        require(candidate[key]["binarySha256"] == build and baseline[key]["binarySha256"] != build,
+                "Comparison used the wrong build")
+        for item, fields in ((truth, ["routes"]), (baseline[key], ["extracted", "usable"]),
+                             (candidate[key], ["extracted", "usable"])):
+            if item is not truth:
+                require(type(item["blocked"]) is bool, "Missing blocked-page status")
+            for field in fields:
+                encoded = []
+                for route in item[field]:
+                    require(isinstance(route, dict), "Use structured routes for release")
+                    if item is truth:
+                        require(route["operator"] == truth["operator"] and public_url(route["source"]),
+                                "Wrong operator or missing route citation")
+                    encoded.append(json.dumps(scoped_key(route["operator"], route["location"],
+                                                         route["purpose"], route["value"],
+                                                         route.get("extension", ""))))
+                item[field] = encoded
+    scores = compare(answers, baseline, candidate)
+    pooled, _, _ = tally(answers, answers, candidate)
+    passed = complete_panel(answers, scores) and not (pooled["falseMerges"] or pooled["falseSplits"])
+    return scores, passed
 
 
 if __name__ == "__main__":

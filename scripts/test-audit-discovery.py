@@ -3,7 +3,7 @@ import csv
 from contextlib import closing
 from datetime import datetime, timezone
 from audit_snapshot import freeze, describe
-from audit_review import route_result
+from audit_review import route_result, route_key, recovery
 from audit_holdout import compare
 import json
 from pathlib import Path
@@ -134,7 +134,8 @@ class AuditTests(unittest.TestCase):
         self.assertIn("https://shop1.example", fit[0]["first_signal"])
         self.assertIn("Signal 1", fit[0]["second_signal"])
         rows = (self.output / "citations.jsonl").read_text().splitlines()
-        self.assertEqual(len(rows), len(set(metrics["discoveryIds"] + metrics["qualificationIds"])))
+        self.assertEqual(len(rows), len(set(metrics["discoveryIds"] + metrics["qualificationIds"]
+                                            + metrics["confirmedIds"])))
         with self.assertRaises(FileExistsError):
             audit(self.snapshot, self.output)
 
@@ -176,8 +177,233 @@ class AuditTests(unittest.TestCase):
                         r[k] = "unknown"
                 if "published_routes" in r:
                     r["published_routes"] = "blocked"
-        for name in ("discovery", "qualification", "routes", "collisions"):
+        for name in ("discovery", "confirmed", "qualification", "routes", "recovery", "collisions"):
             self.edit(name, answers)
+
+    def test_second_blind_draw_unique_operators_locked_order(self):
+        prepare(self.snapshot, 200)
+        with closing(sqlite3.connect(self.snapshot)) as db, db:
+            db.execute("""INSERT INTO operator_decisions(search_run_id,account_id,operator_id,
+                        group_key,state,reason,usable_json,updated_at)
+                        SELECT 'run',id,'operator'||id,'key'||id,'confirmed','test','{}','today'
+                        FROM accounts WHERE cast(id AS INT) BETWEEN 63 AND 200""")
+            db.execute("UPDATE operator_decisions SET operator_id='operator1' WHERE account_id='2'")
+        result = audit(self.snapshot, self.output)
+        self.assertEqual(result["confirmedSeed"], 56824)
+        self.assertEqual(len(set(result["confirmedIds"])), 100)
+        self.assertNotEqual(result["confirmedIds"], result["discoveryIds"])
+        self.assertFalse({"1", "2"} <= set(result["confirmedIds"]))
+        self.assertEqual(result, audit(self.snapshot, self.root / "repeat"))
+        self.complete()
+        self.assertFalse(validate(self.snapshot, self.output)["gates"]["confirmedAccuracy"])
+        self.edit("confirmed", lambda rows: rows.reverse())
+        with self.assertRaisesRegex(ValueError, "reordered"):
+            validate(self.snapshot, self.output)
+
+    def test_recovery_not_credited_to_another_office_or_purpose(self):
+        phone = "+1 (303) 555-0110 x2"
+        self.assertNotEqual(route_key(phone), route_key("3035550110 ext 02"))
+        with self.assertRaises(ValueError):
+            route_key("30355501102")
+        item = dict(value=phone, location="Denver", purpose="company_main",
+                    source="https://shop.example")
+        row = dict(company_id="a", website="yes", true_operator="shop", verdict="supported",
+                   published_routes=json.dumps([item]))
+        record = dict(identity={"location": "Denver", "company_id": "a"},
+                      contacts=[], observations=[], routes=[dict(item, citations=["a"],
+                      kind="company_main", company_id="a", route_id="1", location="Boulder")])
+        def score():
+            return recovery([row], {"a": record}, {("a", "1")})["site.phone"]["confirmed"]
+        self.assertEqual(score(), 0)
+        record["routes"][0].update(location="Denver", purpose="support", kind="support")
+        self.assertEqual(score(), 0)
+        record["routes"][0].update(purpose="company_main", kind="company_main", company_id="b")
+        self.assertEqual(score(), 0)
+        record["routes"][0].update(company_id="a", operator="other")
+        self.assertEqual(score(), 0)
+        record["routes"][0].update(operator="shop")
+        self.assertEqual(score(), 1)
+        row["published_routes"] = json.dumps([dict(item, value="3035550110", extension="2")])
+        self.assertEqual(score(), 1)
+        row["published_routes"] = json.dumps([dict(item, value="3035550110", extension="02")])
+        self.assertEqual(score(), 0)
+
+    def test_zero_market_recovery_cannot_pass(self):
+        common = dict(market="control", inputSha256="d"*64)
+        answers = {"A": dict(common, expected=True, operator="entity", routes=[])}
+        observed = {"A": dict(common, found=False, excluded=False, group="", extracted=[], usable=[])}
+        self.assertFalse(compare(answers, observed, observed)["control"]["coveragePassed"])
+
+    def test_reconciliation_cannot_erase_a_source_or_an_unread_page(self):
+        from audit_protocol import reconcile
+        row = dict(provider="public", edition="2026-09", record="1", page="3",
+                   inputSha256="1"*64, read=True)
+        result = dict(row, outcome="pending", account="a", reason="Under review")
+        self.assertTrue(reconcile([row], [result]))
+        self.assertFalse(reconcile([row], []))
+        self.assertFalse(reconcile([row], [dict(result, read=False)]))
+        self.assertFalse(reconcile([row], [dict(result, outcome="excluded")]))
+        self.assertFalse(reconcile([row], [dict(result, edition="2026-10")]))
+        self.assertFalse(reconcile([row], [dict(result, outcome="merged")]))
+
+    def test_reconciliation_cannot_trim_both_sides_of_the_denominator(self):
+        from audit_protocol import all_inputs
+        from audit_snapshot import digest
+        prepare(self.snapshot, 60)
+        with closing(sqlite3.connect(self.snapshot)) as db, db:
+            db.execute("""INSERT INTO business_observations
+                        SELECT id,id,'registry','key-'||id,'today','{}' FROM accounts""")
+        expected = [dict(provider="registry", record="key-"+str(k), account=str(k))
+                    for k in range(1, 66)]
+        self.assertTrue(all_inputs(self.snapshot, digest(self.snapshot), expected))
+        self.assertFalse(all_inputs(self.snapshot, digest(self.snapshot), expected[:-1]))
+        self.assertFalse(all_inputs(self.snapshot, "0"*64, expected))
+
+    def test_release_requires_explicit_order_and_both_milestones(self):
+        from audit_protocol import milestones
+        record = dict(run="run", sameOrder=True, sameTotals=True, status="running",
+                      counts=dict(candidates=2000, confirmed=2000, qualified=60))
+        self.assertTrue(milestones(record, record))
+        for key in ("sameOrder", "sameTotals"):
+            altered = {k: v for k, v in record.items() if k != key}
+            self.assertFalse(milestones(altered, record))
+            self.assertFalse(milestones(record, altered))
+        self.assertFalse(milestones(record, dict(record, run="another")))
+        self.assertFalse(milestones(record, dict(record, counts=dict(record["counts"], qualified=59))))
+        self.assertTrue(milestones(record, dict(record, status="complete",
+                                                counts=dict(record["counts"], qualified=59))))
+
+    def test_restore_requires_a_real_separate_copy_with_sidecars(self):
+        from audit_protocol import restored
+        import shutil
+        first, second = self.root / "archive", self.root / "copy"
+        first.mkdir()
+        prepare(first / "project.sqlite3", 100)
+        (first / "history").write_text("history")
+        self.assertFalse(restored(first, first))
+        shutil.copytree(first, second)
+        self.assertTrue(restored(first, second))
+        (second / "history").write_text("changed")
+        self.assertFalse(restored(first, second))
+
+    def test_independent_release_needs_every_market_and_correct_geography(self):
+        from audit_holdout import complete_panel
+        self.assertFalse(complete_panel({}, {}))
+        row = dict(region="Northeast", kind="small", market="town", expected=True,
+                   operator="x", site=False, registry=False)
+        self.assertFalse(complete_panel({"a": row}, {"town": dict(coveragePassed=True, contactPassed=True)}))
+
+    def test_full_panel_rejects_changed_negative_wrong_scope_and_merge_across_markets(self):
+        from copy import deepcopy
+        from audit_holdout import score_panel
+        controls, truth, before, after = {}, {}, {}, {}
+        strata = [(region, kind) for region in ("Northeast", "Midwest", "South", "West")
+                  for kind in ("urban", "small")] + [("sealed", "offer")]
+        for index, (region, kind) in enumerate(strata):
+            for num in range(11):
+                key = f"{index}.{num}"
+                market = str(index)
+                valid = num < 10
+                controls[key] = dict(region=region, market=market, kind=kind,
+                                     recordSha256="d"*64, expected=valid)
+                channels = [dict(operator=key, location=market, purpose="main", value="3035550131 x3",
+                                 source="https://public.example")] if valid else []
+                truth[key] = dict(controls[key], inputSha256="e"*64, site=num != 0, registry=False,
+                                  routes=channels, source="https://public.example", reviewer="R",
+                                  operator=key, disputed=False)
+                before[key] = dict(binarySha256="a"*64, inputSha256="e"*64, market=market,
+                                   found=valid, group=key, excluded=False, extracted=[], usable=[], blocked=False)
+                after[key] = dict(before[key], binarySha256="b"*64, extracted=channels, usable=channels)
+        def score():
+            return score_panel(controls, deepcopy(truth), deepcopy(before), deepcopy(after), "b"*64)[1]
+        self.assertTrue(score())
+        after["0.0"]["group"] = "8.0"
+        self.assertFalse(score())
+        after["0.0"]["group"] = "0.0"
+        wrong = [dict(after["0.0"]["usable"][0], purpose="job applications")]
+        after["0.0"].update(extracted=wrong, usable=wrong)
+        self.assertFalse(score())
+        truth["2.10"]["expected"] = True
+        with self.assertRaisesRegex(ValueError, "Substituted"):
+            score()
+
+    def test_cross_market_rejects_unauthorized_invitation_or_omitted_match(self):
+        from audit_protocol import cross_checks
+        rows = [dict(cohort=cohort, binarySha256="a"*64, snapshotSha256="b"*64,
+                     reviewer="R", disputed=False, eligible=22, reviewed=22,
+                     shortlist=2, supportedShortlist=2, missed=1, contacts=23, correctContacts=22,
+                     unauthorized=0, knownEligibleFixture=True)
+                for cohort in ("tv", "literary", "restaurant", "research", "trades", "scheduling")]
+        self.assertTrue(cross_checks(rows, "a"*64))
+        self.assertFalse(cross_checks(rows[:-1], "a"*64))
+        rows[0].update(unauthorized=1)
+        self.assertFalse(cross_checks(rows, "a"*64))
+        rows[0].update(unauthorized=0, reviewed=21)
+        self.assertFalse(cross_checks(rows, "a"*64))
+        rows[0].update(reviewed=22, knownEligibleFixture=False)
+        self.assertFalse(cross_checks(rows, "a"*64))
+
+    def test_extension_and_contact_review_required_for_credit(self):
+        item = dict(value="3035550110 ext. 21", location="Denver", purpose="company_main",
+                    source="https://shop.example")
+        row = dict(company_id="a", website="yes", true_operator="shop", verdict="supported",
+                   published_routes=json.dumps([item]))
+        route = dict(company_id="a", route_id="1", value="+1 303-555-0110 x21", kind="company_main",
+                     location="Denver", citations=["citation"])
+        record = dict(identity={"location": "Denver", "company_id": "a"},
+                      contacts=[], observations=[], routes=[route])
+        def score(reviewed):
+            return recovery([row], {"a": record}, reviewed)["site.phone"]["confirmed"]
+        self.assertEqual(score(set()), 0)
+        self.assertEqual(score({("a", "1")}), 1)
+        route.update(value="3035550110 ext. 22")
+        self.assertEqual(score({("a", "1")}), 0)
+
+    def test_restart_evidence_requires_two_specific_active_stops(self):
+        from audit_protocol import restart_events
+        def event(phase, name, **kwargs):
+            return dict(phase=phase, event=name, run="trial", **kwargs)
+        events = [
+            event("import", "approve"), event("import", "opened"),
+            event("import", "quit-import", result="restart", importing=True,
+                  status="running", candidates=10),
+            event("research", "opened", candidates=11, checked=1),
+            event("research", "quit-research", result="restart",
+                  status="running", candidates=15, checked=4),
+            event("resume", "opened", candidates=15),
+            event("resume", "early"), event("resume", "checkpoint"),
+            event("resume", "saved-rank-11", id="11"),
+            event("resume", "desktop-checkpoint", result="pass", diagnostic=False, id="11")]
+        self.assertTrue(restart_events(events, "trial"))
+        self.assertFalse(restart_events(events, "another"))
+        for removed in range(len(events)):
+            self.assertFalse(restart_events(events[:removed]+events[removed+1:], "trial"))
+        events[2]["importing"] = False
+        self.assertFalse(restart_events(events, "trial"))
+
+    def test_blind_inventory_cannot_be_resealed_or_edited_after_reveal(self):
+        prepare(self.snapshot, 100)
+        audit(self.snapshot, self.output)
+        with self.assertRaisesRegex(ValueError, "verdict"):
+            validate(self.snapshot, self.output, lock=True)
+        self.complete()
+        self.assertTrue(validate(self.snapshot, self.output, lock=True)["inventoryLocked"])
+        self.assertTrue(validate(self.snapshot, self.output)["gates"]["blindInventory"])
+        with self.assertRaises(FileExistsError):
+            validate(self.snapshot, self.output, lock=True)
+        self.edit("confirmed", lambda rows: rows[4].update(reason="edited"))
+        self.assertFalse(validate(self.snapshot, self.output)["gates"]["blindInventory"])
+
+    def test_missing_release_evidence_fails_closed(self):
+        prepare(self.snapshot, 100)
+        audit(self.snapshot, self.output)
+        self.complete()
+        report = validate(self.snapshot, self.output)
+        for gate in ("bothMilestones", "restarts", "restore", "holdouts", "reconciliation",
+                     "humanReview", "recovery", "repeat", "confirmedAccuracy"):
+            self.assertFalse(report["gates"][gate])
+        self.edit("discovery", lambda rows: rows[0].update(disputed="yes", second_reviewer="S"))
+        self.assertFalse(validate(self.snapshot, self.output)["gates"]["noDisputes"])
 
     def test_baseline_cannot_claim_new_metrics(self):
         prepare(self.snapshot, 100)
@@ -319,6 +545,11 @@ class AuditTests(unittest.TestCase):
         record = {"identity": {"website": None},
                   "evidence": {"a": evidence("chamber"), "b": evidence("agency")}}
         self.assertTrue(route_result(row, record, NOW, NOW))
+        for item in record["evidence"].values():
+            item["quality_flags"] = json.dumps(json.loads(item["quality_flags"]) + ["upstream=official"])
+        with self.assertRaisesRegex(ValueError, "independent phone sources"):
+            route_result(row, record, NOW, NOW)
+        record["evidence"]["a"] = evidence("chamber")
         record["evidence"]["b"] = evidence("chamber")
         with self.assertRaisesRegex(ValueError, "independent phone sources"):
             route_result(row, record, NOW, NOW)

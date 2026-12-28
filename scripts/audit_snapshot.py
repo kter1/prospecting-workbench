@@ -28,6 +28,14 @@ def population(db, run, threshold):
         join = """LEFT JOIN operator_decisions d
                   ON d.search_run_id=ra.search_run_id AND d.account_id=a.id"""
         decision = "d.operator_id,d.state operator_state,d.primary_contact_id,d.usable_json"
+    holds = ""
+    if db.execute("PRAGMA table_info(review_holds)").fetchone():
+        holds = """AND NOT EXISTS(SELECT 1 FROM review_holds h
+                                   WHERE h.account_id=a.id AND h.search_run_id=ra.search_run_id)"""
+        if has_decisions(db) and db.execute("PRAGMA table_info(reviewed_operators)").fetchone():
+            join += """ LEFT JOIN reviewed_operators r
+                        ON r.search_run_id=ra.search_run_id AND r.account_id=a.id"""
+            decision = "r.operator_id,r.state operator_state,d.primary_contact_id,d.usable_json"
     sql = f"""
         SELECT a.id,a.name,a.domain,a.website_url,a.location,a.employee_band,a.industry,
                ra.discovery_source,ra.discovery_reason,ra.related,ra.score,ra.result_tier,
@@ -37,6 +45,7 @@ def population(db, run, threshold):
                 AND a.trashed_at IS NULL AND a.status!='suppressed'
                 AND NOT EXISTS(SELECT 1 FROM suppressions WHERE account_id=a.id)
                 AND NOT EXISTS(SELECT 1 FROM prospect_notes WHERE account_id=a.id AND decision='pass')
+                {holds}
                ) AS eligible
         FROM search_run_accounts ra JOIN accounts a ON ra.account_id=a.id {join}
         WHERE ra.search_run_id=?
@@ -87,8 +96,8 @@ def groups(db, rows):
 
 
 def matching(event, counts):
-    return all(event.get(k, event.get("discovered") if k == "candidates" else None) == v
-               for k, v in counts.items())
+    return all(k in event and type(event[k]) is type(v) and event[k] == v
+               for k, v in counts.items()) and event.get("discovered", counts["candidates"]) == counts["candidates"]
 
 
 def freeze(source, output, on_pinned=None):
@@ -124,8 +133,7 @@ def describe(output, event, at):
             "settings": {"limit": run["result_limit"], "threshold": plan.get("qualificationThreshold", 70),
                          "band": plan.get("qualityBand", 4), "geography": plan.get("geography")},
         }
-        if event.get("shortlistIds") is not None:
-            meta["sameOrder"] = event["shortlistIds"] == meta["shortlist"]
+        meta["sameOrder"] = event.get("shortlistIds") == meta["shortlist"]
         for table in ("jobs", "evidence", "discovery_locations", "suppressions"):
             meta[table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
         meta["jobStatus"] = dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
