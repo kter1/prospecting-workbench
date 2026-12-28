@@ -1,9 +1,15 @@
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isDesktopRuntime } from "../api";
+import { outsideShortlist } from "../lib/discovery";
 import { openExternal } from "../lib/external";
 import { formatDate } from "../lib/format";
 import { safePublicWebsite } from "../lib/search";
-import type { Evidence, ProspectPackage, SearchRunAccount } from "../types";
+import type { Evidence, FitFeature, ProspectPackage, SearchRunAccount } from "../types";
+import { type Detail, workspace } from "../workspace";
+import { isCurrent, Quotes } from "./EvidenceSources";
+import { outreachState } from "./ProspectOutreach";
+
+export { Quotes } from "./EvidenceSources";
 
 export function checking(item: SearchRunAccount) {
   return ["discovered", "screening", "researching"].includes(item.state);
@@ -15,153 +21,89 @@ export function signals(item: SearchRunAccount) {
   );
 }
 
-export function isCurrent(source?: Evidence) {
-  return (
-    source?.freshness === "fresh" &&
-    !source.qualityFlags.some((flag) => ["retired", "stale", "contradictory"].includes(flag))
-  );
-}
-
-function SourceQuote({ source }: { source: Evidence }) {
-  const [error, setError] = useState<string>();
-  const url = safePublicWebsite(source.sourceUrl);
-  const flags = Array.from(new Set([source.freshness, ...source.qualityFlags]));
-  return (
-    <figure className="discovery-quote">
-      <blockquote>{source.excerpt}</blockquote>
-      <figcaption>
-        {url ? (
-          <button type="button" title={url} onClick={() => openExternal(url, setError)}>
-            {source.title || new URL(url).hostname} ↗
-          </button>
-        ) : (
-          source.title
-        )}
-        {" · "}
-        {Number.isFinite(Date.parse(source.retrievedAt))
-          ? formatDate(source.retrievedAt)
-          : "Date unknown"}{" "}
-        · {flags.join(" · ")}
-      </figcaption>
-      {error && <span role="alert">{error}</span>}
-    </figure>
-  );
-}
-
-export function Quotes({ ids, evidence }: { ids: string[]; evidence: Map<string, Evidence> }) {
-  const sources = ids.flatMap((id) => evidence.get(id) ?? []);
-  return (
-    <>
-      {sources[0] && <SourceQuote key={sources[0].id} source={sources[0]} />}
-      {sources.length > 1 && (
-        <details>
-          <summary>
-            {sources.length - 1} more cited {sources.length === 2 ? "excerpt" : "excerpts"}
-          </summary>
-          {sources.slice(1).map((source) => (
-            <SourceQuote key={source.id} source={source} />
-          ))}
-        </details>
-      )}
-      {(!sources.length || sources.length < ids.length) && (
-        <small>A cited excerpt is unavailable. Check the original source.</small>
-      )}
-    </>
-  );
-}
-
-function Proof({
-  item,
-  data,
-  tv,
-  evidence,
-  needsRefresh
-}: {
-  item: SearchRunAccount;
-  data: ProspectPackage;
-  tv: boolean;
-  evidence: Map<string, Evidence>;
-  needsRefresh: boolean;
-}) {
-  const contacts = data.contacts.filter(
-    (contact) => contact.accountId === item.account.id && evidence.has(contact.evidenceId)
-  );
-  const features = [
-    ...item.matchedFeatures.filter((feature) => feature.component === "policy"),
-    ...item.matchedFeatures.filter((feature) => feature.component === "signal"),
-    ...item.matchedFeatures.filter(
-      (feature) => feature.component !== "signal" && feature.component !== "policy"
+// A single policy paragraph can prove more than one requirement. Group claims
+// only when their complete sets of sources agree, preserving the original links.
+function groupClaims(features: FitFeature[], evidence: Map<string, Evidence>, held: boolean) {
+  const weight = (claim: FitFeature) =>
+    claim.component === "signal" ? 2 : claim.component === "policy" ? 1 : 0;
+  const ranked = features
+    .filter((claim) => claim.ruleId !== "tv_route" && claim.ruleId !== "tv_body_guidance")
+    .sort((a, b) => weight(b) - weight(a) || b.pointsAwarded - a.pointsAwarded);
+  const groups = new Map<string, FitFeature[]>();
+  for (const claim of ranked) {
+    const rows = claim.evidenceIds.flatMap((id) => evidence.get(id) ?? []);
+    if (
+      !rows.length ||
+      rows.length !== claim.evidenceIds.length ||
+      (held && rows.some((row) => /@|(?:\d[. ()+-]*){7}/.test(row.excerpt)))
     )
-  ].filter(
-    (feature) =>
-      feature.ruleId !== "tv_route" ||
-      (!needsRefresh && !data.suppressed && !data.account.trashedAt && item.state === "qualified")
-  );
-  return (
-    <>
-      {data.suppressed && <strong className="discovery-hold">Do not contact</strong>}
-      {features.length > 0 && (
-        <section aria-label="Cited claims" className="discovery-claims">
-          {features.map((feature, index) => (
-            <details
-              key={feature.ruleId}
-              open={
-                feature.component === "policy" ||
-                (feature.component === "signal" && (tv || index < 2))
-              }
-            >
-              <summary>
-                {feature.label}{" "}
-                <small>
-                  +{feature.pointsAwarded} {feature.component === "icp" ? "fit" : feature.component}
-                </small>
-              </summary>
-              {feature.evidenceIds.length ? (
-                <Quotes ids={feature.evidenceIds} evidence={evidence} />
-              ) : (
-                <small>No supporting excerpt was recorded.</small>
-              )}
-            </details>
-          ))}
-        </section>
-      )}
-      <section>
-        <h4>{tv ? "Query guidance" : "Business contact"}</h4>
-        {data.suppressed || data.account.trashedAt ? (
-          <p>Outreach on hold.</p>
-        ) : tv ? (
-          <p>
-            A general contact does not establish permission to submit material. Check the published
-            query policy first.
-          </p>
-        ) : contacts.length ? (
-          contacts.map((contact) => {
-            const source = evidence.get(contact.evidenceId)!;
-            const hold = !isCurrent(source);
-            return (
-              <details key={contact.id}>
-                <summary>
-                  {contact.kind.replaceAll("_", " ")} · {hold ? "Recheck needed" : contact.value}{" "}
-                  {source.sourceKind === "user_import" && " · User supplied"}
-                </summary>
-                <SourceQuote source={source} />
-              </details>
-            );
-          })
-        ) : (
-          <p>
-            {checking(item)
-              ? "Checking for a public contact."
-              : "No contact backed by a stored source."}
-          </p>
-        )}
-      </section>
-    </>
-  );
+      continue;
+    const key = JSON.stringify(
+      rows.map((row) => [row.sourceUrl, row.excerpt.trim().replace(/\s+/g, " ")]).sort()
+    );
+    const group = groups.get(key) ?? [];
+    group.push(claim);
+    groups.set(key, group);
+  }
+  return Array.from(groups.values(), (group) => {
+    const rules = new Set(group.map((feature) => feature.ruleId));
+    return {
+      label:
+        rules.has("tv_queries") && rules.has("tv_format")
+          ? "The producer invites television queries."
+          : Array.from(new Set(group.map((feature) => feature.label))).join(" · "),
+      ids: group[0].evidenceIds,
+      groupedIds: group.flatMap((feature) => feature.evidenceIds)
+    };
+  });
 }
 
-/** A keyed row fetches the company's package in this run. Discard late replies
- * and resolve claim IDs only against the same company’s stored evidence. */
+function nextStep(item: SearchRunAccount, tv: boolean, active: boolean) {
+  if (checking(item)) {
+    return active
+      ? "Wait for the public evidence check to finish."
+      : "Resume the unfinished checks before deciding.";
+  }
+  if (item.state === "failed") return "Open the prospect and refresh its public evidence.";
+  if (item.resultTier === "excluded") return "Check the exclusion against the original source.";
+  if (outsideShortlist(item))
+    return "Review the score range and shortlist limit before re-scoring.";
+  const missing = item.assessment?.hardGates.find((gate) => gate.status !== "pass");
+  if (tv)
+    return "Check the producer’s current invitation, accepted formats and query instructions.";
+  if (missing?.label === "Published business contact")
+    return "Check the company’s contact page for a published office number or email.";
+  if (missing?.label === "Two independent signals")
+    return "Look for another sign of fit on the service or booking page.";
+  return "Review the remaining gaps before preparing outreach.";
+}
+
+function question(item: SearchRunAccount) {
+  const rules = new Set(signals(item).map((feature) => feature.ruleId));
+  if (rules.has("after_hours")) return "How do you handle urgent calls outside office hours?";
+  if (rules.has("intake_hiring")) return "How do you divide incoming calls between team members?";
+  if (rules.has("appointment") && rules.has("call_first"))
+    return "How do you handle booking calls when the team is busy?";
+  if (rules.has("call_first"))
+    return "What happens when someone calls and nobody is free to answer?";
+}
+
+type Snapshot = { data: ProspectPackage; detail?: Detail };
+async function readEvidence(id: string, runId: string): Promise<Snapshot> {
+  // Use one consistent snapshot of the package and the same eligibility
+  // checks as the prospect screen, including holds from other projects.
+  const detail = isDesktopRuntime ? await workspace.detail(id, runId) : undefined;
+  const data = detail ? detail.package : await api.getProspectPackage(id, runId);
+  if (
+    !data ||
+    data.account.id !== id ||
+    (detail && !data.discoveryContext) ||
+    (data.discoveryContext && data.discoveryContext.searchRunId !== runId)
+  )
+    throw new Error("Evidence belongs to a different prospect or search.");
+  return { data, detail };
+}
+
 export function DiscoveryEvidence({
   item,
   runId,
@@ -175,41 +117,21 @@ export function DiscoveryEvidence({
   tv: boolean;
   onOpenAccount: (accountId: string, runId: string) => void;
 }) {
-  const [data, setData] = useState<ProspectPackage>();
+  const [snapshot, setSnapshot] = useState<Snapshot>();
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   const [linkError, setLinkError] = useState<string>();
   const { account } = item;
   const url = safePublicWebsite(account.websiteUrl);
   const pending = checking(item);
-  const label = account.trashedAt
-    ? "In Trash"
-    : pending
-      ? running
-        ? "Checking evidence"
-        : "Checks paused"
-      : item.resultTier === "strong"
-        ? "Ready to review"
-        : item.resultTier === "near_match"
-          ? "On watchlist"
-          : item.state === "failed"
-            ? "Research failed"
-            : "Excluded";
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload on each explicit retry
   useEffect(() => {
     let active = true;
+    setSnapshot(undefined);
     setError(undefined);
-    api
-      .getProspectPackage(account.id, runId)
+    readEvidence(account.id, runId)
       .then((result) => {
-        if (!active) return;
-        if (
-          result.account.id !== account.id ||
-          (result.discoveryContext && result.discoveryContext.searchRunId !== runId)
-        ) {
-          throw new Error("Evidence belongs to a different prospect or search.");
-        }
-        setData(result);
+        if (active) setSnapshot(result);
       })
       .catch((reason) => {
         if (active) setError(String(reason));
@@ -218,49 +140,97 @@ export function DiscoveryEvidence({
       active = false;
     };
   }, [account.id, runId, attempt]);
-  const evidence = new Map(
-    (data?.evidence ?? []).filter((row) => row.accountId === account.id).map((row) => [row.id, row])
-  );
-  const needsRefresh =
+
+  const { data, detail } = snapshot ?? {};
+  const eligibility = data && outreachState(data, detail);
+  const isTv =
+    tv ||
+    eligibility?.tv ||
+    item.matchedFeatures.some((feature) => feature.ruleId.startsWith("tv_"));
+  const evidence = new Map<string, Evidence>();
+  const cutoff = Date.now() - 7 * 86400000;
+  for (const row of eligibility?.evidence.values() ?? []) {
+    if (isCurrent(row) && (!isTv || Date.parse(row.retrievedAt) >= cutoff))
+      evidence.set(row.id, row);
+  }
+  const stale =
     Boolean(data) &&
     item.matchedFeatures.some(
       (feature) =>
-        !feature.evidenceIds.length ||
-        feature.evidenceIds.some((id) => !isCurrent(evidence.get(id)))
+        !feature.evidenceIds.length || feature.evidenceIds.some((id) => !evidence.has(id))
     );
-  const missing = [
-    ...new Set([
-      ...(data?.suppressed ? ["Do not contact this business."] : []),
-      ...(needsRefresh
-        ? ["Some cited evidence is missing or no longer current. Refresh before outreach."]
-        : []),
-      ...(account.trashedAt ? ["This prospect is in Trash."] : []),
-      ...item.rejectionReasons,
-      ...(item.assessment?.hardGates
-        .filter((gate) => gate.status !== "pass")
-        .map((gate) => gate.reason) ?? [])
-    ])
-  ];
+  const trashed = account.trashedAt || data?.account.trashedAt;
+  const suppressed =
+    account.status === "suppressed" || data?.suppressed || detail?.blockedElsewhere;
+  const blocked = Boolean(trashed || suppressed || detail?.notes.decision === "pass");
+  const strong = item.state === "qualified" && item.resultTier === "strong";
+  const outside = outsideShortlist(item);
+  const routes =
+    strong && !blocked && !stale && eligibility && !eligibility.blocked && eligibility.tv === isTv
+      ? eligibility.routes
+      : [];
+  const ready = routes.length > 0;
+  const claims = groupClaims(item.matchedFeatures, evidence, !ready);
+  const cited = new Set(claims.flatMap((claim) => claim.groupedIds));
+  const guidance = item.matchedFeatures.find((feature) => feature.ruleId === "tv_body_guidance");
+  const instructions = guidance?.evidenceIds.filter(
+    (id) => !cited.has(id) && !routes.some((route) => route.cited.includes(id))
+  );
+  const reasons = new Set<string>();
+  if (trashed) reasons.add("This prospect is in Trash.");
+  if (suppressed) reasons.add("Do not contact this business.");
+  if (detail?.notes.decision === "pass") reasons.add("You passed on this prospect.");
+  if (stale)
+    reasons.add("Some cited evidence is missing or no longer current. Refresh before outreach.");
+  if (outside) reasons.add("Qualified outside the shortlist.");
+  for (const reason of item.rejectionReasons) reasons.add(reason);
+  for (const gate of item.assessment?.hardGates ?? []) {
+    if (gate.status !== "pass") reasons.add(gate.reason);
+  }
+  if (data && !ready && strong && !reasons.size) {
+    reasons.add(
+      detail?.routeBlocker ??
+        (isTv
+          ? "No current invitation and official query route were verified."
+          : "No current published business contact was verified.")
+    );
+  }
+  const gaps = Array.from(reasons);
+
+  function statusLabel() {
+    if (trashed) return "In Trash";
+    if (blocked) return "Outreach on hold";
+    if (pending) return running ? "Checking evidence" : "Checks paused";
+    if (ready) return "Ready to review";
+    if (strong) return snapshot ? "Review required" : "Shortlisted";
+    if (outside) return "Outside shortlist";
+    if (item.resultTier === "near_match") return "On watchlist";
+    return item.state === "failed" ? "Research failed" : "Excluded";
+  }
+  const prompt = ready && !isTv && question(item);
+  function recommendedAction() {
+    if (ready && isTv)
+      return (
+        guidance?.label ?? "Follow the producer’s query instructions. Leave out files and links."
+      );
+    if (ready)
+      return prompt || "Review the sources and contact channel before preparing a message.";
+    if (blocked) return "Open the prospect to review its contact restrictions.";
+    if (stale || strong) return "Refresh the prospect’s public evidence before outreach.";
+    return nextStep(item, isTv, running);
+  }
   return (
     <article className="discovery-evidence" aria-label={account.name}>
       <div className="discovery-identity">
         <div>
-          <span className={item.resultTier === "strong" ? "discovery-ready" : "discovery-hold"}>
-            {label}
-          </span>
+          <span className={ready ? "discovery-ready" : "discovery-hold"}>{statusLabel()}</span>
           <h3>
             <button type="button" onClick={() => onOpenAccount(account.id, runId)}>
               {account.name}
             </button>
           </h3>
           <small>
-            {[
-              account.location,
-              item.discoverySource,
-              item.evidenceConfidence !== "unknown" && `${item.evidenceConfidence} confidence`
-            ]
-              .filter(Boolean)
-              .join(" · ")}
+            {[account.location, account.domain || account.websiteUrl].filter(Boolean).join(" · ")}
           </small>
         </div>
         {item.score != null && (
@@ -270,60 +240,82 @@ export function DiscoveryEvidence({
           </strong>
         )}
       </div>
-      <section>
+      <section aria-label="Cited claims" className="discovery-claims">
         <h4>Why this one</h4>
-        <p>{item.discoveryReason}</p>
-      </section>
-      {error ? (
-        <div role="alert">
-          Could not load evidence. {error}{" "}
-          <button
-            type="button"
-            className="button ghost"
-            onClick={() => setAttempt((value) => value + 1)}
-          >
-            Retry
-          </button>
-        </div>
-      ) : data ? (
-        <Proof item={item} data={data} tv={tv} evidence={evidence} needsRefresh={needsRefresh} />
-      ) : (
-        <p>Loading cited sources…</p>
-      )}
-      <section>
-        <h4>What's missing</h4>
-        {missing.length ? (
-          <ul>
-            {missing.map((reason) => (
-              <li key={reason}>{reason}</li>
-            ))}
-          </ul>
+        {error ? (
+          <div role="alert">
+            Could not load evidence. {error}{" "}
+            <button
+              type="button"
+              className="button ghost"
+              onClick={() => setAttempt((value) => value + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        ) : !data ? (
+          <p>Loading cited sources…</p>
+        ) : claims.length ? (
+          claims.map((claim, index) => (
+            <details key={claim.ids.join("/")} open={index === 0}>
+              <summary>{claim.label}</summary>
+              <Quotes ids={claim.ids} evidence={evidence} />
+            </details>
+          ))
         ) : (
-          <p>
-            {pending
-              ? running
-                ? "Research is in progress."
-                : "Evidence checks did not finish."
-              : item.resultTier === "strong"
-                ? "No flagged gaps. Review the cited evidence before outreach."
-                : "No specific reason was recorded. Review the source before relying on this result."}
-          </p>
+          <p>{pending ? "Waiting for cited evidence." : "No current match evidence to show."}</p>
         )}
       </section>
-      {data &&
-        !tv &&
-        !data.suppressed &&
-        !needsRefresh &&
-        !account.trashedAt &&
-        item.resultTier === "strong" &&
-        signals(item).some((feature) =>
-          ["after_hours", "call_first", "intake_hiring"].includes(feature.ruleId)
-        ) && (
-          <section>
-            <h4>Question to ask</h4>
-            <p>How do you handle incoming calls when nobody is free to answer?</p>
-          </section>
-        )}
+      {ready && (
+        <section className="discovery-route">
+          <h4>{isTv ? "Written query only" : "Business contact"}</h4>
+          {routes.map((route) => {
+            const ids = isTv ? route.cited.filter((id) => !cited.has(id)) : route.cited;
+            return ids.length ? (
+              <details key={route.channel}>
+                <summary>{isTv ? route.label : `${route.channel} · ${route.label}`}</summary>
+                <Quotes ids={ids} evidence={evidence} />
+              </details>
+            ) : (
+              <p key={route.channel}>{route.label}</p>
+            );
+          })}
+        </section>
+      )}
+      {gaps.length > 0 && (
+        <section className="discovery-gaps">
+          <h4>What's missing</h4>
+          <p>{gaps[0]}</p>
+          {gaps.length > 1 && (
+            <details>
+              <summary>
+                {gaps.length - 1} more {gaps.length === 2 ? "gap" : "gaps"}
+              </summary>
+              <ul>
+                {gaps.slice(1).map((reason) => (
+                  <li key={reason}>{reason}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </section>
+      )}
+      {data && (
+        <section className="discovery-recommendation">
+          <h4>{prompt ? "Question to ask" : ready ? "Next step" : "Next check"}</h4>
+          <p>{recommendedAction()}</p>
+          {ready && isTv && Boolean(instructions?.length) && (
+            <details>
+              <summary>Producer instructions</summary>
+              <Quotes ids={instructions ?? []} evidence={evidence} />
+            </details>
+          )}
+          {detail?.nextCheckAt &&
+            Number.isFinite(Date.parse(detail.nextCheckAt)) &&
+            !detail.notes.paused &&
+            !blocked && <small>Next check · {formatDate(detail.nextCheckAt)}</small>}
+        </section>
+      )}
       <div className="discovery-actions">
         <button
           type="button"
@@ -343,6 +335,21 @@ export function DiscoveryEvidence({
         )}
       </div>
       {linkError && <p role="alert">{linkError}</p>}
+      <details className="discovery-more">
+        <summary>Discovery source · {item.discoverySource}</summary>
+        <p>{item.discoveryReason}</p>
+        {item.evidenceConfidence !== "unknown" && (
+          <small>Evidence confidence · {item.evidenceConfidence}</small>
+        )}
+        {!gaps.length && (
+          <>
+            <h4>What's missing</h4>
+            <p>
+              {ready ? "No flagged gaps." : "Review the evidence before relying on this result."}
+            </p>
+          </>
+        )}
+      </details>
     </article>
   );
 }

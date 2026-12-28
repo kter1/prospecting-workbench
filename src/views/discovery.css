@@ -395,3 +395,488 @@
     overflow: auto;
   }
 }
+
+/* Start a search */
+.discover-workflow .discovery-start {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: linear-gradient(113deg, #103b33 15%, #175143 100%);
+  border: 1px solid #17493c;
+  color: #fffefa;
+  border-radius: 18px;
+  padding: clamp(24px, 3vw, 42px);
+}
+.discovery-scope {
+  position: absolute;
+  width: clamp(330px, 37%, 470px);
+  top: -29px;
+  right: -24px;
+  pointer-events: none;
+  z-index: -1;
+  mask-image: linear-gradient(to right, transparent, black 33%);
+}
+.discover-workflow .discovery-start h2 {
+  margin: 0 0 9px;
+  font-size: clamp(25px, 2.4vw, 36px);
+  letter-spacing: -0.042em;
+  font-weight: 640;
+}
+.discover-workflow .discovery-start > p {
+  color: #d2e7dc;
+  margin: 0 0 24px;
+  max-width: 61%;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.discovery-start .prompt-form {
+  background: var(--paper);
+  border-radius: 14px;
+  padding: 5px 17px 17px;
+  box-shadow: 0 9px 25px #102e292c;
+}
+.discovery-start .prompt-form > textarea {
+  color: var(--ink);
+  font-size: 16px;
+  background: transparent;
+  box-shadow: none;
+  padding: 14px 5px;
+  resize: vertical;
+  min-height: 104px;
+  border: 0;
+  border-radius: 5px;
+}
+.discovery-start .prompt-form > textarea:focus-visible {
+  outline: 2px solid #adcdbd;
+}
+.discovery-start .prompt-form > textarea::placeholder {
+  color: #72827b;
+}
+.discover-workflow .prompt-controls {
+  display: grid;
+  margin: 0;
+  grid-template-columns: 1fr 0.9fr 1.16fr auto;
+  align-items: end;
+  gap: 12px;
+  padding: 14px 0 0;
+  border-top: 1px solid #d9e2db;
+}
+.discover-workflow .prompt-controls label {
+  margin: 0;
+  display: block;
+  font-size: 12px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: #3a5549;
+}
+.discover-workflow .prompt-controls label span {
+  color: #68756c;
+  font-weight: 450;
+  font-size: 11px;
+}
+.discover-workflow .prompt-controls :is(input, select) {
+  margin-top: 7px;
+  background: #f7f9f6;
+  border-color: #dce4dd;
+  height: 41px;
+  font-size: 13px;
+}
+.discover-workflow .prompt-controls .button {
+  min-height: 41px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.discover-workflow .chip {
+  font-size: 11px;
+}
+.discover-workflow .lane-list small,
+.discover-workflow .attribution {
+  font-size: 11px;
+}
+.discover-workflow .alternate-routes > summary {
+  font-size: 13px;
+}
+.discovery-reader .discovery-evidence {
+  scroll-padding-bottom: 75px;
+}
+.discovery-window .discovery-evidence > .discovery-actions {
+  box-shadow: 0 -8px 9px #f4f6ef;
+}
+.discovery-start .discovery-examples {
+  color: #d5e5dc;
+  margin: 21px 0 0;
+  font-size: 12px;
+  gap: 8px;
+}
+.discovery-start .discovery-examples span {
+  margin-right: 5px;
+}
+.discovery-start .discovery-examples button {
+  font-weight: 550;
+  color: #f2fcf7;
+  background: #ffffff0a;
+  border-color: #ffffff40;
+  border-radius: 18px;
+  padding: 7px 13px;
+}
+.discovery-start .discovery-examples button:hover {
+  background: #ffffff14;
+  border-color: #c5e7cc;
+}
+.discovery-start .discovery-examples button:focus-visible {
+  outline-color: white;
+}
+
+/* Plan review */
+.discovery-rating {
+  padding: 15px 17px;
+  background: #f0f6f0;
+  border: 1px solid #d2e5d9;
+  border-radius: 11px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 13px 24px;
+  margin-bottom: 15px;
+  color: var(--green-dark);
+  font-size: 14px;
+}
+.discovery-rating p {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #456354;
+  margin: 4px 0 0;
+}
+.discovery-rating fieldset {
+  margin: 0;
+  min-width: 0;
+  display: flex;
+  border: 1px solid #c8dbd1;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--paper);
+}
+.discovery-rating button {
+  border: 0;
+  background: transparent;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--green-dark);
+  min-width: 76px;
+  padding: 7px 13px;
+}
+.discovery-rating button small {
+  display: block;
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.86;
+}
+.discovery-rating button[aria-pressed="true"] {
+  background: #175943;
+  color: white;
+}
+.discovery-rating button:hover:not([aria-pressed="true"]) {
+  background: #e4f3eb;
+}
+.discovery-preview {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  border-top: 1px solid #c8dbd1;
+  padding-top: 12px;
+}
+.discovery-indicators {
+  margin: 22px 0 18px;
+}
+.discovery-rules {
+  margin-top: 15px;
+}
+.discovery-rules > summary {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--green-dark);
+  cursor: pointer;
+}
+.discover-workflow .receipt-grid {
+  grid-template-columns: 1.5fr 1fr 1fr;
+  gap: 10px;
+}
+.discover-workflow .receipt-grid > div {
+  min-height: 0;
+  overflow-wrap: anywhere;
+}
+.discover-workflow .receipt-grid p {
+  font-size: 12px;
+}
+
+/* Keep the company list and its source documents independently scrollable. */
+.discovery-window h2 {
+  font-size: 21px;
+  letter-spacing: -0.035em;
+}
+.discovery-window .discovery-description {
+  font-size: 12px;
+  color: #c5e3d6;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.discovery-window header > div:first-child {
+  min-width: 0;
+}
+.discovery-phase [data-status]::before {
+  content: "";
+  display: inline-block;
+  background: #e8c795;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+  vertical-align: 1px;
+}
+.discovery-phase :is([data-status="complete"], [data-status="running"])::before {
+  background: #a8ebba;
+}
+.discovery-tools,
+.discovery-insight,
+.discovery-reader-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.discovery-tools {
+  flex-wrap: wrap;
+}
+.discovery-tools :is(select, input) {
+  font-size: 12px;
+  background: #fafbf7;
+  height: 34px;
+  min-width: 0;
+}
+.discovery-tools input {
+  width: 194px;
+}
+.discovery-tools select {
+  width: 133px;
+  text-overflow: ellipsis;
+}
+.discovery-insight {
+  padding: 10px 17px;
+  border-bottom: 1px solid #d7e4dc;
+  background: #eff6ef;
+  font-size: 12px;
+  color: var(--green-dark);
+}
+.discovery-insight[data-note="attention"] {
+  color: #815017;
+  background: #faf4e8;
+}
+.discovery-insight span {
+  flex: 1;
+}
+.discovery-window .discovery-insight button:not(.button) {
+  font-weight: 650;
+  background: var(--paper);
+  border-color: #d0dfd5;
+  text-align: center;
+}
+.discovery-window .discovery-insight button:last-child:not(.button) {
+  color: white;
+  background: #19563f;
+  border-color: transparent;
+}
+.discovery-window .discovery-insight button:hover:not(.button) {
+  box-shadow: 0 1px 5px #15433933;
+}
+.discovery-reader {
+  min-width: 0;
+  background: #f5f7f1;
+  border-left: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+}
+.discovery-reader-bar {
+  padding: 8px 17px;
+  color: var(--quiet);
+  font-size: 12px;
+  min-height: 44px;
+  border-bottom: 1px solid var(--line);
+}
+.discovery-reader-bar span {
+  margin-right: 5px;
+}
+.discovery-reader-bar button:not(.button) {
+  color: var(--leaf);
+  border-color: #d9e3db;
+  background: var(--paper);
+  padding: 3px 8px;
+  font-size: 14px;
+}
+.discovery-reader-bar button.discovery-bookmark:not(.button) {
+  font-size: 12px;
+  font-weight: 650;
+  margin-left: auto;
+  padding: 5px 10px;
+}
+.discovery-reader .discovery-evidence {
+  border: 0;
+  max-height: clamp(310px, calc(56vh - 45px), 665px);
+}
+.discovery-window .discovery-list {
+  max-height: clamp(355px, 56vh, 710px);
+}
+.discovery-select select {
+  width: auto;
+  max-width: 124px;
+  font-size: 12px;
+  height: 30px;
+  background: transparent;
+  color: var(--quiet);
+  padding: 0 6px;
+}
+.discovery-select {
+  position: sticky;
+  top: -7px;
+  z-index: 1;
+  background: var(--paper);
+  padding: 4px 7px 8px;
+}
+.discovery-window .discovery-row {
+  margin-bottom: 3px;
+}
+.discovery-window .discovery-row button:not(.button) {
+  align-items: center;
+}
+.discovery-row .discovery-points {
+  display: inline-flex;
+  font-size: 12px;
+  min-width: 28px;
+  justify-content: center;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--quiet);
+  background: #f1f3ef;
+}
+.discovery-row[data-current="true"] .discovery-points {
+  background: #fffefa;
+  color: var(--leaf);
+}
+.discovery-row .discovery-place {
+  font-size: 11px;
+  color: #64796e;
+  -webkit-line-clamp: 1;
+}
+.discovery-window .discovery-identity h3 {
+  font-size: 20px;
+}
+.discovery-window .discovery-ready,
+.discovery-window .discovery-hold {
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+.discovery-window .discovery-score {
+  min-width: 52px;
+  padding: 7px;
+  border: 1px solid #d9e5da;
+  background: #fffefa;
+  border-radius: 10px;
+}
+.discovery-window .discovery-score small {
+  font-size: 10px;
+}
+.discovery-window .discovery-evidence {
+  gap: 15px;
+}
+.discovery-claims details[open] {
+  background: var(--paper);
+  padding: 11px 13px;
+  border-radius: 9px;
+  border: 1px solid #dbe3db;
+}
+.discovery-claims details[open] details {
+  border: 0;
+  padding: 0;
+}
+.discovery-quote {
+  margin: 9px 0 2px;
+  color: #283c32;
+  line-height: 1.55;
+}
+.discovery-quote figcaption {
+  color: #65786d;
+  font-size: 11px;
+}
+.discovery-evidence :is(.discovery-route, .discovery-gaps) p {
+  line-height: 1.5;
+}
+.discovery-evidence .discovery-route summary {
+  color: var(--green-dark);
+}
+.discovery-gaps h4,
+.discovery-gaps p {
+  color: #91511b;
+}
+.discovery-recommendation {
+  border-left: 3px solid #78af94;
+  padding: 2px 0 2px 12px;
+  font-size: 14px;
+}
+.discovery-recommendation summary,
+.discovery-more {
+  font-size: 12px;
+  color: var(--quiet);
+}
+.discovery-more {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.discovery-more p,
+.discovery-more h4,
+.discovery-recommendation details {
+  margin-top: 8px;
+}
+.discovery-window .discovery-evidence > .discovery-actions {
+  position: sticky;
+  bottom: -19px;
+  background: #f4f6ef;
+  padding: 10px 0;
+  border-top: 1px solid #dce2dc;
+  margin-top: -5px;
+}
+@container (max-width: 850px) {
+  .discovery-window .discovery-toolbar {
+    gap: 6px;
+  }
+  .discovery-tools {
+    width: 100%;
+  }
+  .discovery-tools input {
+    flex: 1;
+    max-width: none;
+  }
+  .discovery-insight {
+    flex-wrap: wrap;
+  }
+  .discovery-insight span {
+    flex-basis: 100%;
+  }
+  .discovery-select select {
+    max-width: 116px;
+  }
+}
+@container (max-width: 710px) {
+  .discovery-reader {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .discovery-window .discovery-list {
+    max-height: 260px;
+  }
+  .discovery-reader .discovery-evidence {
+    max-height: none;
+  }
+}

@@ -1,6 +1,18 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  canExpand,
+  type Focus,
+  hasPolicyLead,
+  type List,
+  listFor,
+  lists,
+  type Order,
+  outsideShortlist,
+  type PlanMode,
+  resultsFor
+} from "../lib/discovery";
 import { searchProgress } from "../lib/search";
-import type { LibraryAction, SearchRun, SearchRunAccount } from "../types";
+import type { LibraryAction, SearchBrief, SearchRun, SearchRunAccount } from "../types";
 import { checking, DiscoveryEvidence, signals } from "./DiscoveryEvidence";
 import "./discovery.css";
 
@@ -15,17 +27,15 @@ export interface DiscoveryControls {
   onResume?: () => Promise<void>;
 }
 
-const lists = ["Shortlist", "Checking", "Watchlist", "Excluded"] as const;
-type List = (typeof lists)[number];
-function listFor(item: SearchRunAccount): List {
-  if (item.account.trashedAt) return "Excluded";
-  if (checking(item)) return "Checking";
-  if (item.resultTier === "strong") return "Shortlist";
-  return item.resultTier === "near_match" ? "Watchlist" : "Excluded";
-}
-
 function summary(item: SearchRunAccount, running: boolean) {
   if (item.account.trashedAt) return "In Trash";
+  if (item.account.status === "suppressed") return "Do not contact";
+  if (outsideShortlist(item)) return "Qualified · Outside the shortlist";
+  if (hasPolicyLead(item))
+    return item.matchedFeatures.some((f) => f.ruleId === "tv_related_policy")
+      ? "Pitch or submission instructions · Check eligibility"
+      : "Query policy found · Eligibility unconfirmed";
+  if (item.state === "failed") return item.rejectionReasons[0] || "Website check failed";
   if (checking(item))
     return running
       ? item.state === "researching"
@@ -177,7 +187,9 @@ interface ResultsProps extends DiscoveryControls {
   onCancel: () => void;
   onOpenAccount: (accountId: string, runId: string) => void;
   onLibraryAction: (ids: string[], action: LibraryAction) => void;
-  onEdit: () => void;
+  onEdit: (mode: PlanMode) => void;
+  brief?: SearchBrief;
+  returnToId?: string;
   onReset: () => void;
 }
 
@@ -192,6 +204,8 @@ export function DiscoveryResults({
   onOpenAccount,
   onLibraryAction,
   onEdit,
+  brief,
+  returnToId,
   onReset,
   schedule,
   onSchedule,
@@ -202,31 +216,69 @@ export function DiscoveryResults({
     const bounds = panel.current?.getBoundingClientRect();
     if (bounds && bounds.top < 0) panel.current?.scrollIntoView({ block: "start" });
   }, []);
-  const [list, setList] = useState<List>("Shortlist");
-  const [picked, setPicked] = useState<string | undefined>(
-    () => run.accounts.find((item) => listFor(item) === "Shortlist")?.account.id
-  );
+  // Follow the strongest available group until the user explicitly picks one.
+  const [list, setList] = useState<List>();
+  const [picked, setPicked] = useState(returnToId);
   const [filter, setFilter] = useState("");
+  const [focus, setFocus] = useState<Focus>("all");
+  const [order, setOrder] = useState<Order>("rank");
   const [checked, setChecked] = useState<string[]>([]);
   const [compare, setCompare] = useState(false);
   const [resumeError, setResumeError] = useState<string>();
   const running = run.status === "running";
   const progress = searchProgress(run);
   const needle = filter.trim().toLowerCase();
-  const filtered = run.accounts.filter(({ account }) =>
-    [account.name, account.domain, account.location].some((value) =>
-      value?.toLowerCase().includes(needle)
-    )
-  );
+  const filtered = resultsFor(run.accounts, filter, focus, order);
   const rows = (name: List) => filtered.filter((item) => listFor(item) === name);
   const target = filtered.find((item) => item.account.id === picked);
-  const current = target ? listFor(target) : list;
+  const automatic: List = rows("Shortlist").length
+    ? "Shortlist"
+    : running && rows("Checking").length
+      ? "Checking"
+      : rows("Watchlist").length
+        ? "Watchlist"
+        : rows("Checking").length
+          ? "Checking"
+          : rows("Excluded").length
+            ? "Excluded"
+            : "Shortlist";
+  const current = target ? listFor(target) : (list ?? automatic);
   const visible = rows(current);
   const active = target ?? visible[0];
-  const activeId = active?.account.id;
-  useEffect(() => {
-    if (!picked && activeId) setPicked(activeId);
-  }, [picked, activeId]);
+  const activeIndex = active ? visible.indexOf(active) : -1;
+  const hasFilter = Boolean(needle || focus !== "all");
+  const signalOptions = new Map<string, string>();
+  for (const item of run.accounts) {
+    for (const feature of signals(item)) {
+      if (!feature.ruleId.startsWith("tv_")) signalOptions.set(feature.ruleId, feature.label);
+    }
+  }
+  const policies = tv ? run.accounts.filter(hasPolicyLead).length : 0;
+  const more = run.accounts.filter(outsideShortlist).length;
+  const canWiden = !running && !!run.briefId && canExpand(run.accounts);
+  const title = brief?.segments.length
+    ? [...new Set(brief.segments.map((segment) => segment.label))].join(" & ")
+    : undefined;
+  function narrow(next: Focus, query = filter) {
+    setFocus(next);
+    setFilter(query);
+    setCompare(false);
+    setList(undefined);
+    if (!resultsFor(run.accounts, query, next, order).some((i) => i.account.id === picked))
+      setPicked(undefined);
+  }
+  function choose(item: SearchRunAccount) {
+    setList(listFor(item));
+    setPicked(item.account.id);
+  }
+  function step(delta: number) {
+    const next = visible[activeIndex + delta];
+    if (!next) return;
+    choose(next);
+    panel.current
+      ?.querySelectorAll(".discovery-row")
+      [activeIndex + delta]?.scrollIntoView?.({ block: "nearest" });
+  }
   const selectable = visible
     .filter((item) => !item.account.trashedAt)
     .map((item) => item.account.id);
@@ -264,7 +316,7 @@ export function DiscoveryResults({
       onOpenAccount={onOpenAccount}
     />
   );
-  const empty = needle
+  const empty = hasFilter
     ? "No companies match this filter in this list."
     : current === "Shortlist"
       ? running
@@ -279,16 +331,31 @@ export function DiscoveryResults({
     <section className="discovery-window" aria-label="Search results" ref={panel}>
       <header>
         <div>
-          <small>Discover · {tv ? "TV query policies" : "Company research"}</small>
-          <h2>{run.query}</h2>
+          <small>
+            {tv ? "TV query policies" : "Company research"}
+            {brief?.geography && <> · {brief.geography}</>}
+          </small>
+          <h2>{title || run.query}</h2>
+          {title && (
+            <p className="discovery-description" title={run.query}>
+              {run.query}
+            </p>
+          )}
         </div>
         <div className="discovery-phase">
-          <strong role="status">{status}</strong>
+          <strong role="status" data-status={run.status}>
+            {status}
+          </strong>
           <small>
             {run.researchedCount} of {run.candidateCount || run.progressTotal} checked · Up to{" "}
             {run.resultLimit} matches
           </small>
         </div>
+        {!running && run.briefId && (
+          <button type="button" disabled={Boolean(busy)} onClick={() => onEdit("repeat")}>
+            Review &amp; run again
+          </button>
+        )}
         {running && (
           <button type="button" disabled={busy === "cancel-run"} onClick={onCancel}>
             Cancel search
@@ -312,18 +379,99 @@ export function DiscoveryResults({
             </button>
           ))}
         </fieldset>
-        <input
-          type="search"
-          aria-label="Filter companies"
-          placeholder="Filter by company or location"
-          value={filter}
-          onChange={(event) => {
-            setList(current);
-            setFilter(event.target.value);
-            setCompare(false);
-          }}
-        />
+        <div className="discovery-tools">
+          <input
+            type="search"
+            aria-label="Filter companies"
+            placeholder="Company, place or signal"
+            value={filter}
+            onChange={(event) => narrow(focus, event.target.value)}
+          />
+          <select
+            aria-label="Filter by evidence"
+            value={focus}
+            onChange={(event) => narrow(event.target.value as Focus)}
+          >
+            <option value="all">All results</option>
+            {tv && <option value="policies">TV policies to review</option>}
+            <option value="qualified">Qualified on watchlist</option>
+            <option value="gaps">Missing evidence</option>
+            <option value="saved">Saved or starred</option>
+            <option value="website">Has website</option>
+            <option value="retry">Failed checks</option>
+            {signalOptions.size > 0 && (
+              <optgroup label="Matched signals">
+                {Array.from(signalOptions, ([id, label]) => (
+                  <option key={id} value={`signal:${id}`}>
+                    {label}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+          {hasFilter && (
+            <button type="button" onClick={() => narrow("all", "")}>
+              Clear filters
+            </button>
+          )}
+        </div>
       </div>
+      {!running && !hasFilter && more > 0 && (
+        <div className="discovery-insight">
+          <span>
+            <b>
+              {more} more {more === 1 ? "company passed" : "companies passed"} the checks.
+            </b>{" "}
+            The score range or result limit kept {more === 1 ? "it" : "them"} on the watchlist.
+          </span>
+          <button type="button" onClick={() => narrow("qualified", "")}>
+            See qualified
+          </button>
+          {canWiden && (
+            <button type="button" disabled={!!busy} onClick={() => onEdit("expand")}>
+              Review wider shortlist
+            </button>
+          )}
+        </div>
+      )}
+      {!running && !hasFilter && !more && policies > 0 && (
+        <div className="discovery-insight">
+          <span>
+            <b>
+              {policies} {policies === 1 ? "producer has" : "producers have"} policies to review.
+            </b>{" "}
+            Open query permission is still unconfirmed.
+          </span>
+          <button type="button" onClick={() => narrow("policies", "")}>
+            Review policies
+          </button>
+        </div>
+      )}
+      {!running &&
+        !hasFilter &&
+        !more &&
+        !policies &&
+        !rows("Shortlist").length &&
+        run.accounts.length > 0 && (
+          <div className="discovery-insight" data-note="attention">
+            <span>
+              <b>No shortlisted companies yet.</b>{" "}
+              {rows("Watchlist").length
+                ? "Review the strongest partial matches and what still needs checking."
+                : unchecked
+                  ? "Some evidence checks are unfinished."
+                  : "Check the exclusion reasons and source coverage before searching again."}
+            </span>
+          </div>
+        )}
+      {focus === "qualified" && canWiden && (
+        <div className="discovery-insight">
+          <span>Outreach stays on hold until a company makes the shortlist.</span>
+          <button type="button" disabled={!!busy} onClick={() => onEdit("expand")}>
+            Review wider shortlist
+          </button>
+        </div>
+      )}
       {selected.length > 0 && (
         <div className="discovery-actions discovery-bulk">
           <strong>
@@ -373,7 +521,15 @@ export function DiscoveryResults({
                 >
                   {all ? "Clear visible selection" : "Select all visible matches"}
                 </button>
-                <small>Check two to compare</small>
+                <select
+                  value={order}
+                  aria-label="Sort companies"
+                  onChange={(event) => setOrder(event.target.value as Order)}
+                >
+                  <option value="rank">Best match</option>
+                  <option value="evidence">Most signals</option>
+                  <option value="name">Name A–Z</option>
+                </select>
               </div>
             )}
             {visible.map((item) => {
@@ -401,13 +557,35 @@ export function DiscoveryResults({
                     type="button"
                     aria-label={`${account.name} · ${summary(item, running)}`}
                     aria-pressed={active?.account.id === account.id}
-                    onClick={() => {
-                      setList(current);
-                      setPicked(account.id);
+                    onClick={() => choose(item)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+                      event.preventDefault();
+                      const row = event.currentTarget.parentElement;
+                      const next =
+                        event.key === "ArrowDown"
+                          ? row?.nextElementSibling
+                          : row?.previousElementSibling;
+                      const button =
+                        next?.querySelector<HTMLButtonElement>(".discovery-row > button");
+                      button?.click();
+                      button?.focus();
                     }}
                   >
                     <strong>{account.name}</strong>
-                    {item.score != null && <span>{item.score}</span>}
+                    {item.score != null && !checking(item) && (
+                      <span className="discovery-points">{item.score}</span>
+                    )}
+                    {(account.location || account.savedAt || account.favoritedAt) && (
+                      <small className="discovery-place">
+                        {[
+                          account.favoritedAt ? "★ Favorite" : account.savedAt ? "Saved" : null,
+                          account.location
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </small>
+                    )}
                     <small>{summary(item, running)}</small>
                   </button>
                 </div>
@@ -416,10 +594,58 @@ export function DiscoveryResults({
             {!active && <p>{empty}</p>}
           </section>
           {active ? (
-            inspect(active)
+            <div className="discovery-reader">
+              <div className="discovery-reader-bar">
+                <span>
+                  {activeIndex + 1} of {visible.length} · {current}
+                </span>
+                {visible.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      aria-label="Previous company"
+                      disabled={!activeIndex}
+                      onClick={() => step(-1)}
+                    >
+                      ←
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Next company"
+                      disabled={activeIndex === visible.length - 1}
+                      onClick={() => step(1)}
+                    >
+                      →
+                    </button>
+                  </>
+                )}
+                {!active.account.trashedAt && (
+                  <button
+                    type="button"
+                    className="discovery-bookmark"
+                    disabled={!!busy}
+                    onClick={() =>
+                      onLibraryAction(
+                        [active.account.id],
+                        active.account.savedAt ? "unsave" : "save"
+                      )
+                    }
+                  >
+                    {active.account.favoritedAt
+                      ? "Remove saved & favorite"
+                      : active.account.savedAt
+                        ? "Remove from saved"
+                        : "Save prospect"}
+                  </button>
+                )}
+              </div>
+              {inspect(active)}
+            </div>
           ) : (
             <div className="discovery-empty">
-              {!run.accounts.length && !running ? (
+              {hasFilter ? (
+                <p>Change your filter to see other companies.</p>
+              ) : !run.accounts.length && !running ? (
                 <p>
                   No automatic candidates were returned. Try a different geography or import company
                   websites.
@@ -471,7 +697,7 @@ export function DiscoveryResults({
                 type="button"
                 className="button secondary"
                 disabled={Boolean(busy)}
-                onClick={onEdit}
+                onClick={() => onEdit("rescore")}
               >
                 {tv ? "Edit boundaries and re-score" : "Edit signals and re-score"}
               </button>

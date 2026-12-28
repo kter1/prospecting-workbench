@@ -4,7 +4,7 @@ import { openExternal } from "../lib/external";
 import { safePublicWebsite } from "../lib/search";
 import type { Evidence, ProspectPackage, SalesPlay } from "../types";
 import { type Detail, workspace } from "../workspace";
-import { isCurrent, Quotes } from "./DiscoveryEvidence";
+import { isCurrent, Quotes } from "./EvidenceSources";
 
 type Channel = "Email" | "Form" | "Call";
 interface Route {

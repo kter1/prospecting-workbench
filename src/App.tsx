@@ -423,7 +423,7 @@ function App() {
                 : view === "discover"
                   ? activeRun
                     ? "Search results"
-                    : "Describe what you sell"
+                    : "Discover"
                   : view === "setup"
                     ? "Offer, compliance, and sources"
                     : "Evidence before outreach"}
@@ -627,6 +627,7 @@ function App() {
             recentRuns={snapshot?.searchRuns ?? []}
             requestConfirm={setConfirmRequest}
             activeRun={activeRun}
+            returnToId={activeRun && selectedRunId === activeRun.id ? selectedId : undefined}
             passes={inbox.passes}
             schedule={inbox.schedules.find((s) => s.briefId === activeRun?.briefId)}
             onSchedule={
@@ -663,11 +664,7 @@ function App() {
               withBusy("search-run", async () => {
                 const run = await api.startSearchRun(brief, reuseFrom);
                 setActiveRun(run);
-                setNotice(
-                  reuseFrom
-                    ? "Re-scoring the earlier candidates with your edited signals."
-                    : "Discovery started. Evidence-backed candidates will appear progressively."
-                );
+                setNotice(undefined);
               })
             }
             onCancel={() =>

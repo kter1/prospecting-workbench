@@ -81,6 +81,16 @@
     await click("Build search plan");
     await wait("reviewing the unapproved plan", () => one(".search-receipt .lane-list strong"));
     check(!one(".discovery-window"), "Search started before review");
+    const ranges = document.querySelectorAll(".discovery-rating button");
+    check(
+      ranges.length === 3 && ranges[0].getAttribute("aria-pressed") === "true",
+      "Missing shortlist defaults"
+    );
+    ranges[2].click();
+    await wait(
+      "checking wider range before approval",
+      () => ranges[2].getAttribute("aria-pressed") === "true" && !one(".discovery-window")
+    );
     if (tv) {
       check(
         one(".discovery-policy") && /scripts or attachments/i.test(text(one(".discovery-policy"))),
@@ -121,7 +131,20 @@
       if (!contact.parentElement.open) contact.click();
       check(contact.parentElement.querySelector("blockquote"), "Contact citation is missing");
     }
-    await report(`${company} shortlisted with cited website evidence`);
+    await input('[aria-label="Filter companies"]', "unmatched-company");
+    await wait(
+      "hiding unrelated results",
+      () => !one(".discovery-row") && !one(".discovery-evidence")
+    );
+    await click("Clear filters", ".discovery-tools");
+    // Imported seeds start saved. Exercise both bookmark transitions.
+    await click("Remove from saved", ".discovery-reader-bar");
+    await click("Save prospect", ".discovery-reader-bar");
+    await wait(
+      "verifying saved prospect and cited route",
+      () => button("Remove from saved", ".discovery-reader-bar") && one(".discovery-route")
+    );
+    await report(`${company} shortlisted, filtered and saved with cited website evidence`);
     await click("Open prospect", ".discovery-evidence");
     await wait(
       "opening the current company and its reviewed route",

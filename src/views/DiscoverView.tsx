@@ -1,8 +1,9 @@
 import type { FormEvent } from "react";
 import { useEffect, useRef, useState } from "react";
-import { api } from "../api";
+import { api, isDesktopRuntime } from "../api";
 import { Badge } from "../components/Badge";
 import type { ConfirmRequest } from "../components/ConfirmDialog";
+import { type PlanMode, shortlistPreview, widerPlan } from "../lib/discovery";
 import { openExternal } from "../lib/external";
 import { splitList } from "../lib/format";
 import {
@@ -21,6 +22,7 @@ import type {
   SearchRunSummary
 } from "../types";
 import { type DiscoveryControls, DiscoveryResults } from "./DiscoveryResults";
+import { DiscoveryScope } from "./DiscoveryScope";
 
 const RULE_VERDICT: Record<string, string> = {
   not_discriminating: "fired on almost every candidate, so it is not telling them apart",
@@ -49,6 +51,7 @@ function RuleHealth({ rates }: { rates: NonNullable<SearchRun["ruleHealth"]> }) 
 export function DiscoverView({
   capabilities,
   recentRuns,
+  returnToId,
   activeRun,
   busy,
   requestConfirm,
@@ -74,6 +77,7 @@ export function DiscoverView({
   capabilities: DashboardSnapshot["sourceCapabilities"];
   recentRuns: SearchRunSummary[];
   activeRun?: SearchRun;
+  returnToId?: string;
   busy?: string;
   onInterpret: (
     query: string,
@@ -110,24 +114,50 @@ export function DiscoverView({
   const [sizeInput, setSizeInput] = useState("");
   const [exclusionInput, setExclusionInput] = useState("");
   const [suggestionStatus, setSuggestionStatus] = useState<string>();
-  const [rescoreFrom, setRescoreFrom] = useState<SearchRun>();
+  const [savedBrief, setSavedBrief] = useState<SearchBrief>();
+  const [revision, setRevision] = useState<{ mode: PlanMode; run: SearchRun }>();
+  const rescoreFrom = revision?.mode === "repeat" ? undefined : revision?.run;
   const tv = brief?.segments.some((segment) => segment.id === "tv_production") ?? false;
-  const showPlan = (next: SearchBrief, previous?: SearchRun) => {
-    setRescoreFrom(previous);
+  const showPlan = (next: SearchBrief, previous?: typeof revision) => {
+    setRevision(previous);
     setSuggestionStatus(undefined);
     setSizeInput(next.companySizes.join(", "));
     setExclusionInput(next.exclusions.join("\n"));
     setBrief(next);
   };
   const planRef = useRef<HTMLElement>(null);
+  const briefId = activeRun?.briefId;
+  const currentBrief =
+    briefId && brief?.id === briefId
+      ? brief
+      : briefId && savedBrief?.id === briefId
+        ? savedBrief
+        : undefined;
 
-  // The plan compiles instantly and offline, and renders below the prompt. On a
-  // short window that put it off-screen, so submitting looked like it did
-  // nothing at all. Move focus and view to the plan the moment it exists.
+  useEffect(() => {
+    if (!isDesktopRuntime || !briefId || currentBrief) return;
+    let active = true;
+    api
+      .getSearchBrief(briefId)
+      .then((result) => {
+        if (active && result.id === briefId) setSavedBrief(result);
+      })
+      .catch(() => {
+        /* Legacy runs can still be inspected without a saved plan. */
+      });
+    return () => {
+      active = false;
+    };
+  }, [briefId, currentBrief]);
+
+  // The approval step replaces the composer. Focus it without moving the
+  // app header offscreen when the user is already at the top.
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the plan or run identity so edits to it do not re-run this
   useEffect(() => {
     if (!brief) return;
-    planRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if ((planRef.current?.getBoundingClientRect().top ?? 0) < 0) {
+      planRef.current?.scrollIntoView({ block: "start" });
+    }
     planRef.current?.focus({ preventScroll: true });
   }, [brief?.id]);
 
@@ -136,7 +166,7 @@ export function DiscoverView({
   // overwrite a rule the user has already edited.
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the plan or run identity so edits to it do not re-run this
   useEffect(() => {
-    if (!brief || tv || rescoreFrom || brief.interpreter === "browser_preview") return;
+    if (activeRun || !brief || tv || revision || brief.interpreter === "browser_preview") return;
     const planId = brief.id;
     let current = true;
     setSuggestionStatus("Asking the local model for signals specific to your product…");
@@ -165,7 +195,7 @@ export function DiscoverView({
     return () => {
       current = false;
     };
-  }, [brief?.id]);
+  }, [brief?.id, activeRun?.id]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the plan or run identity so edits to it do not re-run this
   useEffect(() => {
@@ -211,15 +241,18 @@ export function DiscoverView({
     }
   };
 
-  // Re-open the finished run's plan for editing, keeping its candidates.
-  const editAndRescore = async (finished: SearchRun) => {
+  // Both a refresh and a re-score go back through explicit plan approval.
+  const editPlan = async (finished: SearchRun, mode: PlanMode) => {
     try {
-      const previous = await api.getSearchBrief(finished.briefId);
+      setLocalError(undefined);
+      // Start from the approved rules even if a suggestion arrived during launch.
+      const saved = await api.getSearchBrief(finished.briefId);
+      const previous = mode === "expand" ? widerPlan(saved, finished.accounts) : saved;
       setQuery(previous.query);
       setGeography(previous.geography);
       setResultLimit(previous.resultLimit);
       setProductWebsite("");
-      showPlan({ ...previous, id: crypto.randomUUID(), approved: false }, finished);
+      showPlan({ ...previous, id: crypto.randomUUID(), approved: false }, { mode, run: finished });
       onClearRun();
     } catch (reason) {
       setLocalError(String(reason));
@@ -264,12 +297,15 @@ export function DiscoverView({
   const invalid =
     sizeError ||
     !brief?.geography.trim() ||
+    ![brief.resultLimit, brief.qualificationThreshold, brief.qualityBand].every(Number.isInteger) ||
+    brief.resultLimit < 1 ||
+    brief.resultLimit > 50 ||
     brief.qualificationThreshold < 1 ||
     brief.qualificationThreshold > 100 ||
     brief.qualityBand < 0 ||
     brief.qualityBand > 20;
   const discardPlan = () => {
-    setRescoreFrom(undefined);
+    setRevision(undefined);
     setBrief(undefined);
     setLocalError(undefined);
   };
@@ -279,11 +315,12 @@ export function DiscoverView({
   };
   const forTV =
     run &&
-    (run.briefId === brief?.id
-      ? tv
+    (currentBrief
+      ? currentBrief.segments.some((segment) => segment.id === "tv_production")
       : run.accounts.some((item) =>
           item.matchedFeatures.some((feature) => feature.ruleId.startsWith("tv_"))
         ) || /\b(tv|television)\b/i.test(run.query));
+  const preview = rescoreFrom && brief ? shortlistPreview(rescoreFrom.accounts, brief) : undefined;
   const inspectSeeds = () => {
     if (brief && onImportForSearch) {
       void onImportForSearch(raw, { ...brief, approved: true }).catch((reason) =>
@@ -307,88 +344,122 @@ export function DiscoverView({
             onCancel={onCancel}
             onOpenAccount={onOpenAccount}
             onLibraryAction={onLibraryAction}
-            onEdit={() => void editAndRescore(run)}
+            onEdit={(mode) => void editPlan(run, mode)}
+            brief={currentBrief}
+            returnToId={returnToId}
             onReset={reset}
           />
           {!forTV && run.status !== "running" && <RuleHealth rates={run.ruleHealth ?? []} />}
         </>
       )}
-      <section className={run ? "prompt-hero panel discovery-next" : "prompt-hero panel"}>
-        <h2>{run ? "Plan another search" : "Which companies should we look for?"}</h2>
-        <p>
-          Describe your audience and what you need to verify. Review the plan before searching
-          public sources.
-        </p>
-        {!run && !brief && (
-          <div className="discovery-examples">
-            <span>Try an example</span>
-            <button
-              type="button"
-              onClick={() =>
-                setQuery("I sell an AI receptionist to small plumbing and HVAC businesses")
-              }
-            >
-              AI receptionist for trades
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setQuery("Find production companies that take open queries for TV shows")
-              }
-            >
-              Open TV queries
-            </button>
-          </div>
-        )}
-        <form onSubmit={interpret} onChange={discardPlan} className="prompt-form">
-          <textarea
-            aria-label="What you sell and who buys it"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            required
-            minLength={12}
-            placeholder="I sell a voice intake system to businesses that depend on inbound calls. Find companies showing evidence of after-hours, appointment, consultation, intake, or dispatch workflows."
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey) {
-                event.preventDefault();
-                event.currentTarget.form?.requestSubmit();
-              }
-            }}
-          />
-          <div className="prompt-controls">
-            <input
-              aria-label="Optional product website"
-              value={productWebsite}
-              onChange={(event) => setProductWebsite(event.target.value)}
-              placeholder="Optional product website"
+      {(!run || run.status === "running") && !brief && (
+        <section
+          className={run ? "prompt-hero panel discovery-next" : "prompt-hero panel discovery-start"}
+        >
+          {!run && <DiscoveryScope />}
+          <h2>{run ? "Plan another search" : "Who do you want to reach?"}</h2>
+          <p>
+            Describe the audience and what would make a good match. You’ll review the plan before
+            any websites are checked.
+          </p>
+          <form onSubmit={interpret} onChange={discardPlan} className="prompt-form">
+            <textarea
+              aria-label="What you sell and who buys it"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              required
+              minLength={12}
+              placeholder="Find small plumbing and HVAC companies that book by phone and offer emergency service. I sell an AI receptionist."
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  event.currentTarget.form?.requestSubmit();
+                }
+              }}
             />
-            <input
-              aria-label="Search geography"
-              value={geography}
-              onChange={(event) => setGeography(event.target.value)}
-              placeholder="United States"
-            />
-            <select
-              aria-label="Result limit"
-              value={resultLimit}
-              onChange={(event) => setResultLimit(Number(event.target.value))}
-            >
-              <option value={10}>Up to 10 strong matches</option>
-              <option value={25}>Up to 25 strong matches</option>
-              <option value={50}>Up to 50 strong matches</option>
-            </select>
-            <button type="submit" className="button primary" disabled={interpreting}>
-              {interpreting ? "Building plan…" : "Build search plan"}
-            </button>
-          </div>
-        </form>
-        {localError && (
-          <div className="alert error">
-            <strong>Could not continue</strong>
-            <span>{localError}</span>
-          </div>
-        )}
-      </section>
+            <div className="prompt-controls">
+              <label>
+                Where
+                <input
+                  aria-label="Search geography"
+                  value={geography}
+                  required
+                  onChange={(event) => setGeography(event.target.value)}
+                  placeholder="City and state, or United States"
+                />
+              </label>
+              <label>
+                Shortlist size
+                <select
+                  aria-label="Result limit"
+                  value={resultLimit}
+                  onChange={(event) => setResultLimit(Number(event.target.value))}
+                >
+                  {[10, 25, 50].map((n) => (
+                    <option key={n} value={n}>
+                      Up to {n} matches
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Product website <span>Optional</span>
+                <input
+                  aria-label="Optional product website"
+                  value={productWebsite}
+                  onChange={(event) => setProductWebsite(event.target.value)}
+                  placeholder="yourcompany.com"
+                />
+              </label>
+              <button
+                type="submit"
+                className="button primary"
+                disabled={interpreting || Boolean(busy)}
+              >
+                {interpreting ? "Building plan…" : "Build search plan"}
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none">
+                  <path
+                    d="M2 8h12m-5-5 5 5-5 5"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          </form>
+          {!run && (
+            <div className="discovery-examples">
+              <span>Try an example</span>
+              {[
+                [
+                  "AI receptionist for trades",
+                  "I sell an AI receptionist to small plumbing and HVAC businesses"
+                ],
+                [
+                  "Open TV queries",
+                  "Find production companies that take open queries for TV shows"
+                ],
+                [
+                  "Restaurant scheduling",
+                  "I sell shift scheduling software to restaurants with hourly staff"
+                ]
+              ].map(([label, example]) => (
+                <button type="button" key={label} onClick={() => setQuery(example)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+      {localError && (
+        <div className="alert error" role="alert">
+          <strong>Could not continue</strong>
+          <span>{localError}</span>
+        </div>
+      )}
 
       {brief && !run && (
         <section
@@ -413,6 +484,41 @@ export function DiscoverView({
             in <strong>{brief.geography}</strong>, and keeping up to{" "}
             <strong>{brief.resultLimit}</strong> that public evidence actually supports.
           </p>
+          <div className="discovery-rating">
+            <div>
+              <strong>Shortlist range</strong>
+              <p>
+                Require a score of at least {brief.qualificationThreshold} and all evidence checks.
+                Keep matches within {brief.qualityBand} points of the top score.
+              </p>
+            </div>
+            <fieldset aria-label="Shortlist range">
+              {[
+                [4, "Tight"],
+                [10, "Balanced"],
+                [20, "Wide"]
+              ].map(([points, label]) => (
+                <button
+                  type="button"
+                  key={points}
+                  aria-pressed={brief.qualityBand === points}
+                  onClick={() => setBrief({ ...brief, qualityBand: Number(points) })}
+                >
+                  {label}
+                  <small>{points} pts</small>
+                </button>
+              ))}
+            </fieldset>
+            {preview && preview.best > 0 && (
+              <div role="status" className="discovery-preview">
+                <b>
+                  {rescoreFrom?.strongCount} → {preview.count} shortlisted
+                </b>{" "}
+                using the last assessment. Estimated cutoff {preview.cutoff} of 100. New evidence or
+                rule edits can change this.
+              </div>
+            )}
+          </div>
           <div className="receipt-actions primary-first">
             {automatic ? (
               <button
@@ -438,13 +544,28 @@ export function DiscoverView({
           </div>
           {rescoreFrom ? (
             <p className="alert">
-              Re-score the same {rescoreFrom.accounts.length} companies. Reuse available cached
-              pages and check missing or expired pages online.
+              Re-score the same {rescoreFrom.accounts.length} companies.{" "}
+              {tv
+                ? "Recheck current producer policies online."
+                : "Reuse available cached pages and check missing or expired pages online."}
             </p>
           ) : (
             <p className="muted">
               {coverageLabel(brief)}. Starting a search visits public websites.
             </p>
+          )}
+          {!tv && brief.positiveSignals.length > 0 && (
+            <section className="discovery-indicators">
+              <h3>Evidence to look for</h3>
+              <div className="chip-row">
+                {brief.positiveSignals.map((rule) => (
+                  <span key={rule.id} className="chip">
+                    {rule.label}
+                    {rule.hardGate ? " · Required" : ""}
+                  </span>
+                ))}
+              </div>
+            </section>
           )}
           <div className="receipt-grid">
             <div>
@@ -516,11 +637,14 @@ export function DiscoverView({
                         : "Leave blank to allow any business size."}
                 </span>
               </label>
-              <SignalEditor
-                rules={brief.positiveSignals}
-                status={suggestionStatus}
-                onChange={(positiveSignals) => setBrief({ ...brief, positiveSignals })}
-              />
+              <details className="discovery-rules">
+                <summary>Review and edit signals · {brief.positiveSignals.length}</summary>
+                <SignalEditor
+                  rules={brief.positiveSignals}
+                  status={suggestionStatus}
+                  onChange={(positiveSignals) => setBrief({ ...brief, positiveSignals })}
+                />
+              </details>
             </>
           )}
           {passes.length > 0 && (
@@ -560,7 +684,8 @@ export function DiscoverView({
           )}
           {invalid && (
             <p role="alert">
-              Review the employee count, geography, threshold and score span before starting.
+              Review the employee count, geography, threshold, score range and shortlist limit
+              before starting.
             </p>
           )}
           <div className="lane-list">
@@ -617,6 +742,18 @@ export function DiscoverView({
                   value={brief.qualityBand}
                   onChange={(event) =>
                     setBrief({ ...brief, qualityBand: Number(event.target.value) })
+                  }
+                />
+              </label>
+              <label>
+                Shortlist limit
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={brief.resultLimit}
+                  onChange={(event) =>
+                    setBrief({ ...brief, resultLimit: Number(event.target.value) })
                   }
                 />
               </label>
@@ -677,7 +814,7 @@ export function DiscoverView({
         </section>
       )}
 
-      {!run && recentRuns.length > 0 && (
+      {!run && !brief && recentRuns.length > 0 && (
         <section className="panel">
           <div className="section-heading">
             <div>
@@ -704,8 +841,11 @@ export function DiscoverView({
                 <span>
                   <strong>{item.query}</strong>
                   <small>
-                    {item.strongCount} strong · {item.qualifiedCount} qualified · {item.reviewCount}{" "}
-                    review
+                    {item.strongCount} shortlisted · {item.qualifiedCount} qualified overall ·{" "}
+                    {item.reviewCount} for review
+                    {Number.isFinite(Date.parse(item.startedAt)) && (
+                      <> · {new Date(item.startedAt).toLocaleDateString()}</>
+                    )}
                   </small>
                 </span>
                 <Badge>{item.status}</Badge>
@@ -716,7 +856,7 @@ export function DiscoverView({
       )}
 
       <details className="alternate-routes panel">
-        <summary>Seeded and source-specific discovery</summary>
+        <summary>Import companies or search a public directory</summary>
         <div className="page-grid discover-grid">
           <section>
             <h3>Import domains or CSV</h3>

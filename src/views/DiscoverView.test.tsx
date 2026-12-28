@@ -409,3 +409,145 @@ describe("DiscoverView", () => {
     ]);
   });
 });
+
+describe("Shortlist review", () => {
+  beforeEach(() => {
+    vi.spyOn(api, "getProspectPackage").mockImplementation(async (id) => pkg(id));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  function scored(name: string, score: number) {
+    const item = withClaim(name);
+    item.score = score;
+    item.resultTier = score >= 90 ? "strong" : "near_match";
+    item.assessment = {
+      total: score,
+      icpFit: 90,
+      signalRelevance: 90,
+      personaFit: 0,
+      evidenceContactability: 100,
+      reasons: [{ text: "Weekend hours", evidenceIds: ["cited"] }],
+      hardGates: [{ label: "Published business contact", status: "pass", reason: "Checked" }]
+    };
+    return item;
+  }
+  it("follows early results until a user picks a company, then preserves it when ranks change", async () => {
+    const updating = { status: "running" as const, completedAt: undefined };
+    const { user, update } = setup({
+      activeRun: run({ ...updating, accounts: [{ ...withClaim("One"), state: "researching" }] })
+    });
+    expect(screen.getByRole("region", { name: "Checking" })).toBeVisible();
+    const one = scored("One", 76);
+    const two = scored("Two", 94);
+    update({ activeRun: run({ ...updating, accounts: [two, one] }) });
+    expect(screen.getByRole("article", { name: "Two" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Watchlist 1" }));
+    update({ activeRun: run({ accounts: [two, scored("One", 91)] }) });
+    expect(screen.getByRole("article", { name: "One" })).toBeVisible();
+  });
+
+  it("distinguishes qualified leads from missing evidence and previews a wider range before re-scoring", async () => {
+    const previous = buildBrowserPreviewBrief(QUERY, "Texas", 10);
+    vi.spyOn(api, "getSearchBrief").mockResolvedValue(previous);
+    const unknown = scored("Unconfirmed", 84);
+    if (unknown.assessment) unknown.assessment.hardGates[0].status = "unknown";
+    const held = scored("Held", 83);
+    held.account.status = "suppressed";
+    const { user, onStart, update } = setup({
+      activeRun: run({
+        accounts: [
+          scored("Strong", 94),
+          scored("Eligible", 79),
+          unknown,
+          held,
+          { ...scored("Low", 84), evidenceConfidence: "low" },
+          candidate("Ineligible", "near_match", 86)
+        ]
+      })
+    });
+    await user.click(screen.getByRole("button", { name: "See qualified" }));
+    expect(screen.getByRole("article", { name: "Eligible" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Watchlist 1" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    await user.click(screen.getByRole("button", { name: "Review wider shortlist" }));
+    update({ activeRun: undefined });
+    expect(await screen.findByText("1 → 2 shortlisted")).toBeVisible();
+    expect(onStart).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Tight/ }));
+    expect(screen.getByText("1 → 1 shortlisted")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /Wide/ }));
+    await user.click(screen.getByRole("button", { name: "Re-score 6 candidates" }));
+    expect(onStart).toHaveBeenCalledWith(
+      expect.objectContaining({ qualityBand: 20, qualificationThreshold: 70, approved: true }),
+      "run-1"
+    );
+  });
+  it("surfaces cited TV policy leads separately from permission and generic directory hits", async () => {
+    const producer = candidate("Film House", "near_match", 40);
+    producer.matchedFeatures.push({
+      ...withClaim("Example").matchedFeatures[0],
+      ruleId: "tv_related_policy",
+      component: "policy",
+      label: "Check the pitch process."
+    });
+    const { user } = setup({
+      activeRun: run({
+        query: "TV producers accepting open queries",
+        strongCount: 0,
+        accounts: [candidate("Directory Studio", "near_match", 42), producer]
+      })
+    });
+    expect(screen.getByRole("article", { name: "Film House" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Review policies" }));
+    expect(screen.getByRole("button", { name: "Watchlist 1" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    expect(screen.queryByText("Directory Studio")).toBeNull();
+    expect(screen.queryByText("Ready to review")).toBeNull();
+    expect(screen.getByRole("button", { name: "Shortlist 0" })).toBeVisible();
+  });
+
+  it("supports keyboard navigation, filtering across fields and saving the visible prospect", async () => {
+    const north = withClaim("North");
+    north.account.location = "Denver";
+    const save = vi.fn();
+    const { user } = setup({
+      onLibraryAction: save,
+      activeRun: run({ accounts: [north, withClaim("East")] })
+    });
+    const sort = screen.getByRole("combobox", { name: "Sort companies" });
+    await user.selectOptions(sort, "name");
+    const east = screen.getByRole("button", { name: /^East ·/ });
+    fireEvent.keyDown(east, { key: "ArrowDown" });
+    expect(screen.getByRole("article", { name: "North" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Previous company" }));
+    expect(screen.getByRole("article", { name: "East" })).toBeVisible();
+    await user.type(screen.getByRole("searchbox"), "denver weekend");
+    await user.click(screen.getByRole("button", { name: "Save prospect" }));
+    expect(save).toHaveBeenCalledWith(["North"], "save");
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByRole("button", { name: "Shortlist 2" })).toBeVisible();
+  });
+
+  it("uses the original query for a fresh approved run without reusing candidates", async () => {
+    const original = buildBrowserPreviewBrief(QUERY, "Texas", 10);
+    original.discoveryLanes[0].mode = "automatic";
+    original.interpreter = "manual_rules";
+    const suggest = vi.spyOn(api, "suggestSignalRules");
+    vi.spyOn(api, "getSearchBrief").mockResolvedValue(original);
+    const { user, update, onStart } = setup({ activeRun: run({ accounts: [] }) });
+    await user.click(screen.getByRole("button", { name: "Review & run again" }));
+    update({ activeRun: undefined });
+    expect(suggest).not.toHaveBeenCalled();
+    expect(onStart).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Start search for up to/ }));
+    expect(onStart).toHaveBeenCalledWith(
+      expect.objectContaining({ query: QUERY, approved: true, geography: "Texas" }),
+      undefined
+    );
+  });
+});
