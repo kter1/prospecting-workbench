@@ -47,6 +47,17 @@ pub(super) const PAGE_REUSE_HOURS: i64 = 24;
 /// How long a cached page is kept at all.
 pub(super) const PAGE_RETENTION_DAYS: i64 = 7;
 
+// Earlier snapshots store an array of links without their passive contact data.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum PageLinks {
+    WithContacts {
+        links: Vec<String>,
+        contacts: Vec<crate::research::contacts::ContactBlock>,
+    },
+    Plain(Vec<String>),
+}
+
 pub fn cached_page(
     connection: &Connection,
     account_id: &str,
@@ -97,8 +108,12 @@ pub fn cached_page(
     if !fresh {
         return Ok(None);
     }
-    let links = serde_json::from_str::<Vec<String>>(&links_json)
-        .unwrap_or_default()
+    let (links, contact_blocks) = match serde_json::from_str(&links_json) {
+        Ok(PageLinks::WithContacts { links, contacts }) => (links, Some(contacts)),
+        Ok(PageLinks::Plain(links)) => (links, None),
+        Err(_) => return Ok(None),
+    };
+    let links = links
         .iter()
         .filter_map(|link| url::Url::parse(link).ok())
         .collect();
@@ -107,6 +122,7 @@ pub fn cached_page(
         title,
         text,
         links,
+        contact_blocks,
         etag,
         modified_at,
         technologies: serde_json::from_str(&technologies).unwrap_or_default(),
@@ -121,7 +137,18 @@ pub fn store_page(
     url: &str,
     page: &FetchResult,
 ) -> AppResult<()> {
-    let links = page.links.iter().map(url::Url::as_str).collect::<Vec<_>>();
+    let links = page
+        .links
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let links = match &page.contact_blocks {
+        Some(contacts) => PageLinks::WithContacts {
+            links,
+            contacts: contacts.clone(),
+        },
+        None => PageLinks::Plain(links),
+    };
     connection.execute(
         "INSERT INTO page_cache(account_id,url,final_url,title,text,links_json,etag,modified_at,fetched_at,technologies_json,tv_form)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)

@@ -198,3 +198,61 @@ fn category_and_site_filters_are_conservative() {
         Some("https://www.example.org/")
     );
 }
+
+#[tokio::test]
+#[ignore = "anonymous public source feasibility check, outputs only aggregate counts"]
+async fn live_registry_feasibility() {
+    use std::collections::HashSet;
+    let client = crate::build_client().unwrap();
+    let categories = ["plumber".into(), "hvac".into()];
+    for geo in ["Seattle, WA", "Portland, OR", "New York City, NY"] {
+        let mut cursor = None;
+        let mut seen = HashSet::new();
+        let (mut phones, mut attributable, mut records, mut same_phone, mut verified_trade) =
+            (0, 0, 0, 0, 0);
+        for _ in 0..8 {
+            let batch = next_batch(&client, &categories, geo, cursor.as_deref())
+                .await
+                .unwrap();
+            cursor = batch.next_cursor;
+            for (category, listing) in batch.rows {
+                if listing.website_url.is_some()
+                    || (geo.starts_with("New York") && category != "plumber")
+                    || !seen.insert(crate::matcher::normalized(&listing.company_name))
+                {
+                    continue;
+                }
+                let v = listing.provenance.unwrap();
+                phones += usize::from(listing.business_phone.is_some());
+                attributable += usize::from(v["phoneOrigin"].is_string());
+                let matches = registry_lookup(
+                    &client,
+                    &listing.company_name,
+                    listing.location.as_deref().unwrap(),
+                    &category,
+                    listing.business_phone.as_deref(),
+                    v["addressKey"].as_str(),
+                )
+                .await
+                .unwrap();
+                if let Some(record) = matches.first() {
+                    records += 1;
+                    same_phone += usize::from(
+                        record.business_phone.is_some()
+                            && record.business_phone == listing.business_phone,
+                    );
+                    verified_trade +=
+                        usize::from(record.provenance.as_ref().unwrap()["verifiedTrade"] == true);
+                }
+                if seen.len() == 10 {
+                    break;
+                }
+            }
+            if seen.len() == 10 || cursor.is_none() {
+                break;
+            }
+        }
+        println!("{geo} sample={} phones={phones} attributable={attributable} registry={records} same_phone={same_phone} verified_trade={verified_trade}",seen.len());
+        assert_eq!(seen.len(), 10);
+    }
+}

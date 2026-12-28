@@ -25,6 +25,9 @@ pub struct FetchResult {
     pub cached_at: Option<String>,
     /// Inert public form labels only. Never form inputs, tokens or actions.
     pub tv_form: Option<String>,
+    /// Collected independently of prose. Empty HTML results must not fall
+    /// back to text that has lost its labels and visibility attributes.
+    pub contact_blocks: Option<Vec<crate::research::contacts::ContactBlock>>,
     /// Ids from `technology::TECHNOLOGIES` found in the raw markup, which the
     /// sanitized text no longer carries.
     pub technologies: Vec<String>,
@@ -310,10 +313,19 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
             body.extend_from_slice(&chunk);
         }
         let raw = String::from_utf8_lossy(&body);
+        let html = current.path() != "/robots.txt"
+            && (content_type.starts_with("text/html")
+                || content_type.starts_with("application/xhtml+xml"));
+        let mut contact_links = vec![];
+        let contact_blocks =
+            html.then(|| crate::research::contacts::from_html(&raw, &current, &mut contact_links));
         let (title, text, mut links) = sanitize_document(&raw, &current);
-        let tv_form = if content_type.starts_with("text/html")
-            || content_type.starts_with("application/xhtml+xml")
-        {
+        for link in contact_links {
+            if !links.contains(&link) {
+                links.push(link);
+            }
+        }
+        let tv_form = if html {
             public_submission_markers(&raw, &current, &mut links)
         } else {
             None
@@ -330,6 +342,7 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
             etag,
             modified_at,
             cached_at: None,
+            contact_blocks,
             tv_form,
             technologies,
         });

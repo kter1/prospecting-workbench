@@ -7,8 +7,10 @@ use crate::models::{
 };
 use crate::regions;
 use crate::{catalog, db, signals};
+mod contacts;
 mod size;
 mod tv;
+pub(crate) use contacts::{contact_evidence_ids, verified_site};
 pub(crate) use size::requested_sizes;
 
 /// Discovery records whose source query itself proved the organization type:
@@ -32,12 +34,20 @@ pub struct SearchQualification {
     pub rejection_reasons: Vec<String>,
 }
 
-fn current(item: &crate::models::Evidence) -> bool {
+pub(crate) fn current(item: &crate::models::Evidence) -> bool {
+    let now = chrono::Utc::now();
     item.freshness == "fresh"
-        && !item
-            .quality_flags
-            .iter()
-            .any(|flag| matches!(flag.as_str(), "stale" | "contradictory" | "retired"))
+        && chrono::DateTime::parse_from_rfc3339(&item.retrieved_at)
+            .is_ok_and(|when| when >= now - chrono::Duration::days(30) && when <= now)
+        && item.quality_flags.iter().all(|flag| {
+            if let Some(expiry) = flag.strip_prefix("expires=") {
+                return chrono::DateTime::parse_from_rfc3339(expiry).is_ok_and(|date| date > now);
+            }
+            !matches!(
+                flag.as_str(),
+                "stale" | "contradictory" | "retired" | "retracted" | "conflict" | "expired"
+            )
+        })
 }
 
 pub(crate) fn official(package: &ProspectPackage, row: &crate::models::Evidence) -> bool {
@@ -50,21 +60,7 @@ pub(crate) fn official(package: &ProspectPackage, row: &crate::models::Evidence)
 }
 
 fn published_contact(package: &ProspectPackage, contact: &crate::models::ContactPoint) -> bool {
-    contact.account_id == package.account.id
-        && match contact.kind.as_str() {
-            "company_main" | "work_direct" => db::normalize_us_phone(&contact.value).is_some(),
-            "work_email" | "role_email" => db::normalize_email(&contact.value).is_some(),
-            _ => false,
-        }
-        && package.evidence.iter().any(|item| {
-            item.id == contact.evidence_id
-                && item.account_id == package.account.id
-                && current(item)
-                // A map phone is a research lead. add_contact upgrades its
-                // citation when the company publishes the same number.
-                && !matches!(item.source_kind.as_str(), "openstreetmap_record" | "user_import")
-                && official(package, item)
-        })
+    !contact_evidence_ids(package, contact).is_empty()
 }
 
 pub fn has_business_contact(package: &ProspectPackage) -> bool {
@@ -74,10 +70,12 @@ pub fn has_business_contact(package: &ProspectPackage) -> bool {
         .any(|contact| published_contact(package, contact))
 }
 
-/// Public place feeds can retain a previous owner's domain. Require a
+/// Public directories can retain a previous owner's domain. Require a
 /// corroborating name on the actual site before using its sales signals.
 /// Generated discovery titles, keyword extracts and contacts cannot attest it.
 fn place_site_matches(package: &ProspectPackage) -> bool {
+    // A specialist source identifies its official host separately. In
+    // particular a TV policy may be published on a page titled "Guidelines".
     if !package.evidence.iter().any(|item| {
         matches!(
             item.source_kind.as_str(),
@@ -86,9 +84,9 @@ fn place_site_matches(package: &ProspectPackage) -> bool {
     }) {
         return true;
     }
-    let Some(domain) = &package.account.domain else {
+    if package.account.domain.is_none() {
         return true;
-    };
+    }
     let name = matcher::normalized(&package.account.name);
     let pages = package
         .evidence
@@ -99,12 +97,21 @@ fn place_site_matches(package: &ProspectPackage) -> bool {
                 "company_page" | "contact_page" | "leadership_page"
             ) && official(package, item)
         })
-        .map(|item| format!("{} {}", item.title, item.excerpt))
+        .map(|item| {
+            // A missing HTML title falls back to the host in the sanitizer.
+            // That fallback cannot independently corroborate the business.
+            if url::Url::parse(&item.source_url)
+                .is_ok_and(|url| url.host_str() == Some(item.title.as_str()))
+            {
+                item.excerpt.clone()
+            } else {
+                format!("{} {}", item.title, item.excerpt)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let pages = matcher::normalized(&pages);
-    let host = matcher::normalized(domain.split('.').next().unwrap_or_default()).replace(' ', "");
-    let mut distinctive = false;
+    let mut distinctive = HashSet::new();
     for word in name.split_whitespace() {
         if word.len() < 3
             || matches!(
@@ -119,6 +126,13 @@ fn place_site_matches(package: &ProspectPackage) -> bool {
                     | "services"
                     | "service"
                     | "solutions"
+                    | "group"
+                    | "restaurant"
+                    | "agency"
+                    | "partners"
+                    | "institute"
+                    | "research"
+                    | "international"
                     | "heating"
                     | "conditioning"
                     | "cooling"
@@ -139,15 +153,14 @@ fn place_site_matches(package: &ProspectPackage) -> bool {
         {
             continue;
         }
-        distinctive = true;
-        if (word.len() >= 4 && host.contains(word))
-            || pages.split_whitespace().any(|token| token == word)
-        {
-            return true;
-        }
+        distinctive.insert(word);
     }
     // Short brands and names made up entirely of trade words need a full match.
-    !distinctive && !name.is_empty() && format!(" {pages} ").contains(&format!(" {name} "))
+    if distinctive.is_empty() {
+        return !name.is_empty() && format!(" {pages} ").contains(&format!(" {name} "));
+    }
+    let page_words = pages.split_whitespace().collect::<HashSet<_>>();
+    page_words.intersection(&distinctive).count() >= distinctive.len().min(2)
 }
 
 pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> SearchQualification {
@@ -196,15 +209,18 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         .evidence
         .iter()
         .filter(|item| {
-            item.source_kind.contains("record")
+            (item.source_kind.contains("record")
+                && !matches!(
+                    item.source_kind.as_str(),
+                    "contact_record" | "verified_fit_record"
+                ))
                 || item.source_kind == "company_page"
                 || item.source_kind == "user_import"
         })
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
     let corroborated = place_site_matches(package);
-    let identity_pass =
-        corroborated && (package.account.domain.is_some() || !identity_ids.is_empty());
+    let identity_pass = corroborated && (verified_site(package) || !identity_ids.is_empty());
     let geography_pass = geography_matches(package, &brief.geography, &corpus);
     let recorded_elsewhere = recorded_in_another_state(package, &brief.geography);
     let excluded = brief
@@ -260,7 +276,9 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
 
     let mut features = Vec::new();
     for segment in brief.segments.iter().chain(&brief.related_segments) {
-        let (label, evidence_ids) = if segment.id == catalog::GENERAL_BUSINESS {
+        let (label, evidence_ids) = if segment.id == catalog::GENERAL_BUSINESS
+            && segment.label == catalog::GENERAL_BUSINESS_LABEL
+        {
             // "General private businesses" names no type a page could state.
             // Only a discovery source that searched by type can establish it.
             (
@@ -280,7 +298,14 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
                     .evidence
                     .iter()
                     .zip(&texts)
-                    .filter(|(_, text)| needles.iter().any(|needle| text.mentions(needle)))
+                    .filter(|(item, text)| {
+                        if segment.id == catalog::GENERAL_BUSINESS
+                            && item.source_kind == "overture_places_record"
+                        {
+                            return false;
+                        }
+                        needles.iter().any(|needle| text.mentions(needle))
+                    })
                     .map(|(item, _)| item.id.clone())
                     .collect::<Vec<_>>(),
             )
@@ -315,6 +340,8 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         status: if has_route { "pass" } else { "unknown" }.into(),
         reason: if has_route {
             "A published email address or business phone is backed by current evidence."
+        } else if package.account.domain.is_none() && package.account.website_url.is_none() {
+            "Two independent current sources must agree on the same business phone, operator and location."
         } else {
             "No current business email or phone was confirmed on the company website."
         }
@@ -568,7 +595,7 @@ fn is_line_level(source_kind: &str) -> bool {
 /// "After-hours service evidence" matched "after hours" even when the quoted
 /// line said "we do not offer emergency service".
 fn has_synthetic_title(source_kind: &str) -> bool {
-    ["workflow_", "rule_", "persona_", "technology_"]
+    ["workflow_", "rule_", "persona_", "technology_", "verified_"]
         .iter()
         .any(|prefix| source_kind.starts_with(prefix))
 }
@@ -655,7 +682,9 @@ fn signal_matches<'a>(
                 quote = Text::new(&item.excerpt);
                 &quote
             };
-            if !trusted_kind || !official(package, item) {
+            if !(trusted_kind && official(package, item))
+                && !contacts::matches_fit(package, item, rule_id)
+            {
                 return None;
             }
             supporting_statement(rule_id, &needles, &item.excerpt, text).map(|quote| (item, quote))
@@ -1189,6 +1218,151 @@ mod tests {
             .features
             .iter()
             .any(|item| item.rule_id == "after_hours"));
+    }
+
+    fn independent_publications() -> (ProspectPackage, SearchBrief) {
+        let mut p = package();
+        p.account.domain = None;
+        p.account.website_url = None;
+        p.account.location = Some("Denver, CO, United States".into());
+        p.contacts[0].evidence_id = "board".into();
+        let base = p.evidence.remove(0);
+        for (id, kind, fact, excerpt) in [
+            (
+                "board",
+                "verified_phone_record",
+                "phone=+12125550100",
+                "Acme Plumbing office +1 212-555-0100",
+            ),
+            (
+                "chamber",
+                "verified_phone_record",
+                "phone=(212) 555-0100",
+                "Acme Plumbing business phone (212) 555-0100",
+            ),
+            (
+                "association",
+                "verified_fit_record",
+                "rule=after_hours",
+                "24 hour emergency plumbing service and dispatch.",
+            ),
+            (
+                "appointments",
+                "verified_fit_record",
+                "rule=appointment",
+                "Schedule an appointment at a time that works for your business.",
+            ),
+        ] {
+            p.evidence.push(Evidence {
+                id: id.into(),
+                source_url: format!("https://{id}.example/records/53"),
+                source_kind: kind.into(),
+                excerpt: excerpt.into(),
+                title: "Acme Plumbing".into(),
+                quality_flags: vec![
+                    format!("origin={id}"),
+                    "operator=co:53".into(),
+                    "location=denver:1".into(),
+                    fact.into(),
+                ],
+                ..base.clone()
+            });
+        }
+        let mut brief = brief_with(
+            vec![TargetSegment {
+                id: "plumbing".into(),
+                label: "Plumbing".into(),
+                discovery_category: Some("plumber".into()),
+            }],
+            &[],
+            "United States",
+        );
+        brief.positive_signals = crate::signals::default_focus();
+        (p, brief)
+    }
+
+    #[test]
+    fn external_phone_and_distinct_fit_work_without_a_site_and_revoke_on_expiry() {
+        let (mut p, brief) = independent_publications();
+        let decision = assess_for_search(&p, &brief);
+        assert_eq!(decision.state, "qualified", "{decision:?}");
+        assert_eq!(decision.assessment.total, 71);
+        assert_eq!(decision.assessment.persona_fit, 0);
+        assert_eq!(
+            contact_evidence_ids(&p, &p.contacts[0]),
+            vec!["board", "chamber"]
+        );
+        p.evidence[2]
+            .quality_flags
+            .push("expires=2000-01-01T00:00:00Z".into());
+        assert_ne!(assess_for_search(&p, &brief).state, "qualified");
+        assert!(has_business_contact(&p));
+        p.evidence[1].retrieved_at = (chrono::Utc::now() - chrono::Duration::days(31)).to_rfc3339();
+        assert!(!has_business_contact(&p));
+    }
+
+    #[test]
+    fn mirrored_unscoped_disputed_or_stale_phones_are_held() {
+        let (p, brief) = independent_publications();
+        for (index, value) in [
+            (0, "origin=BOARD"),
+            (0, "origin=unknown"),
+            (0, "origin="),
+            (1, "operator=co:54"),
+            (2, "location=denver:2"),
+            (3, "phone=+12125550102"),
+        ] {
+            let mut candidate = p.clone();
+            candidate.evidence[1].quality_flags[index] = value.into();
+            assert!(!has_business_contact(&candidate), "{value}");
+            assert_ne!(assess_for_search(&candidate, &brief).state, "qualified");
+        }
+        let mut no_fallback = p.clone();
+        no_fallback.account.website_url = Some("https://outage.example/".into());
+        assert!(!has_business_contact(&no_fallback));
+        for flag in ["retired", "contradictory", "retracted", "expires=bogus"] {
+            let mut candidate = p.clone();
+            candidate.evidence[1].quality_flags.push(flag.into());
+            assert!(!has_business_contact(&candidate));
+        }
+        let mut third = p.clone();
+        let mut conflict = p.evidence[0].clone();
+        conflict.id = "correction".into();
+        conflict.quality_flags[3] = "phone=+12125550122".into();
+        third.evidence.push(conflict);
+        assert!(!has_business_contact(&third));
+        third.evidence[4].freshness = "stale".into();
+        assert!(has_business_contact(&third));
+    }
+
+    #[test]
+    fn records_and_repeated_facts_do_not_grant_proof_of_fit() {
+        let (mut p, brief) = independent_publications();
+        p.evidence[2].source_kind = "openstreetmap_record".into();
+        assert_ne!(assess_for_search(&p, &brief).state, "qualified");
+        p.evidence[2].source_kind = "verified_fit_record".into();
+        p.evidence[2].quality_flags[3] = "rule=appointment".into();
+        assert_ne!(assess_for_search(&p, &brief).state, "qualified");
+        p.evidence[2].quality_flags[3] = "rule=after_hours".into();
+        p.evidence[2].excerpt = p.evidence[3].excerpt.clone();
+        assert_ne!(assess_for_search(&p, &brief).state, "qualified");
+    }
+
+    #[test]
+    fn a_matching_host_cannot_rescue_a_wrong_operator_or_off_domain_email() {
+        let mut p = package();
+        let mut map = p.evidence[0].clone();
+        map.id = "map".into();
+        map.source_kind = "overture_places_record".into();
+        p.evidence.push(map);
+        p.evidence[0].excerpt = "Unrelated business has taken over the site.".into();
+        assert!(!verified_site(&p));
+        assert!(!has_business_contact(&p));
+        p.evidence[0].title = "Acme Plumbing".into();
+        assert!(verified_site(&p));
+        p.contacts[0].kind = "role_email".into();
+        p.contacts[0].value = "hello@fakeacme.example".into();
+        assert!(!has_business_contact(&p));
     }
 
     #[test]

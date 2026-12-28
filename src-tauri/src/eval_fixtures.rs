@@ -77,6 +77,7 @@ pub fn package_for(site: &Site, brief: &SearchBrief) -> ProspectPackage {
             modified_at: None,
             cached_at: None,
             tv_form: None,
+            contact_blocks: None,
             technologies: vec![],
         };
         facts.extend(extract_facts(

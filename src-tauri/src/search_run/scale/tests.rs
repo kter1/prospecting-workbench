@@ -68,6 +68,7 @@ async fn interruption_reclaims_only_unfinished_checks_and_keeps_coverage() {
         company_name: "A Plumbing".into(),
         domain: None,
         website_url: None,
+        provenance: None,
         business_phone: None,
         identity_confidence: None,
         reason: "Plumber".into(),
@@ -149,6 +150,7 @@ async fn same_policy_is_reviewable_at_eleven_and_nine_until_withdrawn() {
                 modified_at: None,
                 cached_at: None,
                 tv_form: None,
+                contact_blocks: None,
                 technologies: vec![],
             })
         }
@@ -327,4 +329,20 @@ async fn live_tv_policy_sample() {
         }
     }
     eprintln!("Producer sample {expected}, policy evidence {policies}, failed checks {failed}, routes for review {routes}");
+}
+
+#[tokio::test]
+async fn unmapped_industries_use_local_categories_and_keep_reference_discovery() {
+    let b = brief("I sell invoicing to independent telescope repair shops serving commuters").await;
+    assert_eq!(b.segments[0].label, "telescope repair shops");
+    assert_eq!(
+        overture::unlisted_category(&b.segments[0]).as_deref(),
+        Some("market:telescope")
+    );
+    let tasks = sources::plan(&b);
+    assert!(tasks.iter().any(|t| t.source == "overture"));
+    assert!(tasks.iter().any(|t| t.source == "wikidata"));
+    assert!(!tasks.iter().any(|t| t.source == "overpass"));
+    let b = brief("I sell software to plumbing companies serving restaurants").await;
+    assert!(b.segments.iter().any(|s| s.id == "plumber"));
 }

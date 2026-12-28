@@ -32,7 +32,19 @@ async fn process_search_candidate(
         return Ok(());
     }
     let account = db::get_account(&*state.connection()?, account_id)?;
+    let original_brief = brief;
+    let scoped =
+        db::verification::scoped(&*state.connection()?, run_id, account_id, original_brief)?;
+    let brief = &scoped;
     let tv = crate::signals::is_tv_search(brief);
+    let registry_error =
+        if !tv && db::search_run_reuse_source(&*state.connection()?, run_id)?.is_none() {
+            db::verification::lookup(state, run_id, &account)
+                .await
+                .err()
+        } else {
+            None
+        };
     let checked_since = chrono::Utc::now();
     let research_error = if account.website_url.is_some() || account.domain.is_some() {
         db::update_search_run_account(
@@ -87,17 +99,21 @@ async fn process_search_candidate(
     if db::search_run_is_cancelled(&*state.connection()?, run_id)? {
         return Ok(());
     }
-    let mut package = db::get_package(&*state.connection()?, account_id)?;
-    if tv {
-        // A readable homepage alone must not make a prior permission or
-        // query address usable again after its policy page stopped responding.
-        package.evidence.retain(|item| {
-            item.source_kind.ends_with("_record")
-                || chrono::DateTime::parse_from_rfc3339(&item.retrieved_at)
-                    .is_ok_and(|at| at >= checked_since)
-        });
-    }
-    let mut decision = qualification::assess_for_search(&package, brief);
+    let load_current = |c: &rusqlite::Connection| -> AppResult<_> {
+        let mut package = db::get_package_for_run(c, account_id, Some(run_id))?;
+        if tv {
+            // A readable homepage alone must not make a prior permission or
+            // query address usable again after its policy page stopped responding.
+            package.evidence.retain(|item| {
+                item.source_kind.ends_with("_record")
+                    || chrono::DateTime::parse_from_rfc3339(&item.retrieved_at)
+                        .is_ok_and(|at| at >= checked_since)
+            });
+        }
+        Ok(package)
+    };
+    let package = load_current(&*state.connection()?)?;
+    let decision = qualification::assess_for_search(&package, brief);
     // Spend the additional page budget only where a public site has
     // already supplied a useful clue. A re-score never makes this second pass.
     if research_error.is_none()
@@ -123,26 +139,44 @@ async fn process_search_candidate(
                 if db::search_run_is_cancelled(&*state.connection()?, run_id)? {
                     return Ok(());
                 }
-                let updated = db::get_package(&*state.connection()?, account_id)?;
-                decision = qualification::assess_for_search(&updated, brief);
             }
             Err(e) => fail_job(state, &job_id, &e.to_string())?,
         }
     }
+    let connection = state.connection()?;
+    if db::search_run_is_cancelled(&connection, run_id)? {
+        return Ok(());
+    }
+    let tx = connection.unchecked_transaction()?;
+    let package = load_current(&tx)?;
+    let scoped = db::verification::scoped(&tx, run_id, account_id, original_brief)?;
+    let mut decision = qualification::assess_for_search(&package, &scoped);
     if let Some(error) = research_error {
         decision.state = "failed".into();
         decision.rejection_reasons.push(format!(
             "Public research failed: {}",
             error.chars().take(240).collect::<String>()
         ));
-    } else if account.website_url.is_none() && account.domain.is_none() {
+    } else if account.website_url.is_none()
+        && account.domain.is_none()
+        && decision.state != "qualified"
+        && !decision
+            .assessment
+            .hard_gates
+            .iter()
+            .any(|g| g.status == "fail")
+    {
         decision.state = "needs_review".into();
-        decision.rejection_reasons.push(
-            "The discovery record did not provide a company website; guided identity resolution is required."
-                .into(),
-        );
+        decision
+            .rejection_reasons
+            .push(if registry_error.is_some() {
+                "Public business records are temporarily unavailable. Retry the identity check."
+                    .into()
+            } else {
+                "Checking independent business records for the missing evidence.".into()
+            });
     }
-    let connection = state.connection()?;
+    db::verification::assess(&tx, run_id, &package, &mut decision)?;
     db::update_search_run_account(
         &connection,
         run_id,
@@ -162,6 +196,7 @@ async fn process_search_candidate(
             },
         },
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1167,6 +1202,7 @@ mod ranking_tests {
             reason: reason.into(),
             source_url: "https://www.openstreetmap.org/node/1".into(),
             source_external_id: None,
+            provenance: None,
             business_phone: None,
             location: Some("Ohio, United States".into()),
             identity_confidence: Some("medium".into()),
@@ -1622,6 +1658,7 @@ mod rescore_tests {
                     modified_at: None,
                     cached_at: None,
                     tv_form: None,
+                    contact_blocks: None,
                     technologies: vec![],
                 }),
                 None => Err(AppError::Message(
@@ -1757,6 +1794,7 @@ mod rescore_tests {
                 reason: "Mapped restaurant in the bounded Austin metro sample.".into(),
                 source_url: format!("https://www.openstreetmap.org/node/{index}"),
                 source_external_id: None,
+                provenance: None,
                 business_phone: None,
                 location: Some("Austin metro, Texas, United States".into()),
                 identity_confidence: Some("medium".into()),
@@ -1838,6 +1876,7 @@ mod demo_fixture {
                     modified_at: None,
                     cached_at: None,
                     tv_form: None,
+                    contact_blocks: None,
                     technologies: vec![],
                 }),
                 None => Err(AppError::Message(
@@ -1907,6 +1946,7 @@ mod demo_fixture {
                 reason: site.record.1.into(),
                 source_url: format!("https://www.openstreetmap.org/node/{}", 4_100_000 + index),
                 source_external_id: None,
+                provenance: None,
                 business_phone: None,
                 location: Some(site.location.into()),
                 identity_confidence: Some("medium".into()),

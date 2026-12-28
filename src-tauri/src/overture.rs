@@ -6,6 +6,42 @@ use reqwest::Client;
 
 mod taxonomy;
 pub use taxonomy::supports;
+// Match terms against the downloaded taxonomy only. A broader class
+// supplies leads, never evidence for a requested specialty.
+pub(crate) fn unlisted_category(segment: &crate::models::TargetSegment) -> Option<String> {
+    if segment.id != crate::catalog::GENERAL_BUSINESS
+        || segment.label == crate::catalog::GENERAL_BUSINESS_LABEL
+    {
+        return None;
+    }
+    let key = segment
+        .label
+        .split_whitespace()
+        .filter(|s| {
+            !matches!(
+                *s,
+                "service"
+                    | "services"
+                    | "repair"
+                    | "repairs"
+                    | "shop"
+                    | "shops"
+                    | "stores"
+                    | "store"
+                    | "providers"
+                    | "specialists"
+            )
+        })
+        .map(|s| {
+            s.strip_suffix('s')
+                .filter(|x| x.len() >= 4 && !x.ends_with('s'))
+                .unwrap_or(s)
+        })
+        .collect::<Vec<_>>()
+        .join("_");
+    (key.len() >= 4 && key.len() <= 100 && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .then(|| format!("market:{key}"))
+}
 
 pub const SOURCE: &str = "Overture Places";
 pub const RELEASE: &str = "2026-12-16.0";
@@ -28,10 +64,12 @@ mod geography;
 mod parquet;
 mod ranges;
 mod records;
+mod registry;
 use files::FILES;
 use geography::Scope;
 use parquet::{Data, Group};
 use ranges::Transfer;
+pub(crate) use registry::{registry_lookup, wa_batch, wa_supported};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

@@ -46,7 +46,8 @@ pub fn is_tv_query(query: &str) -> bool {
 }
 
 pub fn is_tv_search(brief: &SearchBrief) -> bool {
-    brief.segments.iter().any(|item| item.id == TV_SEGMENT)
+    (is_tv_query(&brief.query) || brief.positive_signals.iter().any(|r| r.id == "tv_queries"))
+        && brief.segments.iter().any(|item| item.id == TV_SEGMENT)
 }
 
 /// These terms direct the crawler to policy pages. Their presence alone

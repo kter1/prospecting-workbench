@@ -66,6 +66,8 @@ pub(crate) struct Detail {
     contacted: bool,
     token: String,
     tv: bool,
+    primary_contact_id: Option<String>,
+    usable_contacts: std::collections::BTreeMap<String, Vec<String>>,
     route_blocker: Option<String>,
 }
 fn err(s: &str) -> AppError {
@@ -329,10 +331,17 @@ fn record_rows(
 }
 
 pub(crate) fn reassess(c: &Connection, run_id: &str, id: &str) -> AppResult<()> {
-    let run = db::get_search_overview(c, run_id)?;
-    let brief = db::get_search_brief(c, &run.brief_id)?;
+    let brief_id: String = c.query_row(
+        "SELECT brief_id FROM search_runs WHERE id=?1",
+        [run_id],
+        |row| row.get(0),
+    )?;
+    let brief = db::get_search_brief(c, &brief_id)?;
     let pkg = db::get_package_for_run(c, id, Some(run_id))?;
-    let decision = qualification::assess_for_search(&pkg, &brief);
+    let brief = db::verification::scoped(c, run_id, id, &brief)?;
+    let mut decision = qualification::assess_for_search(&pkg, &brief);
+    let tx = c.unchecked_transaction()?;
+    db::verification::assess(c, run_id, &pkg, &mut decision)?;
     db::update_search_run_account(
         c,
         run_id,
@@ -355,6 +364,7 @@ pub(crate) fn reassess(c: &Connection, run_id: &str, id: &str) -> AppResult<()> 
         brief.quality_band,
         brief.result_limit,
     )?;
+    tx.commit()?;
     record_candidate(c, run_id, id, &brief)
 }
 pub(crate) fn refresh_assessments(c: &Connection, id: &str) -> AppResult<()> {
@@ -414,6 +424,21 @@ async fn check_watch(
     run: String,
     brief: SearchBrief,
 ) -> AppResult<()> {
+    let account = db::get_account(&*state.connection()?, &id)?;
+    if !signals::is_tv_search(&brief) {
+        let result = db::verification::lookup(&state, &run, &account).await;
+        if account.domain.is_none() && account.website_url.is_none() {
+            let c = state.connection()?;
+            if result.is_err() {
+                c.execute(
+                    "UPDATE watch_entries SET next_check_at=?1 WHERE account_id=?2 AND run_id=?3",
+                    params![(Utc::now() + Duration::days(1)).to_rfc3339(), id, run],
+                )?;
+                return Ok(());
+            }
+            return refresh_assessments(&c, &id);
+        }
+    }
     let job = crate::jobs::create_job(&state, Some(&id), "watch")?;
     if let Err(e) = crate::jobs::execute_research_with_depth(
         &state,
@@ -456,6 +481,7 @@ fn expire(c: &Connection) -> AppResult<()> {
     for (run, id, brief_id) in rows {
         let pkg = db::get_package_for_run(c, &id, Some(&run))?;
         let brief = db::get_search_brief(c, &brief_id)?;
+        let brief = db::verification::scoped(c, &run, &id, &brief)?;
         if qualification::assess_for_search(&pkg, &brief).state != "qualified" {
             reassess(c, &run, &id)?;
         }
@@ -534,6 +560,7 @@ pub(crate) fn check_route(
             |r| r.get(0),
         )?;
         let brief = db::get_search_brief(c, &brief_id)?;
+        let brief = db::verification::scoped(c, &context.search_run_id, &pkg.account.id, &brief)?;
         let mut current = pkg.clone();
         let age = if signals::is_tv_search(&brief) { 7 } else { 30 };
         current.evidence.retain(|ev| {
@@ -541,7 +568,10 @@ pub(crate) fn check_route(
                 .is_ok_and(|time| time >= Utc::now() - Duration::days(age))
         });
         let decision = qualification::assess_for_search(&current, &brief);
+        let held=c.query_row("SELECT EXISTS(SELECT 1 FROM operator_decisions WHERE search_run_id=?1 AND account_id=?2 AND state<>'confirmed')",
+            params![context.search_run_id,pkg.account.id],|r|r.get::<_,bool>(0))?;
         if !brief.approved
+            || held
             || !db::is_search_eligible(c, &context.search_run_id, &pkg.account.id)?
             || decision.state != "qualified"
         {
@@ -623,7 +653,10 @@ fn detail(c: &Connection, id: &str, run: Option<&str>) -> AppResult<Detail> {
         .discovery_context
         .as_ref()
         .is_some_and(|v| signals::is_tv_query(&v.query));
+    let (primary_contact_id, usable_contacts) = db::verification::routes(&pkg);
     Ok(Detail {
+        primary_contact_id,
+        usable_contacts,
         package: pkg.clone(),
         notes,
         history,

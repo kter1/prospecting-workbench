@@ -313,6 +313,7 @@ pub fn parse_scoped_instances(
                 ),
                 source_url: format!("https://www.wikidata.org/wiki/{entity_id}"),
                 source_external_id: Some(entity_id),
+                provenance: None,
                 business_phone: None,
                 location: Some(location),
                 identity_confidence: Some("medium".into()),

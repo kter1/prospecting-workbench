@@ -327,6 +327,8 @@ pub fn copy_search_candidates(
          FROM search_run_accounts WHERE search_run_id=?1",
         params![from_run, to_run, timestamp],
     )?;
+    connection.execute("INSERT OR IGNORE INTO operator_decisions(search_run_id,account_id,operator_id,group_key,state,reason,updated_at)
+        SELECT ?2,account_id,operator_id,group_key,state,reason,?3 FROM operator_decisions WHERE search_run_id=?1",params![from_run,to_run,timestamp])?;
     let mut statement = connection.prepare(
         "SELECT account_id FROM search_run_accounts WHERE search_run_id=?1
          ORDER BY COALESCE(rank,9999),COALESCE(score,-1) DESC,created_at",
@@ -736,6 +738,7 @@ fn import_one(
           updated_at=excluded.updated_at",
         params![run_id,account_id,source_name,result.reason,result.identity_confidence.as_deref().unwrap_or("medium"),timestamp,related],
     )?;
+    verification::observe(transaction, run_id, &account_id, result, cached_at)?;
     if resolved_site {
         cached_write(transaction,"UPDATE search_run_accounts SET state='discovered',result_tier='excluded',rank=NULL,score=NULL,assessment_ok=0,assessment_json=NULL,rejection_reasons_json='[]',matched_features_json='[]' WHERE search_run_id=?1 AND account_id=?2 AND state IN ('failed','needs_review')",params![run_id,account_id])?;
     }
@@ -978,6 +981,7 @@ fn selected_accounts(
                 reasons
             };
             Ok(SearchRunAccount {
+                verification: verification::details(connection, run_id, &account.id)?,
                 related,
                 account,
                 state,

@@ -225,6 +225,15 @@ pub async fn interpret_search_brief(
         .filter_map(|id| segment_template(id))
         .collect::<Vec<_>>();
     audiences::reference_targets(included, &mut segments);
+    if let Some(target) = segments
+        .iter_mut()
+        .find(|s| s.id == catalog::GENERAL_BUSINESS)
+    {
+        if let Some(phrase) = audiences::unlisted_market(included) {
+            target.label = phrase;
+            proposal.assumptions.push("This industry has no exact catalog entry. Search business categories locally and verify the requested specialty during research.".to_owned());
+        }
+    }
     let related_segments = audiences::related(
         included,
         &segments,
@@ -247,12 +256,25 @@ pub async fn interpret_search_brief(
                 .into(),
         });
     }
-    if segments
-        .iter()
-        .chain(&related_segments)
-        .any(|s| crate::overture::supports(&s.id))
-    {
+    if segments.iter().chain(&related_segments).any(|s| {
+        crate::overture::supports(&s.id) || crate::overture::unlisted_category(s).is_some()
+    }) {
         lanes.push(DiscoveryLane{id:"places".into(),label:"Overture Places".into(),mode:"automatic".into(),source:"overture".into(),reason:"Search US business listings including companies without websites. Check promising sites while discovery continues.".into(),limitation:format!("Release {}. A national pass can download multiple GB. Pause to save your place.",crate::overture::RELEASE)});
+    }
+    if crate::overture::wa_supported(
+        &geography,
+        &segments
+            .iter()
+            .chain(&related_segments)
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>(),
+    ) {
+        lanes.push(DiscoveryLane {
+            id: "wa-contractors".into(), source:"wa_li".into(),
+            label:"Washington Labor & Industries".into(), mode:"automatic".into(),
+            reason:"Find active plumbing and HVAC contractor businesses by registered location.".into(),
+            limitation:"Washington only. Excludes individual licenses. A license does not show headcount or service territory.".into()
+        });
     }
     if segments
         .iter()
@@ -446,10 +468,17 @@ pub fn audience_clause(query: &str) -> Option<&str> {
     if !selling {
         return None;
     }
-    [" to ", " for ", " serving ", " targeting ", " aimed at "]
+    // In "sell X to Y serving Z", Z describes Y's customers.
+    [" to ", " targeting ", " aimed at "]
         .iter()
         .filter_map(|marker| lower.rfind(marker).map(|index| index + marker.len()))
         .max()
+        .or_else(|| {
+            [" for ", " serving "]
+                .iter()
+                .filter_map(|m| lower.find(m).map(|i| i + m.len()))
+                .min()
+        })
         .map(|start| query[start..].trim())
         .filter(|clause| !clause.is_empty())
 }

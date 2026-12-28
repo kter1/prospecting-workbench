@@ -73,7 +73,12 @@ pub(super) fn observe_evidence(
     let mut digest = Sha256::new();
     if matches!(
         source_kind,
-        "tv_form" | "tv_policy" | "size_excerpt" | "contact_record"
+        "tv_form"
+            | "tv_policy"
+            | "size_excerpt"
+            | "contact_record"
+            | "verified_phone_record"
+            | "verified_fit_record"
     ) {
         digest.update(source_kind.as_bytes());
         digest.update([0]);
@@ -115,6 +120,12 @@ pub(super) fn retire_source(
     )?;
     // Derived rows must be rebuilt even if only a contact in the tail of a
     // long page changed, leaving the first 500 characters identical.
+    // A withdrawn page must not discard a surviving independent citation.
+    cached_write(connection,"UPDATE contacts AS c SET evidence_id=COALESCE((
+        SELECT e.id FROM contact_observations o JOIN evidence e ON e.id=o.evidence_id
+        WHERE o.account_id=c.account_id AND o.value=c.value AND e.retired_at IS NULL
+        AND e.account_id=c.account_id ORDER BY e.source_kind LIKE '%_record',e.retrieved_at DESC,e.id LIMIT 1),c.evidence_id)
+        WHERE c.account_id=?1 AND c.evidence_id IN (SELECT id FROM evidence WHERE account_id=?1 AND retired_at IS NOT NULL)",[account_id])?;
     for table in ["contacts", "signals"] {
         cached_write(connection,
             &format!("DELETE FROM {table} WHERE account_id=?1 AND evidence_id IN
@@ -254,6 +265,13 @@ pub fn add_contact(
         normalize_us_phone(value)
     }
     .ok_or_else(|| AppError::Message("Contact value failed normalization.".into()))?;
+    if cached_write(connection,"INSERT OR IGNORE INTO contact_observations(account_id,value,evidence_id)
+        SELECT ?1,?2,id FROM evidence WHERE id=?3 AND account_id=?1 AND retired_at IS NULL",
+        params![account_id,value,evidence_id])? == 0 && !connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM evidence WHERE id=?1 AND account_id=?2 AND retired_at IS NULL)",
+        params![evidence_id,account_id], |r|r.get::<_,bool>(0))?{
+          return Err(AppError::Message("Contact citation belongs to a different business or was withdrawn.".into()));
+    }
     connection.execute(
         // A directory or imported value must not mask the original
         // citation when the official website publishes the same number.
@@ -263,7 +281,7 @@ pub fn add_contact(
           confidence=excluded.confidence,kind=excluded.kind
          WHERE EXISTS (SELECT 1 FROM evidence old JOIN evidence fresh ON fresh.id=excluded.evidence_id
            WHERE old.id=contacts.evidence_id AND old.account_id=fresh.account_id
-             AND old.source_kind IN ('openstreetmap_record','user_import')
+             AND (old.source_kind IN ('openstreetmap_record','user_import') OR (old.source_kind='verified_phone_record' AND fresh.source_kind<>'verified_phone_record'))
              AND fresh.source_kind NOT IN ('openstreetmap_record','user_import') AND fresh.retired_at IS NULL)",
         params![
             Uuid::new_v4().to_string(),
@@ -318,6 +336,12 @@ pub fn update_quality_flags(connection: &Connection, account_id: &str) -> AppRes
         .collect::<std::collections::HashSet<_>>();
     let employee_conflict = employee_values.len() > 1;
     for (id, source_kind, excerpt, freshness) in records {
+        if matches!(
+            source_kind.as_str(),
+            "verified_phone_record" | "verified_fit_record" | "verified_identity_record"
+        ) {
+            continue;
+        }
         let mut flags = Vec::new();
         if freshness == "stale" {
             flags.push("stale");

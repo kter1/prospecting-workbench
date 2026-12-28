@@ -265,6 +265,7 @@ fn public_record_identity_is_not_saved_as_company_website() {
         reason: "SEC registrant record".into(),
         source_url: "https://www.sec.gov/edgar/browse/?CIK=1".into(),
         source_external_id: Some("0000000001".into()),
+        provenance: None,
         business_phone: None,
         location: None,
         identity_confidence: Some("high".into()),
@@ -330,6 +331,7 @@ pub(crate) fn seed_ranked_candidate(
         reason: "Fixture discovery".into(),
         source_url: format!("https://source.example/{index}"),
         source_external_id: None,
+        provenance: None,
         business_phone: None,
         location: Some("United States".into()),
         identity_confidence: Some("medium".into()),
@@ -436,6 +438,7 @@ fn quality_first_ranking_returns_a_narrow_strong_band() {
             reason: "Fixture discovery".into(),
             source_url: format!("https://source.example/{index}"),
             source_external_id: None,
+            provenance: None,
             business_phone: None,
             location: Some("United States".into()),
             identity_confidence: Some("medium".into()),
@@ -652,6 +655,7 @@ fn normalized_discovery_cache_round_trips_without_raw_pages() {
         reason: "Mapped plumber".into(),
         source_url: "https://openstreetmap.org/node/1".into(),
         source_external_id: Some("node/1".into()),
+        provenance: None,
         business_phone: None,
         location: Some("Philadelphia, PA, United States".into()),
         identity_confidence: Some("medium".into()),
@@ -688,7 +692,7 @@ fn version_one_exports_remain_importable() {
     });
     restore_json(&mut connection, &export.to_string()).unwrap();
     assert!(list_accounts(&connection).unwrap().is_empty());
-    assert_eq!(export_json(&connection).unwrap()["contractVersion"], 5);
+    assert_eq!(export_json(&connection).unwrap()["contractVersion"], 6);
 }
 
 #[test]
@@ -710,6 +714,7 @@ fn cached_pages_are_reused_for_a_day_and_purged_with_their_account() {
         modified_at: None,
         cached_at: None,
         tv_form: None,
+        contact_blocks: None,
         technologies: vec![],
     };
     store_page(&connection, "a", "https://acme.example/", &page).unwrap();
@@ -746,6 +751,7 @@ fn rule_health_flags_rules_that_do_not_separate_candidates() {
         origin: "pack".into(),
     };
     let candidate = |matched: &[&str]| SearchRunAccount {
+        verification: None,
         related: false,
         account: Account {
             id: "a".into(),
@@ -1242,6 +1248,7 @@ fn branches_with_the_same_domain_remain_separate_and_each_resolves_on_rerun() {
         reason: "Mapped".into(),
         source_url: format!("https://www.openstreetmap.org/node/{record}"),
         source_external_id: Some(record.into()),
+        provenance: None,
         business_phone: None,
         location: Some(city.into()),
         identity_confidence: Some("medium".into()),
@@ -1280,6 +1287,7 @@ fn directory_fixture(i: usize) -> DiscoveryResult {
         source_url: format!("https://directory.example/{i}"),
         website_url: Some(format!("https://acme{i}.example/")),
         domain: Some(format!("acme{i}.example")),
+        provenance: None,
         business_phone: None,
         reason: "Plumbing services".into(),
         location: Some("Denver, Colorado".into()),

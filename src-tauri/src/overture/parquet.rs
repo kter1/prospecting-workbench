@@ -47,17 +47,33 @@ const SELECT: &[&str] = &[
     "bbox.xmin",
     "bbox.ymin",
 ];
+// Older releases may have no brand, contact details or source property
+// selectors. Missing optional columns leave the original candidate intact.
+const OPTIONAL_TEXT: &[&str] = &[
+    "phones.list.element",
+    "brand.wikidata",
+    "brand.names.primary",
+    "addresses.list.element.freeform",
+    "addresses.list.element.postcode",
+    "sources.list.element.property",
+    "sources.list.element.provider",
+];
 
 impl Group {
     fn from(id: usize, rg: &RowGroupMetaData) -> AppResult<Option<Self>> {
         let mut columns = HashMap::new();
         for col in rg.columns() {
             let path = col.column_path().string();
-            if SELECT.contains(&path.as_str()) {
+            if SELECT.contains(&path.as_str())
+                || (OPTIONAL_TEXT.contains(&path.as_str())
+                    && col.column_type() == parquet::basic::Type::BYTE_ARRAY)
+            {
                 columns.insert(path, col.clone());
             }
         }
-        if columns.len() != SELECT.len() || !(1..=100_000).contains(&rg.num_rows()) {
+        if SELECT.iter().any(|k| !columns.contains_key(*k))
+            || !(1..=100_000).contains(&rg.num_rows())
+        {
             return Err(invalid("Unexpected Places schema or row count."));
         }
         let mut domestic = false;
@@ -91,8 +107,9 @@ impl Group {
     }
     pub fn spans(&self) -> AppResult<Vec<Range<u64>>> {
         let mut spans: Vec<Range<u64>> = Vec::new();
-        for key in SELECT {
-            let col = &self.columns[*key];
+        let mut columns = self.columns.values().collect::<Vec<_>>();
+        columns.sort_by_key(|c| c.dictionary_page_offset().unwrap_or(c.data_page_offset()));
+        for col in columns {
             if col
                 .dictionary_page_offset()
                 .unwrap_or(col.data_page_offset())
@@ -178,6 +195,17 @@ pub(super) struct Data<'a> {
 }
 
 impl Data<'_> {
+    pub fn optional_text(&self, key: &str) -> AppResult<Column<ByteArray>> {
+        if self.group.columns.contains_key(key) {
+            self.column::<parquet::data_type::ByteArrayType>(key)
+        } else {
+            Ok(Column {
+                values: Vec::new(),
+                starts: vec![0; self.group.count + 1],
+            })
+        }
+    }
+
     fn column_bytes(&self, col: &ColumnChunkMetaData) -> AppResult<Bytes> {
         let (start, len) = col.byte_range();
         let mut part = Vec::new();

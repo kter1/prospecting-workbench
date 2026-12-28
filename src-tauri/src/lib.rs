@@ -15,6 +15,7 @@ mod overture;
 mod photon;
 mod pilot;
 mod projects;
+mod public_claims;
 mod qualification;
 mod regions;
 mod research;

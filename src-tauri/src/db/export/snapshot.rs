@@ -7,7 +7,7 @@ use super::*;
 use rusqlite::types::Value as SqlValue;
 use serde_json::json;
 
-pub(super) const VERSION: u64 = 5;
+pub(super) const VERSION: u64 = 6;
 use std::io::{BufRead, Read, Write};
 
 // Only these local tables can be written. No SQL identifiers come from JSON.
@@ -35,6 +35,10 @@ const TABLES: &[(&str, &str)] = &[
     ("activity", "activity"),
     ("draft_contexts", "draftContexts"),
     ("discovery_locations", "discoveryLocations"),
+    ("business_observations", "businessObservations"),
+    ("contact_observations", "contactObservations"),
+    ("operator_decisions", "operatorDecisions"),
+    ("operator_history", "operatorHistory"),
 ];
 
 fn invalid(section: &str) -> AppError {
@@ -152,7 +156,9 @@ pub(super) fn restore(connection: &mut Connection, doc: &Value) -> AppResult<()>
     delete_all(&tx)?;
     let v4 = doc["contractVersion"] == 4;
     for &(table, key) in TABLES {
-        if v4 && table == "discovery_locations" {
+        if (v4 && table == "discovery_locations")
+            || (doc["contractVersion"] != VERSION && verification_table(table))
+        {
             continue;
         }
         let records = doc[key].as_array().ok_or_else(|| invalid(key))?;
@@ -182,6 +188,12 @@ pub(super) fn restore(connection: &mut Connection, doc: &Value) -> AppResult<()>
 }
 
 pub(super) fn finish_restore(tx: &Connection) -> AppResult<()> {
+    tx.execute("INSERT OR IGNORE INTO contact_observations SELECT account_id,value,evidence_id FROM contacts",[])?;
+    if tx.prepare("SELECT 1 FROM contact_observations co JOIN evidence e ON e.id=co.evidence_id WHERE e.account_id<>co.account_id
+        UNION ALL SELECT 1 FROM operator_decisions d WHERE NOT EXISTS (SELECT 1 FROM search_run_accounts ra WHERE ra.account_id=d.account_id AND ra.search_run_id=d.search_run_id)
+        OR EXISTS(SELECT 1 FROM json_each(d.usable_json) k JOIN json_each(k.value) j WHERE NOT EXISTS (SELECT 1 FROM evidence e WHERE e.account_id=d.account_id AND e.id=j.value))")?.exists([])?{
+       return Err(invalid("operator or contact references"));
+    }
     if tx.prepare("PRAGMA main.foreign_key_check")?.exists([])? ||
        tx.prepare("SELECT 1 FROM contacts c JOIN evidence e ON c.evidence_id=e.id LEFT JOIN people p ON c.person_id=p.id
           WHERE c.account_id<>e.account_id OR c.account_id<>p.account_id
@@ -236,6 +248,17 @@ pub(super) fn finish_restore(tx: &Connection) -> AppResult<()> {
 // No document-size limit for the native path. Bound untrusted lines before
 // parsing. A successful export always respects the same limit as import.
 pub(super) const HEADER: &str =
+    r#"{"format":"prospecting-workbench-export","contractVersion":6,"stream":true}"#;
+fn verification_table(name: &str) -> bool {
+    matches!(
+        name,
+        "business_observations"
+            | "contact_observations"
+            | "operator_decisions"
+            | "operator_history"
+    )
+}
+pub(super) const PREVIOUS: &str =
     r#"{"format":"prospecting-workbench-export","contractVersion":5,"stream":true}"#;
 const MAX_LINE: usize = 64 * 1024 * 1024;
 
@@ -278,13 +301,17 @@ fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> AppResult<()> {
 pub fn restore_stream(c: &mut Connection, mut input: impl BufRead) -> AppResult<()> {
     let mut line = Vec::new();
     read_line(&mut input, &mut line)?;
-    if line.strip_suffix(b"\n") != Some(HEADER.as_bytes()) {
+    let legacy = line.strip_suffix(b"\n") == Some(PREVIOUS.as_bytes());
+    if !legacy && line.strip_suffix(b"\n") != Some(HEADER.as_bytes()) {
         return Err(invalid("backup header"));
     }
     let tx = c.transaction()?;
     tx.pragma_update(None, "defer_foreign_keys", true)?;
     delete_all(&tx)?;
     for &(table, key) in TABLES {
+        if legacy && verification_table(table) {
+            continue;
+        }
         let mut target = Target::new(&tx, table)?;
         let mut hash = Sha256::new();
         let mut count = 0_u64;

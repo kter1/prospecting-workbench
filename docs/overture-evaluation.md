@@ -11,14 +11,17 @@ cannot verify company size, buyer interest or a contact route.
 
 ## Reproduce the connector checks
 
-Run from the repository root. Only the last command uses public network data.
+Run from the repository root. The three ignored checks use public network data.
 
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib overture
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_overture -- --ignored --nocapture --test-threads=1
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_wa_active_businesses -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib live_registry_feasibility -- --ignored --nocapture
 ```
 
-On 2026-12-28 the national check read 32 row groups in 8 pages and
+On 2026-12-28 the national check, before the addition of optional phone
+columns, read 32 row groups in 8 pages and
 received 2,310 open US listings for plumbing and HVAC across 28 states.
 Of these, 2,126 had a previously unseen normalized business name and either
 no domain or a previously unseen domain. That included 1,292 HVAC and
@@ -26,6 +29,63 @@ no domain or a previously unseen domain. That included 1,292 HVAC and
 with a cold cache. These are **connector counts** from one machine. The
 application performs additional identity matching, research and qualification.
 The test stops after crossing 2,000 and does not measure nationwide completeness.
+
+## Washington contractor discovery
+
+For US searches that include Washington and an approved plumbing or HVAC
+market, Prospector can read the state's free
+[Labor & Industries contractor register](https://data.wa.gov/Labor/L-I-Contractor-License-Data-General/m8qx-ubtq)
+alongside Places. The two sources overlap. Adding their counts would overstate
+coverage. The register describes a mailing location. It cannot establish the
+service area, headcount, customer demand or availability of an office line.
+
+An isolated check of the Rust adapter on 2026-12-28 returned **2,206 distinct
+Washington business IDs** in 12 pages, including 1,672 plumbing and 534 HVAC
+businesses. It took 1.11 seconds and transferred 428,623 response bytes on one
+machine. Of these businesses, 2,195 had a usable number format and no detected
+conflicting operator for that line in the extract. No numbers were called.
+Repeating the check for Seattle metro and Spokane used the same in-memory
+extract and returned 126 and 94 businesses respectively. These are connector
+counts before other sources, project exclusions, research and qualification.
+
+* The fixed query requests active Washington LLCs, corporations, partnerships
+  and LLPs. It excludes individual registrations and requests no principal
+  names. Prospector checks the effective and expiration dates, maps
+  [plumbing](https://lni.wa.gov/licensing-permits/plumbing/plumber-certification/index)
+  codes 01, 02 and 04 and requires the
+  [HVAC/R specialty SM](https://www.arts.lni.wa.gov/forms-publications/F625-001-000.pdf#page=6)
+  on construction registrations. Pump-only, well-only and backflow-only
+  licenses do not establish general plumbing service.
+* The license number identifies the evidence. A nine-digit Washington
+  [Unified Business Identifier](https://lni.wa.gov/licensing-permits/plumbing/licensed-plumbing-contractor/licensing-requirement-faqs)
+  identifies the business. Location filtering comes first. A business with
+  multiple trades counts once under the first applicable approved category.
+  Named metros rely on known city aliases and can miss suburbs. Other city
+  searches require an exact normalized mailing city.
+* Each checkpoint stores the last business ID, a scope signature and a
+  fingerprint of eligible IDs and licenses. A changed set on resume triggers
+  a warning because earlier additions may require another pass. Discovery
+  and passive checks share the same six-hour in-memory snapshot. A request
+  that exceeds 8 MiB or 10,000 rows fails visibly.
+
+## Listings without websites
+
+An earlier feasibility check took the first ten distinct normalized names
+without websites in each of three metros. It searched plumbing and HVAC in
+Seattle and Portland, Oregon, and plumbing in New York City. Of 30 listings,
+29 had a phone with an identifiable Places data provider. Only two matched a
+registry phone, both in Oregon. Those registrations did not confirm the
+specific trade. No listing in that sample established a verified trade via
+the passive registry match. This small sample motivated direct discovery
+from active business licenses.
+
+Prospector keeps the original provider where
+[Overture field provenance](https://docs.overturemaps.org/schema/v1.18.0/reference/common/source_item/)
+identifies it unambiguously. Provider attribution alone cannot establish
+independent confirmation. Reusing an L&I record through passive matching
+and direct discovery still contributes one source. A reported business
+phone can be a personal mobile. It requires independent evidence before
+being treated as corroborated.
 
 ## Local and specialist searches
 
@@ -64,7 +124,8 @@ and filters each record by city. El Paso still had a continuation after just
   lengths and bounding boxes from the seven STAC items overlapping US regions.
   Prospector reads selected columns from [public cloud objects](https://docs.overturemaps.org/getting-data/cloud-sources/)
   using byte ranges. It needs no credentials. A full national scan may transfer
-  several gigabytes. The reader decodes no email or phone columns.
+  several gigabytes. The reader decodes optional phone and address fields
+  but skips emails. A normalized street match uses a hash.
 * Each page visits at most four row groups in one file, reusing the scan
   across approved categories. The reader limits transfers to six concurrent
   requests and 512 KiB per range. It caches the seven indexes and at most

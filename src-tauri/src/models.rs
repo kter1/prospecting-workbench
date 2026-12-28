@@ -153,6 +153,8 @@ pub struct SourceIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRunAccount {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<serde_json::Value>,
     #[serde(default)]
     pub related: bool,
     pub account: Account,
@@ -530,6 +532,8 @@ pub struct DraftGenerationRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveryResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<serde_json::Value>,
     pub source: String,
     pub company_name: String,
     pub domain: Option<String>,
@@ -594,6 +598,10 @@ pub struct SearchPage {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AudienceCounts {
+    pub confirmed: i64,
+    pub provisional: i64,
+    pub policies: i64,
+    pub locations: i64,
     pub discovered: i64,
     pub checked: i64,
     pub qualified: i64,

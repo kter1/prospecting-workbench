@@ -315,6 +315,7 @@ fn page(file: &File, mut cursor: Cursor, n_states: usize, bytes: u64) -> AppResu
                 location: Some(location),
                 source_external_id: Some(entry.ein.clone()),
                 external_id: Some(entry.ein.clone()),
+                provenance: None,
                 business_phone: None,
                 identity_confidence: Some("high".into()),
             },

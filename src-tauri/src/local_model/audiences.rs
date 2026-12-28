@@ -26,6 +26,11 @@ pub(super) fn split(query: &str) -> (&str, Vec<String>) {
 
 pub(super) fn mapped(query: &str) -> Vec<&'static catalog::Category> {
     let target = audience_clause(query).unwrap_or(query);
+    let lower = target.to_ascii_lowercase();
+    let target = match lower.find(" serving ") {
+        Some(i) if audience_clause(query).is_some() => &target[..i],
+        _ => target,
+    };
     let mut found = catalog::match_query(target);
     if target.to_lowercase().contains("federal contractor")
         || target.to_lowercase().contains("government contractor")
@@ -190,4 +195,55 @@ pub(super) fn related(
         }
     }
     out
+}
+
+pub(super) fn unlisted_market(included: &str) -> Option<String> {
+    let clause = audience_clause(included)?.to_ascii_lowercase();
+    let end = [
+        " serving ",
+        " with ",
+        " who ",
+        " that ",
+        " located ",
+        " in ",
+        " near ",
+    ]
+    .iter()
+    .filter_map(|m| clause.find(m))
+    .min()
+    .unwrap_or(clause.len());
+    let terms = reference_terms(&clause[..end]);
+    let words: Vec<_> = terms
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "public"
+                    | "large"
+                    | "private"
+                    | "small"
+                    | "local"
+                    | "independent"
+                    | "nearby"
+                    | "new"
+                    | "american"
+                    | "regional"
+                    | "only"
+                    | "organizations"
+                    | "teams"
+                    | "owners"
+                    | "professionals"
+                    | "operators"
+            )
+        })
+        .collect();
+    if words.is_empty()
+        || words.len() > 4
+        || words
+            .iter()
+            .any(|w| w.len() > 32 || !w.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return None;
+    }
+    Some(words.join(" "))
 }

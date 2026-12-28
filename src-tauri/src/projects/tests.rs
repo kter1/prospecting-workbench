@@ -124,6 +124,7 @@ fn only_public_pages_for_the_same_branch_can_cross_projects() {
         links: vec![],
         etag: Some("original".into()),
         modified_at: None,
+        contact_blocks: None,
         technologies: vec![],
         tv_form: Some("Submit a pilot".into()),
         cached_at: None,
@@ -198,7 +199,8 @@ fn workspace_moves_all_projects_together_and_keeps_wal_rollback_data() {
     // Place schema-2 edits in the write-ahead log.
     for c in [&old, &sibling] {
         c.execute_batch(
-            "DROP TABLE discovery_locations;
+            "DROP TABLE operator_decisions; DROP TABLE operator_history; DROP TABLE contact_observations; DROP TABLE business_observations;
+            DROP TABLE discovery_locations;
             DROP INDEX run_stage_totals; DROP INDEX hidden_accounts; DROP INDEX passed_accounts;
             DROP INDEX run_tier; DROP INDEX run_ranking; DROP INDEX worker_queue;
             DROP INDEX account_runs; DROP INDEX company_phone; DROP INDEX company_name;
@@ -227,7 +229,7 @@ fn workspace_moves_all_projects_together_and_keeps_wal_rollback_data() {
     assert_eq!(
         a.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     assert_eq!(fs::read(saved).unwrap(), old_bytes);
     assert_eq!(fs::read(wal).unwrap(), wal_bytes);
@@ -263,7 +265,7 @@ fn incomplete_workspace_and_interrupted_stage_never_replace_a_project() {
         upgrade::activate(base).is_err(),
         "refuse to initialize a missing catalog member"
     );
-    assert!(!base.join("workspace-v3").exists());
+    assert!(!base.join("workspace-v4").exists());
     assert_eq!(db::list_accounts(&c).unwrap().len(), 1);
     let other = open_project(base, &id).unwrap();
     other.pragma_update(None, "user_version", 99).unwrap();
@@ -271,8 +273,8 @@ fn incomplete_workspace_and_interrupted_stage_never_replace_a_project() {
         upgrade::activate(base).is_err(),
         "a newer project blocks activation of every copy"
     );
-    assert!(!base.join("workspace-v3").exists());
-    other.pragma_update(None, "user_version", 3).unwrap();
+    assert!(!base.join("workspace-v4").exists());
+    other.pragma_update(None, "user_version", 4).unwrap();
     let (new, _lease) = upgrade::activate(base).unwrap();
     assert_eq!(
         db::list_accounts(&open_project(&new, "default").unwrap())
@@ -352,4 +354,205 @@ fn verify_legacy_snapshot_upgrade_and_reopen() {
     check(&old);
     assert_eq!(digest, Sha256::digest(fs::read(legacy).unwrap()));
     assert_eq!(digest, Sha256::digest(fs::read(path).unwrap()));
+}
+
+fn without_site(c: &Connection, id: &str, operator: &str) {
+    c.execute(
+        "INSERT INTO accounts(id,name,location,created_at,updated_at)
+        VALUES(?1,'Coast','Denver, CO',?2,?2)",
+        params![id, db::now()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT OR IGNORE INTO search_runs(id,query,status,started_at,result_limit)
+        VALUES('run','test','complete',?1,10)",
+        [db::now()],
+    )
+    .unwrap();
+    c.execute("INSERT INTO search_run_accounts(search_run_id,account_id,state,discovery_source,discovery_reason,
+        evidence_confidence,score,result_tier,assessment_ok,created_at,updated_at)
+        VALUES('run',?1,'qualified','source','public','high',80,'strong',1,?2,?2)",params![id,db::now()]).unwrap();
+    c.execute("INSERT INTO operator_decisions(search_run_id,account_id,operator_id,group_key,state,reason,updated_at)
+        VALUES('run',?1,?2,'brand:coast','confirmed','operator confirmed',?3)",params![id,operator,db::now()]).unwrap();
+}
+
+fn public_line(c: &Connection, id: &str, raw: &str, kind: &str) -> String {
+    let phone = db::normalize_us_phone(raw).unwrap();
+    let eid = db::upsert_evidence(
+        c,
+        id,
+        "https://board.example/records/44",
+        kind,
+        "Public business number",
+        &format!("Business phone: {raw}"),
+        "high",
+    )
+    .unwrap();
+    let flags = serde_json::json!([
+        "origin=state board",
+        format!("operator={id}"),
+        "location=denver",
+        format!("phone={phone}")
+    ]);
+    c.execute(
+        "UPDATE evidence SET quality_flags=?1 WHERE id=?2",
+        params![flags.to_string(), eid],
+    )
+    .unwrap();
+    db::add_contact(c, id, "company_main", raw, &eid, "medium").unwrap();
+    eid
+}
+
+#[test]
+fn operator_and_contact_restrictions_survive_retraction_regrouping_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project_id = new_project(root);
+    let a = open_project(root, "default").unwrap();
+    let b = open_project(root, &project_id).unwrap();
+    let operator = "org:state-board:licensed-45";
+    without_site(&a, "origin", operator);
+    without_site(&b, "by-owner", operator);
+    without_site(&b, "by-phone", "org:state-board:other");
+    without_site(&b, "by-brand", "brand:coast");
+    without_site(&b, "other-state", "org:neighbor-board:licensed-45");
+    without_site(&b, "untrusted", "org:state-board:unrelated");
+    let citation = public_line(&a, "origin", "(303) 555-0108", "verified_phone_record");
+    public_line(&b, "by-phone", "+13035550108", "verified_phone_record");
+    public_line(&b, "untrusted", "303-555-0108", "user_import");
+    db::set_outcome(&a, "origin", "contacted").unwrap();
+    db::set_suppression(&a, "origin", true).unwrap();
+    sync_flags(&a).unwrap();
+    for id in ["by-owner", "by-phone"] {
+        assert!(blocked_elsewhere(&b, id).unwrap());
+        assert!(previous_contact(&b, id).unwrap());
+        assert!(!db::is_search_eligible(&b, "run", id).unwrap());
+        let own = db::get_package(&b, id).unwrap();
+        assert!(own.suppressed && own.latest_outcome.is_none());
+    }
+    for id in ["by-brand", "other-state", "untrusted"] {
+        assert!(!blocked_elsewhere(&b, id).unwrap());
+        assert!(!previous_contact(&b, id).unwrap());
+        assert!(db::is_search_eligible(&b, "run", id).unwrap());
+    }
+    let hashes: Vec<String> = a
+        .prepare("SELECT identity FROM shared.contact_flags")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(hashes.len(), 2);
+    assert!(hashes
+        .iter()
+        .all(|key| key.len() == 64 && key.chars().all(|c| c.is_ascii_hexdigit())));
+    a.execute(
+        "UPDATE evidence SET retired_at=?1 WHERE id=?2",
+        params![db::now(), citation],
+    )
+    .unwrap();
+    a.execute("DELETE FROM contacts WHERE account_id='origin'", [])
+        .unwrap();
+    for c in [&a, &b] {
+        c.execute("UPDATE operator_decisions SET operator_id=account_id,state='provisional',revision=revision+1
+            WHERE operator_id=?1",[operator]).unwrap();
+    }
+    // Rebuild from the durable historical observations, even if shared
+    // indexes were lost and both accounts have been provisionally regrouped.
+    a.execute("DELETE FROM shared.contact_flags", []).unwrap();
+    drop((a, b));
+    let a = open_project(root, "default").unwrap();
+    let b = open_project(root, &project_id).unwrap();
+    for id in ["by-owner", "by-phone"] {
+        assert!(blocked_elsewhere(&b, id).unwrap());
+        assert!(!db::is_search_eligible(&b, "run", id).unwrap());
+    }
+    db::set_suppression(&a, "origin", false).unwrap();
+    sync_flags(&a).unwrap();
+    for id in ["by-owner", "by-phone"] {
+        assert!(!blocked_elsewhere(&b, id).unwrap());
+        assert!(previous_contact(&b, id).unwrap());
+        assert!(db::is_search_eligible(&b, "run", id).unwrap());
+    }
+}
+
+#[test]
+fn same_site_contact_can_match_a_verified_phone_without_sharing_private_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project_id = new_project(root);
+    let a = open_project(root, "default").unwrap();
+    let b = open_project(root, &project_id).unwrap();
+    branch(&a, "web", "Denver, CO");
+    without_site(&b, "listed", "org:test:licensed");
+    let phone = "+13035550108";
+    let row = db::upsert_evidence(
+        &a,
+        "web",
+        SITE,
+        "contact_record",
+        "Public business number",
+        "Office: (303) 555-0108",
+        "high",
+    )
+    .unwrap();
+    db::add_contact(&a, "web", "company_main", phone, &row, "high").unwrap();
+    public_line(&b, "listed", phone, "verified_phone_record");
+    db::set_suppression(&a, "web", true).unwrap();
+    sync_flags(&a).unwrap();
+    assert!(blocked_elsewhere(&b, "listed").unwrap());
+    assert!(!previous_contact(&b, "listed").unwrap());
+    assert!(!db::is_search_eligible(&b, "run", "listed").unwrap());
+    let page = db::get_search_overview(&b, "run").unwrap();
+    assert_eq!(page.strong_count, 0);
+    let page = db::get_search_page(
+        &b,
+        "run",
+        &crate::models::SearchPageRequest {
+            limit: 25,
+            offset: 0,
+            audience: "original".into(),
+            view: "shortlist".into(),
+            filter: String::new(),
+            focus: "all".into(),
+            order: "rank".into(),
+        },
+    )
+    .unwrap();
+    let counts = page.page.unwrap().original;
+    assert_eq!(
+        (counts.qualified, counts.shortlist, counts.excluded),
+        (0, 0, 1)
+    );
+    assert!(page.accounts.is_empty());
+    db::set_suppression(&a, "web", false).unwrap();
+    sync_flags(&a).unwrap();
+    assert!(db::is_search_eligible(&b, "run", "listed").unwrap());
+}
+
+#[test]
+fn upgrading_a_domain_only_catalog_preserves_existing_flags_and_column_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let old = Connection::open(root.join("directory.sqlite3")).unwrap();
+    old.execute_batch("CREATE TABLE contact_flags(identity TEXT NOT NULL,project TEXT NOT NULL,account TEXT NOT NULL,
+        blocked INTEGER NOT NULL,contacted INTEGER NOT NULL,PRIMARY KEY(project,account));").unwrap();
+    old.execute(
+        "INSERT INTO contact_flags VALUES(?1,'prior-project','row',1,1)",
+        [digest("coast.example")],
+    )
+    .unwrap();
+    drop(old);
+    let index = catalog(root).unwrap();
+    index
+        .execute(
+            "INSERT INTO contact_flags VALUES(?1,'prior-project','row',1,1)",
+            [digest("route:example")],
+        )
+        .unwrap();
+    drop(index);
+    let current = open_project(root, "default").unwrap();
+    branch(&current, "here", "Denver, CO");
+    assert!(blocked_elsewhere(&current, "here").unwrap());
+    assert!(previous_contact(&current, "here").unwrap());
 }

@@ -2,7 +2,7 @@
 //! so an older executable can always open its original, unmodified workspace.
 use super::*;
 
-const CURRENT: &str = "workspace-v3";
+const CURRENT: &str = "workspace-v4";
 const DIRECTORY: &str = "directory.sqlite3";
 const PROJECT: &str = "prospecting.sqlite3";
 
@@ -42,7 +42,16 @@ pub(super) fn activate(base: &Path) -> AppResult<(PathBuf, Connection)> {
     let staging = base.join(format!("upgrade-{}", Uuid::new_v4()));
     let available = available_space(base);
     fs::create_dir(&staging)?;
-    let result = stage(base, &staging, available).and_then(|_| {
+    let previous = base.join("workspace-v3");
+    let source = if previous.try_exists()? {
+        if !previous.join(DIRECTORY).is_file() {
+            return Err(invalid("The previous workspace has no catalog."));
+        }
+        previous.as_path()
+    } else {
+        base
+    };
+    let result = stage(source, &staging, available).and_then(|_| {
         fs::rename(&staging, &root)?;
         Ok(())
     });

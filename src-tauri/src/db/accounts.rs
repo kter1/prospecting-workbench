@@ -230,7 +230,8 @@ pub(super) fn match_account(
          FROM accounts a WHERE a.id IN (
             SELECT id FROM accounts WHERE domain=?1
             UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_external_id=?3
-            UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_record_url=?4 AND ?4<>'')",
+            UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_record_url=?4 AND ?4<>''
+            AND (?3 IS NULL OR source_external_id IS NULL))",
     )?;
     let mut rows = statement.query(params![domain, source, record, url, phone, counterpart])?;
     let mut best = None;

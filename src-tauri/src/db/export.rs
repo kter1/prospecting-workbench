@@ -18,7 +18,7 @@ pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()>
             "This backup exceeds the 256 MiB safety limit.".into(),
         ));
     }
-    if payload.starts_with(snapshot::HEADER) {
+    if payload.starts_with(snapshot::HEADER) || payload.starts_with(snapshot::PREVIOUS) {
         return restore_stream(connection, payload.as_bytes());
     }
     let document: Value = serde_json::from_str(payload)?;
@@ -28,7 +28,7 @@ pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()>
             "This is not a Prospecting Workbench backup.".into(),
         ));
     }
-    if matches!(contract_version, 4 | snapshot::VERSION) {
+    if matches!(contract_version, 4 | 5 | snapshot::VERSION) {
         return snapshot::restore(connection, &document);
     }
     if !(1..=u64::from(CONTRACT_VERSION)).contains(&contract_version)

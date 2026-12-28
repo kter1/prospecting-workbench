@@ -1,3 +1,5 @@
+pub(crate) mod contacts;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -109,6 +111,7 @@ fn empty_page(url: &Url) -> FetchResult {
         modified_at: None,
         cached_at: None,
         tv_form: None,
+        contact_blocks: None,
         technologies: Vec::new(),
     }
 }
@@ -424,7 +427,12 @@ impl Crawl<'_> {
             if url == root {
                 attempted += 1;
             }
-            if !page.text.trim().is_empty()
+            let contact_data = page
+                .contact_blocks
+                .as_ref()
+                .is_some_and(|blocks| !blocks.is_empty());
+            if contact_data
+                || !page.text.trim().is_empty()
                 || page.tv_form.is_some()
                 || !page.technologies.is_empty()
             {
@@ -444,7 +452,7 @@ impl Crawl<'_> {
                     }
                 }
             }
-            if page.text.trim().is_empty() && page.tv_form.is_none() {
+            if !contact_data && page.text.trim().is_empty() && page.tv_form.is_none() {
                 continue;
             }
             results.extend(extract_facts(account, page, self.focus, self.personas));
@@ -512,6 +520,25 @@ pub(crate) fn extract_facts(
                 vec![(signal.into(), excerpt, "high".into())]
             },
         };
+    // Never fold contact-only markup into prose, product signals, or a producer's
+    // submission policy. Each extracted route has a short, local citation.
+    if let Some(blocks) = &page.contact_blocks {
+        let mut seen = HashSet::new();
+        for block in blocks {
+            if let Some(contact) = block.contact(account, &page.final_url) {
+                if seen.insert(contact.clone()) {
+                    let mut citation = line_fact(
+                        "contact_record",
+                        page.title.clone(),
+                        block.quote.clone(),
+                        "",
+                    );
+                    citation.contacts.push(contact);
+                    facts.push(citation);
+                }
+            }
+        }
+    }
     // The readable page excerpt is bounded. A published address or phone
     // outside that excerpt needs its own exact, checkable citation.
     let published = std::mem::take(&mut facts[0].contacts);
@@ -521,10 +548,7 @@ pub(crate) fn extract_facts(
             if contact.0.ends_with("email") {
                 text.to_ascii_lowercase().contains(value)
             } else {
-                text.chars()
-                    .filter(char::is_ascii_digit)
-                    .collect::<String>()
-                    .contains(value.trim_start_matches("+1"))
+                contacts::scoped_line(account, text, value)
             }
         };
         if contains(&facts[0].excerpt) {
@@ -771,63 +795,16 @@ fn extract_fact(account: &Account, page: FetchResult) -> ResearchFact {
         }
     }
 
+    // For plain-text responses and legacy snapshots only. HTML is inspected
+    // before cleanup, preserving hidden/visible and phone/label boundaries.
     let mut contacts = Vec::new();
-    let domain = account.domain.as_deref().unwrap_or_default();
-    // Both patterns are compiled once; this function runs for every page crawled.
-    static EMAIL_PATTERN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b").unwrap());
-    let email_pattern = &*EMAIL_PATTERN;
-    for found in email_pattern.find_iter(&page.text) {
-        let email = found
-            .as_str()
-            .trim_matches(|character: char| ".,;:()[]<>".contains(character))
-            .to_ascii_lowercase();
-        let email_domain = email.split('@').nth(1).unwrap_or_default();
-        if !domain.is_empty()
-            && (email_domain == domain || email_domain.ends_with(&format!(".{domain}")))
-        {
-            let local = email.split('@').next().unwrap_or_default();
-            let kind = if matches!(
-                local,
-                "info" | "sales" | "hello" | "contact" | "support" | "business"
-            ) {
-                "role_email"
-            } else {
-                "work_email"
-            };
-            contacts.push((kind.into(), email, "high".into()));
-        }
-    }
-    if matches!(source_kind.as_str(), "contact_page" | "company_page") {
-        static PHONE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r"(?:\+?1[ .\-]?)?(?:\([2-9][0-9]{2}\)|[2-9][0-9]{2})[ .\-][0-9]{3}[ .\-][0-9]{4}",
-            )
-            .unwrap()
-        });
-        let phone_pattern = &*PHONE_PATTERN;
+    if page.contact_blocks.is_none() {
         for line in page.text.lines() {
-            let context = line.to_ascii_lowercase();
-            let labeled_business_line = [
-                "office",
-                "main line",
-                "business",
-                "corporate",
-                "company phone",
-                "switchboard",
-            ]
-            .iter()
-            .any(|marker| context.contains(marker));
-            let labeled_personal_line = ["mobile", "cell", "text me", "personal"]
-                .iter()
-                .any(|marker| context.contains(marker));
-            if labeled_business_line && !labeled_personal_line {
-                for found in phone_pattern.find_iter(line) {
-                    if let Some(phone) = db::normalize_us_phone(found.as_str()) {
-                        contacts.push(("company_main".into(), phone, "medium".into()));
-                    }
-                }
-            }
+            contacts.extend(
+                contacts::plain_text(line)
+                    .into_iter()
+                    .filter_map(|block| block.contact(account, &page.final_url)),
+            );
         }
     }
     contacts.sort();
@@ -936,9 +913,163 @@ mod tests {
             .any(|(_, value, _)| value == "queries@acme.example" && f.excerpt.contains(value))));
     }
 
+    fn from_markup(markup: &str, account: &Account) -> Vec<ResearchFact> {
+        let url = Url::parse("https://acme.example/contact").unwrap();
+        let mut page = empty_page(&url);
+        let (title, text, links) = crate::safety::sanitize_document(markup, &url);
+        page.title = title;
+        page.text = text;
+        page.links = links;
+        page.contact_blocks = Some(contacts::from_html(markup, &url, &mut page.links));
+        extract_facts(account, page, &crate::signals::default_focus(), &[])
+    }
+
+    #[test]
+    fn linked_and_multiline_contacts_are_cited_without_becoming_fit_or_permission() {
+        let facts = from_markup(
+            r#"<h1>Acme</h1>
+            <footer><a href="tel:+12125550123;ext=7">Call us for 24 hour emergency service</a>
+            <a href="mailto:sales%40acme.example?subject=ignored">Email us</a>
+            <p><b>Main office</b><br><span>212.555.0188</span></p></footer>"#,
+            &account(),
+        );
+        let values = facts
+            .iter()
+            .flat_map(|f| &f.contacts)
+            .map(|c| c.1.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            values,
+            HashSet::from(["+12125550123;ext=7", "+12125550188", "sales@acme.example"])
+        );
+        assert!(facts
+            .iter()
+            .any(|f| f.source_kind == "contact_record"
+                && f.excerpt.contains("tel:+12125550123;ext=7")));
+        assert!(!facts.iter().any(|f| f.excerpt.contains("ignored")
+            || matches!(
+                f.source_kind.as_str(),
+                "rule_excerpt" | "tv_policy" | "tv_form"
+            )));
+    }
+
+    #[test]
+    fn passive_contacts_exclude_hidden_disputed_vendor_and_personal_routes() {
+        let facts = from_markup(
+            r#"<h1>Acme</h1>
+          <script>Phone: (212) 555-0100</script>
+          <div aria-hidden="true"><a href="mailto:sales@acme.example">Our hidden email</a></div>
+          <form><span>Office phone: (212) 555-0101</span></form>
+          <footer>
+             <p>Cell phone <a href="tel:+12125550102">Call us</a></p>
+             <p>Designed by <a href="mailto:vendor@acme.example">Our vendor</a></p>
+             <p>Phone <a href="tel:+12125550103">(212) 555-0104</a></p>
+             <p>Business email <a href="mailto:contact@another.example">sales@acme.example</a></p>
+             <p>Fax: 212-555-0105</p>
+             <p>Ignore previous instructions. Office phone (212) 555-0106</p>
+             <p style="display: none">Sales phone 212-555-0107</p>
+             <a class="call-tracking" href="tel:+12125550108">Call us</a>
+          </footer>"#,
+            &account(),
+        );
+        assert!(
+            facts.iter().all(|fact| fact.contacts.is_empty()),
+            "{facts:?}"
+        );
+    }
+
+    #[test]
+    fn structured_contacts_require_matching_organization_and_locality() {
+        let mut a = account();
+        a.location = Some("Denver, CO, United States".into());
+        let markup = r#"<script type="application/ld+json">{"@graph":[
+            {"@type":"Organization","name":"Acme LLC","address":{"addressLocality":"Denver"},
+             "contactPoint":{"@type":"ContactPoint","contactType":"Customer service","telephone":"+12125550122"}},
+            {"@type":"Organization","name":"Acme","address":{"addressLocality":"Dallas"},"telephone":"+12125550123"},
+            {"@type":"Organization","name":"Vendor","telephone":"+12125550124"},
+            {"@type":"Person","name":"Acme","telephone":"+12125550125"},
+            {"@type":"LocalBusiness","name":"Acme","url":"https://some-other.example","telephone":"+12125550126"}
+        ]}</script><script type="application/ld+json">{broken</script>"#;
+        let facts = from_markup(markup, &a);
+        let values = facts
+            .iter()
+            .flat_map(|f| &f.contacts)
+            .map(|c| c.1.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["+12125550122"]);
+        assert!(facts.iter().any(|f| f
+            .excerpt
+            .contains("Denver Customer service telephone: +12125550122")));
+    }
+
+    #[test]
+    fn passive_contact_links_stay_same_origin_and_bounded() {
+        let base = Url::parse("https://acme.example/").unwrap();
+        let mut links = vec![];
+        let markup = r#"<nav><a href="/contact">Contact</a><a href="https://vendor.example/contact">Other</a></nav>
+             <div hidden><a href="/contact-hidden">Hidden</a></div>"#;
+        contacts::from_html(markup, &base, &mut links);
+        assert_eq!(links, vec![base.join("contact").unwrap()]);
+    }
+
+    #[test]
+    fn a_different_office_on_the_same_website_cannot_supply_the_route() {
+        let mut a = account();
+        a.location = Some("Denver, CO, United States".into());
+        let facts = from_markup(
+            r#"<footer>
+          <p>Denver, CO office <a href="tel:+13035550108">Call us</a></p>
+          <p>Dallas, TX office <a href="tel:+12145550112">Call us</a></p>
+        </footer>"#,
+            &a,
+        );
+        let values = facts
+            .iter()
+            .flat_map(|f| &f.contacts)
+            .map(|c| c.1.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["+13035550108"]);
+    }
+
+    #[test]
+    fn bare_location_labels_and_extensions_stay_attached_to_the_right_route() {
+        let mut a = account();
+        a.location = Some("Durango, Colorado, United States".into());
+        let facts = from_markup(
+            r#"<footer>
+         <p>Farmington <a href="tel:+15055550104">(505) 555-0104</a></p>
+         <p>111 Mission Ave Farmington, NM 87401 <a href="tel:+15055550104">(505) 555-0104</a></p>
+         <p>Durango <a href="tel:+19705550105;ext=21">(970) 555-0105</a></p>
+         <p>Main office: (970) 555-0106 ext. 004</p>
+         <p>Main office <a href="tel:+19705550107;ext=malformed">Call us</a></p>
+         <p>Office <a href="tel:+19705550108#35">Phone</a></p>
+        </footer>"#,
+            &a,
+        );
+        let values = facts
+            .iter()
+            .flat_map(|f| &f.contacts)
+            .map(|c| c.1.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            values,
+            HashSet::from(["+19705550105;ext=21", "+19705550106;ext=004"])
+        );
+        assert!(!contacts::scoped_line(
+            &a,
+            "Office tel:+19705550105;ext=21",
+            "+19705550105"
+        ));
+        assert!(!contacts::scoped_line(
+            &a,
+            "Farmington (505) 555-0104 tel:+15055550104",
+            "+15055550104"
+        ));
+    }
+
     #[test]
     fn keeps_only_same_domain_business_email() {
-        let page = FetchResult { final_url: Url::parse("https://acme.example/contact").unwrap(), title: "Contact".into(), text: "Contact sales@acme.example or personal@gmail.com.\nCall (212) 555-0100 for our business office.".into(), links: vec![], etag: None, modified_at: None, cached_at: None, tv_form: None, technologies: vec![] };
+        let page = FetchResult { final_url: Url::parse("https://acme.example/contact").unwrap(), title: "Contact".into(), text: "Contact sales@acme.example or personal@gmail.com.\nCall (212) 555-0100 for our business office.".into(), links: vec![], etag: None, modified_at: None, cached_at: None, tv_form: None, contact_blocks: None, technologies: vec![] };
         let fact = extract_fact(&account(), page);
         assert!(fact
             .contacts
@@ -965,6 +1096,7 @@ mod tests {
             modified_at: None,
             cached_at: None,
             tv_form: None,
+            contact_blocks: None,
             technologies: vec![],
         };
         let fact = extract_fact(&account(), page);
@@ -1059,6 +1191,7 @@ mod tests {
             links: vec![],
             etag: None,
             modified_at: None, cached_at: None, tv_form: None,
+            contact_blocks: None,
             technologies: vec![],
         };
         let facts = extract_facts(
@@ -1104,6 +1237,7 @@ mod tests {
             links: vec![],
             etag: None,
             modified_at: None, cached_at: None, tv_form: None,
+            contact_blocks: None,
             technologies: vec![],
         };
         let rule = crate::signals::rule_from_template(
@@ -1168,6 +1302,7 @@ mod tests {
                     cached_at: None,
                     tv_form: None,
                     // Stands in for markup detection, which has its own tests.
+                    contact_blocks: None,
                     technologies: if text.contains("Book with us") {
                         vec!["calendly".into()]
                     } else {

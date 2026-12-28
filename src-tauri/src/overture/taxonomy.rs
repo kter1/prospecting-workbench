@@ -2,6 +2,23 @@
 //! Skip unsupported classes rather than guessing (a tile shop is not an installer).
 pub fn supports(category: &str) -> bool {
     !classes(category).is_empty()
+        || category.strip_prefix("market:").is_some_and(|key| {
+            key.len() >= 4
+                && key.len() <= 100
+                && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+}
+
+pub(super) fn matches(category: &str, label: &str) -> bool {
+    if let Some(key) = category.strip_prefix("market:") {
+        return key.split('_').all(|k| {
+            k.len() >= 3
+                && label
+                    .split('_')
+                    .any(|word| word == k || word.strip_suffix('s') == Some(k))
+        });
+    }
+    classes(category).contains(&label)
 }
 
 pub(super) fn classes(category: &str) -> &'static [&'static str] {

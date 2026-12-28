@@ -13,9 +13,11 @@ pub(super) fn hidden_expr(c: &Connection) -> AppResult<String> {
             [],
             |r| r.get::<_, bool>(0),
         )? {
-        " OR (a.domain IS NOT NULL AND EXISTS(SELECT 1 FROM shared.contact_flags sf WHERE sf.identity=domain_digest(a.domain) AND sf.blocked=1))"
+        let keys = crate::projects::restriction_keys(c)?;
+        format!(" OR EXISTS(SELECT 1 FROM shared.contact_flags sf WHERE sf.blocked=1 AND sf.identity IN ({keys})
+            AND (sf.project!=(SELECT id FROM current_project) OR sf.account!=a.id))")
     } else {
-        ""
+        String::new()
     };
     // A new project usually has no holds. In that case there is no
     // reason to visit every company row to compute a page of totals.
@@ -107,7 +109,23 @@ fn counts(
             watchlist: r.get(6)?,
             excluded: r.get(7)?,
             failed: r.get(8)?,
+            ..Default::default()
         };
+    }
+    let mut info=c.prepare_cached("SELECT ra.related,
+       COUNT(DISTINCT CASE WHEN d.state='confirmed' THEN d.operator_id END),
+       COUNT(DISTINCT CASE WHEN d.state='provisional' THEN d.operator_id END),
+       SUM(CASE WHEN ra.matched_features_json LIKE '%tv_%' THEN EXISTS(SELECT 1 FROM json_each(ra.matched_features_json) f WHERE json_extract(f.value,'$.ruleId') IN ('tv_queries','tv_format','tv_related_policy') AND json_array_length(f.value,'$.evidenceIds')>0) ELSE 0 END),
+       COUNT(*)
+       FROM search_run_accounts ra LEFT JOIN operator_decisions d ON d.account_id=ra.account_id AND d.search_run_id=ra.search_run_id
+       WHERE ra.search_run_id=?1 GROUP BY ra.related")?;
+    let mut rows = info.query([run])?;
+    while let Some(r) = rows.next()? {
+        let counts = &mut both[usize::from(r.get::<_, bool>(0)?)];
+        counts.confirmed = r.get(1)?;
+        counts.provisional = r.get(2)?;
+        counts.policies = r.get(3)?;
+        counts.locations = r.get(4)?;
     }
     Ok(both)
 }
@@ -193,30 +211,52 @@ pub(super) fn select_page(
         ),
         _ => String::new(),
     };
+    // Filter offices before grouping. A search for a branch must open that
+    // branch even if another location ordinarily represents the operator.
+    let grouped = !matches!(request.view.as_str(),"shortlist"|"qualified") && c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operator_decisions WHERE search_run_id=?1 AND operator_id<>account_id
+        GROUP BY operator_id HAVING count(*)>1)",[run],|r|r.get::<_,bool>(0))?;
+    let group_join = if grouped {
+        "LEFT JOIN operator_decisions d ON d.account_id=ra.account_id AND d.search_run_id=ra.search_run_id"
+    } else {
+        ""
+    };
     let where_sql = format!(
-        "FROM search_run_accounts ra JOIN accounts a ON a.id=ra.account_id WHERE {}",
+        "FROM search_run_accounts ra JOIN accounts a ON a.id=ra.account_id {group_join} WHERE {}",
         clauses.join(" AND ")
     );
-    let total: i64 =
-        if request.filter.trim().is_empty() && matches!(request.focus.as_str(), "" | "all") {
-            unfiltered_total
-        } else {
-            c.query_row(
-                &format!("SELECT count(*) {where_sql}"),
-                rusqlite::params_from_iter(args.iter()),
-                |r| r.get(0),
-            )?
-        };
+    let total: i64 = if grouped {
+        c.query_row(
+            &format!("SELECT count(DISTINCT coalesce(d.operator_id,ra.account_id)) {where_sql}"),
+            rusqlite::params_from_iter(args.iter()),
+            |r| r.get(0),
+        )?
+    } else if request.filter.trim().is_empty() && matches!(request.focus.as_str(), "" | "all") {
+        unfiltered_total
+    } else {
+        c.query_row(
+            &format!("SELECT count(*) {where_sql}"),
+            rusqlite::params_from_iter(args.iter()),
+            |r| r.get(0),
+        )?
+    };
     let limit = request.limit.clamp(1, 100);
     let offset = request
         .offset
         .clamp(0, ((total - 1).max(0) / limit) * limit);
     args.push(limit.into());
     args.push(offset.into());
-    let statement=format!("SELECT ra.account_id {where_sql}
-       ORDER BY {order} CASE WHEN ra.result_tier='strong' THEN 0 WHEN {PENDING} THEN 1 WHEN ra.result_tier='near_match' THEN 2 ELSE 3 END,
+    let ordering=format!("{order} CASE WHEN ra.result_tier='strong' THEN 0 WHEN {PENDING} THEN 1 WHEN ra.result_tier='near_match' THEN 2 ELSE 3 END,
        CASE WHEN ra.result_tier='near_match' THEN CASE WHEN {ELIGIBLE} THEN 0 WHEN {policies} THEN 1 ELSE 2 END ELSE 0 END,
-       ra.score DESC,ra.created_at,ra.account_id LIMIT ? OFFSET ?");
+       ra.score DESC,ra.created_at,ra.account_id");
+    let statement = if grouped {
+        format!("SELECT account_id FROM (SELECT ra.account_id,
+          row_number() OVER (PARTITION BY coalesce(d.operator_id,ra.account_id) ORDER BY {ordering}) representative,
+          row_number() OVER (ORDER BY {ordering}) position {where_sql})
+          WHERE representative=1 ORDER BY position LIMIT ? OFFSET ?")
+    } else {
+        format!("SELECT ra.account_id {where_sql} ORDER BY {ordering} LIMIT ? OFFSET ?")
+    };
     let mut stmt = c.prepare_cached(&statement)?;
     let ids = stmt
         .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(0))?

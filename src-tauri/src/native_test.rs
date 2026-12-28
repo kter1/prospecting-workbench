@@ -16,6 +16,44 @@ fn live_phase() -> Option<&'static str> {
     }
 }
 
+// Called after the ranked progress commit. The producers and workers are
+// futures in the same select loop. Leave them unpolled until the independent
+// desktop observer pins its read. Never hold a DB lock while the UI refreshes.
+pub(crate) async fn await_snapshot(state: &AppState, run: &str) -> AppResult<()> {
+    if !matches!(live_phase(), Some("resume" | "diagnostic")) {
+        return Ok(());
+    }
+    let Some(root) = state.app_data_dir.parent() else {
+        return Ok(());
+    };
+    let early = root.join("early.json");
+    let checkpoint = root.join("checkpoint.json");
+    if checkpoint.exists() {
+        return Ok(());
+    }
+    let (eligible,confirmed):(i64,i64)=state.connection()?.query_row(
+        "SELECT count(*) FILTER (WHERE ra.state='qualified' AND ra.assessment_ok=1 AND ra.score>=70 AND ra.evidence_confidence IN ('medium','high')),
+        count(DISTINCT CASE WHEN d.state='confirmed' THEN d.operator_id END)
+        FROM search_run_accounts ra JOIN operator_decisions d ON d.account_id=ra.account_id AND d.search_run_id=ra.search_run_id
+        WHERE ra.related=0 AND ra.search_run_id=?1",[run],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let path = if eligible >= 60 && confirmed >= 2000 {
+        checkpoint
+    } else if eligible >= 50 {
+        early
+    } else {
+        return Ok(());
+    };
+    for _ in 0..200 {
+        if path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(AppError::Message(
+        "The desktop observer missed the first ranked checkpoint.".into(),
+    ))
+}
+
 fn qwen_enabled() -> bool {
     live_phase().is_none() && std::env::var("PROSPECTOR_NATIVE_QWEN").as_deref() == Ok("1")
 }
@@ -115,6 +153,7 @@ impl research::Fetcher for Fixture {
             modified_at: None,
             cached_at: None,
             tv_form: None,
+            contact_blocks: None,
             technologies: vec![],
         })
     }

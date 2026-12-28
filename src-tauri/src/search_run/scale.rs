@@ -180,12 +180,18 @@ async fn produce(
     id: &str,
     b: &SearchBrief,
     tasks: &[Task],
-    bulk: bool,
+    lane: &str,
 ) -> AppResult<()> {
     let mut queue = tasks
         .iter()
         .enumerate()
-        .filter(|(_, t)| (t.source == "overture") == bulk && t.summary.status == "running")
+        .filter(|(_, t)| {
+            t.summary.status == "running"
+                && match t.source.as_str() {
+                    "overture" | "wa_li" => t.source == lane,
+                    _ => lane == "other",
+                }
+        })
         .map(|(i, t)| (i, t.clone(), 0u32))
         .collect::<std::collections::VecDeque<_>>();
     while let Some((i, mut task, tries)) = queue.pop_front() {
@@ -282,7 +288,7 @@ async fn produce(
         if task.summary.status == "running" {
             queue.push_back((i, task, 0));
         }
-        let delay = if !bulk {
+        let delay = if lane == "other" {
             700
         } else if pending > 5000 {
             (pending as u64).min(60000)
@@ -294,6 +300,21 @@ async fn produce(
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     Ok(())
+}
+
+fn claim_priority(c: &Connection, id: &str, condition: &'static str) -> AppResult<Option<String>> {
+    let sql=format!("SELECT ra.account_id FROM search_run_accounts ra
+        JOIN accounts a ON a.id=ra.account_id JOIN operator_decisions d ON d.search_run_id=ra.search_run_id AND d.account_id=ra.account_id
+        WHERE ra.search_run_id=?1 AND ra.state='discovered' AND ra.related=0 AND {condition}
+        ORDER BY ra.created_at,ra.account_id LIMIT 1");
+    let picked: Option<String> = c
+        .prepare_cached(&sql)?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
+    if let Some(key) = &picked {
+        c.execute("UPDATE search_run_accounts SET state='screening' WHERE search_run_id=?1 AND account_id=?2",params![id,key])?;
+    }
+    Ok(picked)
 }
 
 fn claim(c: &Connection, id: &str, related: bool) -> AppResult<Option<String>> {
@@ -326,7 +347,21 @@ async fn research(
             if db::search_run_is_cancelled(&c, id)? {
                 return Ok(());
             }
-            claim(&c, id, index % 6 == 5)?
+            // Reserve work for companies without websites and unresolved
+            // branches even when a large source orders website rows first.
+            let rotated = match index % 12 {
+                2 | 8 => claim_priority(&c, id, "a.website_url IS NULL")?,
+                4 => claim_priority(&c, id, "d.state='provisional'")?,
+                0 | 1 | 3 | 6 | 7 | 9 => {
+                    claim_priority(&c, id, "a.website_url IS NOT NULL AND d.state='pending'")?
+                }
+                _ => None,
+            };
+            if rotated.is_some() {
+                rotated
+            } else {
+                claim(&c, id, index % 6 == 5)?
+            }
         };
         let Some(key) = picked else {
             if finished {
@@ -358,8 +393,9 @@ pub(super) async fn execute(
     let done = AtomicBool::new(false);
     let discover = async {
         tokio::try_join!(
-            produce(state, id, b, &tasks, true),
-            produce(state, id, b, &tasks, false)
+            produce(state, id, b, &tasks, "overture"),
+            produce(state, id, b, &tasks, "wa_li"),
+            produce(state, id, b, &tasks, "other")
         )?;
         done.store(true, Ordering::Release);
         Ok::<(), AppError>(())
@@ -393,6 +429,10 @@ pub(super) async fn execute(
                let (total,checked)=update(&*state.connection()?,id,b)?;
                let (stage,percent)=if done.load(Ordering::Acquire){("Checking evidence",50+49*checked/total.max(1))}else{("Discovering and checking",5)};
                publish_search_progress(state,sink,id,percent,&format!("{stage} · {checked} of {total} original prospects checked"))?;
+               #[cfg(feature="native-e2e")]
+               if total>=2000 && checked>=50 {
+                   crate::native_test::await_snapshot(state,id).await?;
+               }
            }
         }
     }

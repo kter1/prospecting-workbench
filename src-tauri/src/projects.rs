@@ -65,12 +65,30 @@ fn catalog(root: &Path) -> AppResult<Connection> {
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT COLLATE NOCASE UNIQUE NOT NULL);
         INSERT OR IGNORE INTO projects VALUES ('default','My first project');
         CREATE TABLE IF NOT EXISTS contact_flags(identity TEXT NOT NULL,project TEXT NOT NULL,account TEXT NOT NULL,
-            blocked INTEGER NOT NULL,contacted INTEGER NOT NULL, PRIMARY KEY(project,account));
+            blocked INTEGER NOT NULL,contacted INTEGER NOT NULL, PRIMARY KEY(project,account,identity));
         CREATE INDEX IF NOT EXISTS by_business ON contact_flags(identity);
         CREATE TABLE IF NOT EXISTS pages(identity TEXT,url TEXT,final_url TEXT,title TEXT,body TEXT,links TEXT,
             etag TEXT,modified TEXT,technologies TEXT,confirmed TEXT,form TEXT,owner TEXT,
             PRIMARY KEY(identity,url));
         DELETE FROM pages WHERE julianday(confirmed)<julianday('now','-7 days');")?;
+    // Keep the same five columns for rollback. Older catalogs allowed only
+    // one identity (a domain) per account. Copy those restrictions atomically.
+    if c.query_row(
+        "SELECT pk=0 FROM pragma_table_info('contact_flags') WHERE name='identity'",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let tx = c.unchecked_transaction()?;
+        tx.execute_batch("CREATE TABLE contact_flags_v2(
+            identity TEXT NOT NULL,project TEXT NOT NULL,account TEXT NOT NULL,
+            blocked INTEGER NOT NULL,contacted INTEGER NOT NULL,PRIMARY KEY(project,account,identity));
+            INSERT INTO contact_flags_v2 SELECT * FROM contact_flags;
+            DROP TABLE contact_flags;
+            ALTER TABLE contact_flags_v2 RENAME TO contact_flags;
+            CREATE INDEX by_business ON contact_flags(identity);")?;
+        tx.commit()?;
+    }
+    c.execute_batch("CREATE INDEX IF NOT EXISTS by_blocked_business ON contact_flags(identity) WHERE blocked=1;")?;
     Ok(c)
 }
 
@@ -123,6 +141,34 @@ fn open_project(root: &Path, id: &str) -> AppResult<Connection> {
         FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8,
         |ctx| Ok(digest(&ctx.get::<String>(0)?)),
     )?;
+    c.create_scalar_function(
+        "route_digest",
+        5,
+        FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8,
+        |ctx| {
+            Ok(trusted_route(
+                &ctx.get::<String>(0)?,
+                &ctx.get::<String>(1)?,
+                &ctx.get::<String>(2)?,
+                &ctx.get::<String>(3)?,
+                ctx.get::<Option<String>>(4)?.as_deref(),
+            ))
+        },
+    )?;
+    c.create_scalar_function(
+        "website_digest",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8,
+        |ctx| {
+            Ok(ctx
+                .get::<Option<String>>(0)?
+                .and_then(|url| db::normalize_domain(&url))
+                .map(|domain| digest(&domain)))
+        },
+    )?;
+    if has_verification(&c)? {
+        c.execute_batch("CREATE INDEX IF NOT EXISTS history_by_account ON operator_history(account_id,operator_id)")?;
+    }
     c.execute(
         "ATTACH DATABASE ?1 AS shared",
         [root.join("directory.sqlite3").to_string_lossy()],
@@ -230,7 +276,7 @@ pub(crate) fn attached(c: &Connection) -> AppResult<bool> {
 fn digest(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.trim().to_lowercase().as_bytes()))
 }
-fn identity(c: &Connection, id: &str, strict: bool) -> AppResult<Option<String>> {
+fn page_identity(c: &Connection, id: &str) -> AppResult<Option<String>> {
     let Some((domain, name, location, site)) = c
         .query_row(
             "SELECT domain,name,location,website_url FROM accounts WHERE id=?1",
@@ -252,10 +298,6 @@ fn identity(c: &Connection, id: &str, strict: bool) -> AppResult<Option<String>>
         return Ok(None);
     };
     // Only published facts about the same branch can cross the project boundary.
-    // Suppression is deliberately broader so an office cannot bypass a block.
-    if !strict {
-        return Ok(Some(digest(&domain)));
-    }
     let Some(location) = location.filter(|v| !v.trim().is_empty()) else {
         return Ok(None);
     };
@@ -264,18 +306,116 @@ fn identity(c: &Connection, id: &str, strict: bool) -> AppResult<Option<String>>
         site.unwrap_or_default()
     ))))
 }
+// The authority identifier is scoped to its issuer. A provisional brand,
+// account UUID or raw imported contact must never become a shared identity.
+// Keep historical citations for *restrictions only*, even after a retraction.
+fn trusted_route(
+    value: &str,
+    kind: &str,
+    source: &str,
+    flags: &str,
+    domain: Option<&str>,
+) -> Option<String> {
+    let url = db::normalize_public_url(source)?;
+    let normalized = if kind == "verified_phone_record" {
+        let phone = db::normalize_us_phone(value)?;
+        let flags: Vec<String> = serde_json::from_str(flags).ok()?;
+        let field = |key: &str| {
+            flags
+                .iter()
+                .find_map(|s| s.strip_prefix(key))
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
+        };
+        field("origin=")?;
+        field("operator=")?;
+        field("location=")?;
+        if db::normalize_us_phone(field("phone=")?)? != phone {
+            return None;
+        }
+        phone
+    } else {
+        if !matches!(
+            kind,
+            "contact_record"
+                | "company_page"
+                | "contact_page"
+                | "leadership_page"
+                | "careers_page"
+                | "company_news"
+        ) {
+            return None;
+        }
+        let domain = domain?;
+        if db::normalize_domain(&url)? != domain {
+            return None;
+        }
+        if value.contains('@') {
+            let email = db::normalize_email(value)?;
+            let (_, host) = email.split_once('@')?;
+            if host != domain && !host.ends_with(&format!(".{domain}")) {
+                return None;
+            }
+            email
+        } else {
+            db::normalize_us_phone(value)?
+        }
+    };
+    Some(digest(&format!("route:{normalized}")))
+}
+
+fn has_verification(c: &Connection) -> AppResult<bool> {
+    Ok(c.query_row(
+        "SELECT count(*)=3 FROM main.sqlite_schema WHERE type='table' AND name IN
+        ('operator_decisions','operator_history','contact_observations')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+// The correlated version runs inside the results query where a.id is the
+// account. The bound version is used by detail and sync. Older projects with
+// no operator tables retain their existing domain restrictions.
+pub(crate) fn restriction_keys(c: &Connection) -> AppResult<String> {
+    key_query(c, "a.id")
+}
+fn key_query(c: &Connection, owner: &str) -> AppResult<String> {
+    let mut keys = format!(
+        "SELECT CASE WHEN k.domain IS NOT NULL THEN domain_digest(k.domain)
+        ELSE website_digest(k.website_url) END AS identity FROM accounts k WHERE k.id={owner}"
+    );
+    if has_verification(c)? {
+        keys.push_str(&format!(" UNION ALL SELECT domain_digest('operator:'||od.operator_id)
+                FROM operator_decisions od WHERE od.account_id={owner} AND od.state='confirmed' AND od.operator_id GLOB 'org:?*:?*'
+            UNION ALL SELECT domain_digest('operator:'||oh.operator_id)
+                FROM operator_history oh WHERE oh.account_id={owner} AND oh.state='confirmed' AND oh.operator_id GLOB 'org:?*:?*'
+            UNION ALL SELECT route_digest(co.value,e.source_kind,e.source_url,e.quality_flags,k.domain)
+                FROM contact_observations co JOIN evidence e ON e.id=co.evidence_id AND e.account_id=co.account_id
+                JOIN accounts k ON k.id=co.account_id WHERE co.account_id={owner}"));
+    }
+    Ok(keys)
+}
+
 pub fn sync_flags(c: &Connection) -> AppResult<()> {
     if !attached(c)? {
         return Ok(());
     }
     let tx = c.unchecked_transaction()?;
-    tx.execute(
-        "DELETE FROM shared.contact_flags WHERE project=(SELECT id FROM current_project)",
-        [],
-    )?;
+    // An explicit unblock clears the block but does not erase the prior
+    // contact warning. Losing a website or citation cannot silently unblock.
+    tx.execute("DELETE FROM shared.contact_flags WHERE project=(SELECT id FROM current_project)
+        AND account NOT IN (SELECT account_id FROM suppressions UNION SELECT account_id FROM outcomes
+          WHERE outcome IN ('contacted','replied','meeting'))",[])?;
+    let keys = key_query(&tx, "?1")?;
     let mut stmt=tx.prepare("SELECT id,EXISTS(SELECT 1 FROM suppressions WHERE account_id=a.id),
         EXISTS(SELECT 1 FROM outcomes WHERE account_id=a.id AND outcome IN ('contacted','replied','meeting'))
-        FROM accounts a WHERE id IN (SELECT account_id FROM suppressions UNION SELECT account_id FROM outcomes)")?;
+        FROM accounts a WHERE id IN (SELECT account_id FROM suppressions UNION SELECT account_id FROM outcomes
+          WHERE outcome IN ('contacted','replied','meeting'))")?;
+    let mut insert = tx.prepare(&format!(
+        "INSERT OR IGNORE INTO shared.contact_flags
+        SELECT identity,(SELECT id FROM current_project),?1,?2,?3 FROM ({keys})
+        WHERE identity IS NOT NULL"
+    ))?;
     for row in stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -284,27 +424,30 @@ pub fn sync_flags(c: &Connection) -> AppResult<()> {
         ))
     })? {
         let (id, blocked, contacted) = row?;
-        if let Some(key) = identity(&tx, &id, false)? {
-            tx.execute("INSERT INTO shared.contact_flags VALUES(?1,(SELECT id FROM current_project),?2,?3,?4)",params![key,id,blocked,contacted])?;
-        }
+        tx.execute("UPDATE shared.contact_flags SET blocked=?2,contacted=?3 WHERE project=(SELECT id FROM current_project) AND account=?1",params![id,blocked,contacted])?;
+        insert.execute(params![id, blocked, contacted])?;
     }
+    drop(insert);
     drop(stmt);
     tx.commit()?;
     Ok(())
 }
+
 fn flags(c: &Connection, id: &str) -> AppResult<(bool, bool)> {
-    if !attached(c)? {
+    if !attached(c)?
+        || !c
+            .prepare_cached("SELECT 1 FROM shared.contact_flags LIMIT 1")?
+            .exists([])?
+    {
         return Ok((false, false));
     }
-    let Some(key) = identity(c, id, false)? else {
-        return Ok((false, false));
-    };
-    Ok(c.query_row(
-        "SELECT COALESCE(MAX(blocked),0),COALESCE(MAX(contacted),0) FROM shared.contact_flags
-        WHERE identity=?1 AND (project!=(SELECT id FROM current_project) OR account!=?2)",
-        params![key, id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
+    let keys = key_query(c, "?1")?;
+    Ok(c.prepare_cached(&format!(
+        "SELECT COALESCE(MAX(sf.blocked),0),COALESCE(MAX(sf.contacted),0)
+        FROM shared.contact_flags sf WHERE sf.identity IN ({keys})
+        AND (sf.project!=(SELECT id FROM current_project) OR sf.account!=?1)"
+    ))?
+    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 pub fn blocked_elsewhere(c: &Connection, id: &str) -> AppResult<bool> {
     Ok(flags(c, id)?.0)
@@ -319,7 +462,7 @@ pub fn share_page(c: &Connection, id: &str, url: &str) -> AppResult<()> {
     if !attached(c)? {
         return Ok(());
     }
-    if let Some(key) = identity(c, id, true)? {
+    if let Some(key) = page_identity(c, id)? {
         c.execute("INSERT OR REPLACE INTO shared.pages
             SELECT ?1,url,final_url,title,text,links_json,etag,modified_at,technologies_json,fetched_at,tv_form,(SELECT id FROM current_project)
             FROM page_cache WHERE account_id=?2 AND url=?3",params![key,id,url])?;
@@ -330,7 +473,7 @@ pub fn reuse_page(c: &Connection, id: &str, url: &str) -> AppResult<()> {
     if !attached(c)? {
         return Ok(());
     }
-    if let Some(key) = identity(c, id, true)? {
+    if let Some(key) = page_identity(c, id)? {
         c.execute("INSERT INTO page_cache(account_id,url,final_url,title,text,links_json,etag,modified_at,technologies_json,fetched_at,tv_form)
             SELECT ?1,url,final_url,title,body,links,etag,modified,technologies,confirmed,form FROM shared.pages
             WHERE identity=?2 AND url=?3 AND julianday(confirmed)>julianday('now','-1 day')

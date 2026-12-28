@@ -2,9 +2,20 @@ use super::*;
 use crate::{catalog, matcher::Text, signals};
 use overture::Batch;
 
+fn categories(b: &SearchBrief) -> Vec<String> {
+    b.segments
+        .iter()
+        .chain(&b.related_segments)
+        .map(|s| s.id.clone())
+        .collect()
+}
+
 pub(super) fn plan(b: &SearchBrief) -> Vec<Task> {
     let mut out = Vec::new();
     for lane in b.discovery_lanes.iter().filter(|l| l.mode == "automatic") {
+        if lane.source == "wa_li" && !overture::wa_supported(&b.geography, &categories(b)) {
+            continue;
+        }
         if matches!(lane.source.as_str(), "sec" | "usaspending") {
             out.push(Task::new(&lane.source, &lane.label, &lane.id, &b.geography));
         } else if matches!(lane.source.as_str(), "wikidata" | "ror") {
@@ -81,15 +92,18 @@ pub(super) async fn fetch(
 ) -> AppResult<Batch> {
     static BULK: Semaphore = Semaphore::const_new(1);
     static PUBLIC: Semaphore = Semaphore::const_new(1);
+    static WA: Semaphore = Semaphore::const_new(1);
     let _permit = if t.source == "overture" {
         &BULK
+    } else if t.source == "wa_li" {
+        &WA
     } else {
         &PUBLIC
     }
     .acquire()
     .await
     .expect("static source semaphore");
-    if matches!(t.source.as_str(), "overture" | "irs")
+    if matches!(t.source.as_str(), "overture" | "irs" | "wa_li")
         && crate::projects::available_space(&state.app_data_dir)
             .is_some_and(|n| n < 512 * 1024 * 1024)
     {
@@ -119,20 +133,37 @@ pub(super) async fn fetch(
             .await
         }
         "irs" => return irs::fetch(&state.client, &b.geography, t.cursor.as_deref()).await,
+        "wa_li" => {
+            return overture::wa_batch(
+                &state.client,
+                &categories(b),
+                &b.geography,
+                t.cursor.as_deref(),
+            )
+            .await
+        }
         "overture" => {
             if t.version != overture::RELEASE {
                 return Err(invalid(
                     "Places edition changed. Start a new search to use the newer edition.",
                 ));
             }
-            let cats = b
+            let mut cats = categories(b);
+            let dynamic = b
                 .segments
                 .iter()
-                .chain(&b.related_segments)
-                .map(|s| s.id.clone())
+                .filter_map(overture::unlisted_category)
                 .collect::<Vec<_>>();
-            return overture::next_batch(&state.client, &cats, &b.geography, t.cursor.as_deref())
-                .await;
+            cats.extend(dynamic.iter().cloned());
+            let mut batch =
+                overture::next_batch(&state.client, &cats, &b.geography, t.cursor.as_deref())
+                    .await?;
+            for (key, _) in &mut batch.rows {
+                if dynamic.contains(key) {
+                    *key = catalog::GENERAL_BUSINESS.to_owned();
+                }
+            }
+            return Ok(batch);
         }
         "overpass" => {
             let rotation = db::search_rotation(&*state.connection()?, id)?;
@@ -329,6 +360,7 @@ async fn ror(state: &AppState, t: &Task, page: &mut Batch) -> AppResult<()> {
         page.rows.push((
             t.target.clone(),
             DiscoveryResult {
+                provenance: None,
                 source: "ROR".into(),
                 company_name: name.into(),
                 domain: site.as_deref().and_then(db::normalize_domain),
