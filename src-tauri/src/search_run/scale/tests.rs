@@ -225,20 +225,8 @@ async fn same_policy_is_reviewable_at_eleven_and_nine_until_withdrawn() {
 #[tokio::test]
 #[ignore = "Public read-only first-page comparisons. Uses no local model or imported organizations."]
 async fn live_non_storefront_samples() {
-    use std::sync::{Arc, Mutex};
     let dir = tempfile::tempdir().unwrap();
-    let client = crate::build_client().unwrap();
-    let state = AppState {
-        database: Arc::new(Mutex::new(
-            db::open(&dir.path().join("comparisons.sqlite3")).unwrap(),
-        )),
-        project_id: "default".into(),
-        client: client.clone(),
-        local_client: crate::build_local_client().unwrap(),
-        app_data_dir: dir.path().to_path_buf(),
-        robots: Arc::default(),
-        fetcher: Arc::new(crate::research::PublicFetcher { client }),
-    };
+    let state = comparison_state(&dir);
     for query in [
         "I sell circulation software to book publishers and literary agencies only",
         "We sell equipment to research institutes",
@@ -283,4 +271,60 @@ async fn live_non_storefront_samples() {
         }
         db::finish_search_run(&state.connection().unwrap(), &id, "complete", None).unwrap();
     }
+}
+
+fn comparison_state(dir: &tempfile::TempDir) -> AppState {
+    use std::sync::{Arc, Mutex};
+    let client = crate::build_client().unwrap();
+    AppState {
+        database: Arc::new(Mutex::new(
+            db::open(&dir.path().join("comparisons.sqlite3")).unwrap(),
+        )),
+        project_id: "default".into(),
+        client: client.clone(),
+        local_client: crate::build_local_client().unwrap(),
+        app_data_dir: dir.path().to_path_buf(),
+        robots: Arc::default(),
+        fetcher: Arc::new(crate::research::PublicFetcher { client }),
+    }
+}
+
+#[tokio::test]
+#[ignore = "Checks live TV policy pages in isolation. Never sends a query or submits a form."]
+async fn live_tv_policy_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = comparison_state(&dir);
+    let mut b =
+        brief("Find television production companies that accept open queries for TV shows").await;
+    b.discovery_lanes
+        .retain(|lane| lane.source == producer_sites::SOURCE);
+    assert_eq!(b.discovery_lanes.len(), 1);
+    let expected = producer_sites::candidates(&b).len();
+    assert!(expected > 0);
+    let id = db::create_search_run(&state.connection().unwrap(), &b)
+        .unwrap()
+        .id;
+    let sink: ProgressSink = std::sync::Arc::new(|_| {});
+    execute_search_run(&state, &sink, &id).await.unwrap();
+    let db = state.connection().unwrap();
+    let run = db::get_search_run(&db, &id).unwrap();
+    assert_eq!(run.accounts.len(), expected);
+    let mut policies = 0;
+    let mut routes = 0;
+    let mut failed = 0;
+    for item in &run.accounts {
+        let p = db::get_package_for_run(&db, &item.account.id, Some(&id)).unwrap();
+        let policy = p.evidence.iter().any(|e| e.source_kind == "tv_policy");
+        policies += usize::from(policy);
+        failed += usize::from(item.state == "failed");
+        if crate::workflow::check_route(&db, &p, Some(&id)).is_ok() {
+            assert!(policy);
+            routes += 1;
+            eprintln!(
+                "TV query route requires human verification for {}",
+                item.account.name
+            );
+        }
+    }
+    eprintln!("Producer sample {expected}, policy evidence {policies}, failed checks {failed}, routes for review {routes}");
 }

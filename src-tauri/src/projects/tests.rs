@@ -281,3 +281,75 @@ fn incomplete_workspace_and_interrupted_stage_never_replace_a_project() {
         1
     );
 }
+
+/// Exercise the actual staging and reopen code on a private, self-contained
+/// pre-project backup. Never open the user's app directory as a workspace.
+#[test]
+#[ignore = "set PROSPECTOR_LEGACY_BACKUP to a standalone SQLite backup"]
+fn verify_legacy_snapshot_upgrade_and_reopen() {
+    let path = PathBuf::from(std::env::var_os("PROSPECTOR_LEGACY_BACKUP").unwrap());
+    assert!(!Path::new(&format!("{}-wal", path.display())).exists());
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy = tmp.path().join("prospecting.sqlite3");
+    fs::copy(&path, &legacy).unwrap();
+    let digest = Sha256::digest(fs::read(&legacy).unwrap());
+    let (new, lease) = upgrade::activate(tmp.path()).unwrap();
+    let check = |db: &Connection| {
+        assert_eq!(
+            db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert!(!db
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    };
+    let old =
+        Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    check(&old);
+    let compare = |db: &Connection| {
+        check(db);
+        for table in [
+            "accounts",
+            "evidence",
+            "contacts",
+            "search_briefs",
+            "search_runs",
+            "search_run_accounts",
+            "suppressions",
+            "outcomes",
+            "source_identities",
+        ] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            let count = |c: &Connection| c.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(count(db), count(&old), "{table}");
+        }
+        for table in ["accounts", "evidence", "search_runs", "suppressions"] {
+            let key = if table == "suppressions" {
+                "account_id"
+            } else {
+                "id"
+            };
+            let sql = format!("SELECT {key} FROM {table} ORDER BY {key}");
+            let ids = |db: &Connection| {
+                db.prepare(&sql)
+                    .unwrap()
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            assert!(ids(db) == ids(&old), "identity mismatch for {table}");
+        }
+    };
+    compare(&open_project(&new, "default").unwrap());
+    drop(lease);
+    let (again, _lease) = upgrade::activate(tmp.path()).unwrap();
+    assert_eq!(new, again);
+    compare(&open_project(&again, "default").unwrap());
+    check(&old);
+    assert_eq!(digest, Sha256::digest(fs::read(legacy).unwrap()));
+    assert_eq!(digest, Sha256::digest(fs::read(path).unwrap()));
+}
