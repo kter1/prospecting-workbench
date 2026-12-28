@@ -247,6 +247,7 @@
     await click("Worth pursuing", field);
     await input(`${field} textarea`, note);
     await saveReview();
+    await report("Decision and private note saved. Recording fictional contact");
     await click("contacted", ".outcome-grid");
     await wait(
       "enabling follow-up after recorded contact",
@@ -255,11 +256,17 @@
         usable(one(`${field} input[type=date]`)) &&
         button("Draft follow-up", ".action-strip")
     );
+    await report("Contact recorded. Checking follow-up date entry");
     const now = new Date();
     const date = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
       .toISOString()
       .slice(0, 10);
     await input(`${field} input[type=date]`, date);
+    await wait(
+      "confirming the selected follow-up date",
+      () => one(`${field} input[type=date]`)?.value === date && usable(button("Save review", field))
+    );
+    await report("Follow-up date entered. Saving the review");
     await saveReview();
     await nav("Today");
     const due = ".today-tasks .today-pane:first-child";
