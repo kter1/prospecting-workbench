@@ -11,7 +11,7 @@ use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::matcher::{self, Text};
 use crate::models::{Account, QualificationRule};
-use crate::qualification::matches_keyword;
+use crate::qualification::{intake_rule, statements, supporting_statement};
 use crate::safety::{fetch_public, robots_allows, FetchResult};
 
 #[derive(Debug, Clone)]
@@ -284,6 +284,7 @@ impl Crawl<'_> {
                         .collect::<Vec<_>>()
                 })
                 .collect::<HashSet<_>>();
+            let intake = self.focus.iter().any(|rule| intake_rule(&rule.id));
             let mut ranked = homepage
                 .links
                 .iter()
@@ -307,6 +308,29 @@ impl Crawl<'_> {
                             .iter()
                             .any(|part| path.contains(part))
                             .then_some((20, link));
+                    }
+                    // The first check usually has just two slots after the
+                    // homepage. "Services" appears in nearly every trade URL.
+                    // Prefer published routes and request pages over another
+                    // generic service description or maintenance article.
+                    if intake && !path.contains("blog") {
+                        let mut words = path.split(|c: char| !c.is_ascii_alphanumeric());
+                        if words.clone().any(|w| w == "contact") {
+                            return Some((20, link));
+                        }
+                        if words.clone().any(|w| {
+                            matches!(
+                                w,
+                                "book" | "booking" | "schedule" | "appointment" | "appointments"
+                            )
+                        }) || path.contains("request-service")
+                            || path.contains("request-a-quote")
+                        {
+                            return Some((18, link));
+                        }
+                        if words.any(|w| w == "emergency") {
+                            return Some((16, link));
+                        }
                     }
                     let slug = PAGE_SLUGS.iter().any(|part| path.contains(part));
                     let relevance = path
@@ -574,38 +598,54 @@ pub(crate) fn extract_facts(
             "",
         ));
     }
-    // Each rule takes the first supporting line no earlier rule claimed, so a
-    // page with distinct evidence for two rules yields two distinct quotes
-    // rather than one line credited once.
+    // Trade websites often put hours, appointment instructions and a phone
+    // prompt into the same paragraph. Cite each statement separately while
+    // keeping the full lines for contacts, people, headcount and TV policy.
+    let intake = focus.iter().any(|rule| intake_rule(&rule.id));
+    let statements = intake.then(|| {
+        page.text
+            .lines()
+            .flat_map(statements)
+            .filter(|line| line.len() >= 6 && line.chars().count() <= 500)
+            .map(|line| (line, Text::new(line)))
+            .collect::<Vec<_>>()
+    });
+    let rule_lines = statements.as_deref().unwrap_or(&lines);
+    let mut support_count = vec![0; rule_lines.len()];
+    let supporting = focus
+        .iter()
+        .map(|rule| {
+            rule_lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (line, text))| {
+                    supporting_statement(&rule.id, &rule.keywords, line, text)?;
+                    support_count[i] += 1;
+                    Some(i)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     let mut claimed = HashSet::new();
-    for rule in focus {
-        let supporting = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, text))| {
-                rule.keywords
-                    .iter()
-                    .any(|keyword| matches_keyword(text, keyword))
-            })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        // Of the lines no earlier rule claimed, quote one that reads as a
-        // sentence. A menu entry ("Testimonials ALL TESTIMONIALS") matches the
-        // same keyword and tells the reader nothing.
-        let unclaimed = || supporting.iter().filter(|index| !claimed.contains(*index));
-        let Some(index) = unclaimed()
-            .find(|index| Text::reads_as_sentence(lines[**index].0))
-            .or_else(|| unclaimed().next())
-            .or(supporting.first())
-            .copied()
-        else {
+    for (rule, candidates) in focus.iter().zip(supporting) {
+        // Prefer a dedicated statement over consuming the only line that
+        // could support another rule. Repeated navigation text is one quote.
+        let Some(index) = candidates.into_iter().min_by_key(|&index| {
+            let line = rule_lines[index].0;
+            (
+                claimed.contains(&matcher::normalized(line)),
+                if intake { support_count[index] } else { 0 },
+                !Text::reads_as_sentence(line),
+                if intake { line.len() } else { 0 },
+            )
+        }) else {
             continue;
         };
-        claimed.insert(index);
+        claimed.insert(matcher::normalized(rule_lines[index].0));
         facts.push(line_fact(
             "rule_excerpt",
             rule.label.clone(),
-            excerpt_around(&lines, index),
+            excerpt_around(rule_lines, index),
             // Only hiring is a reason to reach out now. Other rule excerpts are
             // evidence for their rule and are shown there; repeating them as
             // uncategorised "signals" listed one sentence several times.
@@ -984,6 +1024,33 @@ mod tests {
     }
 
     #[test]
+    fn intake_evidence_preserves_distinct_statements_in_one_paragraph() {
+        let mut page = empty_page(&Url::parse("https://acme.example/services").unwrap());
+        page.text = concat!(
+            "Do you offer emergency plumbing service? ",
+            "Call us at 303.555.0100 for 24/7 repairs. ",
+            "We provide emergency service every day. ",
+            "Book online for the next available visit."
+        )
+        .into();
+        let facts = extract_facts(&account(), page, &crate::signals::default_focus(), &[]);
+        let quotes = facts
+            .iter()
+            .filter(|f| f.source_kind == "rule_excerpt")
+            .map(|f| f.excerpt.as_str())
+            .collect::<Vec<_>>();
+        // Reserve the shared emergency/phone sentence for the phone rule.
+        assert_eq!(
+            quotes,
+            [
+                "We provide emergency service every day.",
+                "Call us at 303.555.0100 for 24/7 repairs.",
+                "Book online for the next available visit."
+            ]
+        );
+    }
+
+    #[test]
     fn creates_separate_focused_workflow_evidence() {
         let page = FetchResult {
             final_url: Url::parse("https://acme.example/services").unwrap(),
@@ -1141,6 +1208,59 @@ mod tests {
         }
 
         const HOME: &str = "Acme provides 24/7 emergency plumbing across the city.";
+
+        #[tokio::test]
+        async fn intake_first_pass_visits_published_contact_and_booking_pages() {
+            let root = Url::parse("https://acme.example/").unwrap();
+            let mut home = empty_page(&root);
+            home.text = HOME.into();
+            home.links = [
+                "/services/drain-cleaning",
+                "/services/heating",
+                "/blog/prevent-emergency-service",
+                "/request-service",
+                "/contact-us",
+            ]
+            .iter()
+            .map(|path| root.join(path).unwrap())
+            .collect();
+            let cache = Memory::default();
+            cache.store_page("a", &root, &home);
+            cache.store_robots("acme.example", "User-agent: *\nAllow: /");
+            let fixture = Fixture::new(&[
+                (
+                    "https://acme.example/contact-us",
+                    0,
+                    "Office: (303) 555-0100",
+                ),
+                (
+                    "https://acme.example/request-service",
+                    0,
+                    "Schedule a visit with our team.",
+                ),
+            ]);
+            let facts = Crawl {
+                fetcher: &fixture,
+                cache: &cache,
+                focus: &crate::signals::default_focus(),
+                personas: &[],
+                page_budget: 3,
+                deadline: Instant::now() + Duration::from_secs(5),
+            }
+            .run(&site())
+            .await
+            .unwrap();
+            assert_eq!(
+                fixture.fetched(),
+                [
+                    "https://acme.example/contact-us",
+                    "https://acme.example/request-service"
+                ]
+            );
+            assert!(facts.iter().any(|row| !row.contacts.is_empty()));
+            assert!(facts.iter().any(|row| row.source_kind == "rule_excerpt"
+                && row.excerpt == "Schedule a visit with our team."));
+        }
 
         #[tokio::test]
         async fn a_passed_deadline_keeps_the_pages_already_read() {

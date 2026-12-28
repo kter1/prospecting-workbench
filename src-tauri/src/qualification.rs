@@ -236,13 +236,14 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
     let mut awarded_excerpts = HashSet::new();
     let mut awarded_keywords = HashSet::new();
     for rule in &brief.positive_signals {
-        let matched = signal_matches(package, &texts, &rule.keywords);
+        let matched = signal_matches(package, &texts, &rule.id, &rule.keywords);
         let mut available = matched
             .into_iter()
-            .filter(|item| !awarded_excerpts.contains(&matcher::normalized(&item.excerpt)))
+            .filter(|(_, quote)| !awarded_excerpts.contains(&matcher::normalized(quote)))
             .collect::<Vec<_>>();
-        available
-            .sort_by_key(|item| !(item.source_kind == "rule_excerpt" && item.title == rule.label));
+        available.sort_by_key(|(item, _)| {
+            !(item.source_kind == "rule_excerpt" && item.title == rule.label)
+        });
         // Repeating a rule under a different label does not create an
         // independent signal even when the same keyword appears twice.
         let mut keywords = rule
@@ -271,8 +272,8 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         // extracted for this very rule. Consuming every matching sentence
         // starved later rules: a line that mentions "literary department"
         // and "submissions" must still be available to the submissions rule.
-        if let Some(first) = available.first() {
-            awarded_excerpts.insert(matcher::normalized(&first.excerpt));
+        if let Some((first, quote)) = available.first() {
+            awarded_excerpts.insert(matcher::normalized(quote));
             awarded_keywords.insert(keywords);
             features.push(FitFeature {
                 rule_id: rule.id.clone(),
@@ -519,8 +520,9 @@ fn segment_needles(segment: &TargetSegment) -> Vec<String> {
 fn signal_matches<'a>(
     package: &'a ProspectPackage,
     texts: &[Text],
+    rule_id: &str,
     keywords: &[String],
-) -> Vec<&'a crate::models::Evidence> {
+) -> Vec<(&'a crate::models::Evidence, &'a str)> {
     let needles = keywords
         .iter()
         .map(|value| value.trim().to_ascii_lowercase())
@@ -541,7 +543,7 @@ fn signal_matches<'a>(
         .evidence
         .iter()
         .zip(texts)
-        .filter(|(item, text)| {
+        .filter_map(|(item, text)| {
             let trusted_kind = !item.source_kind.ends_with("_record")
                 && !matches!(
                     item.source_kind.as_str(),
@@ -564,20 +566,85 @@ fn signal_matches<'a>(
                 quote = Text::new(&item.excerpt);
                 &quote
             };
-            trusted_kind
-                && official(package, item)
-                && needles.iter().any(|needle| matches_keyword(text, needle))
+            if !trusted_kind || !official(package, item) {
+                return None;
+            }
+            supporting_statement(rule_id, &needles, &item.excerpt, text).map(|quote| (item, quote))
         })
-        .map(|(item, _)| item)
         .collect()
 }
 
 #[cfg(test)]
 fn matching_signal_evidence_ids(package: &ProspectPackage, keywords: &[String]) -> Vec<String> {
-    signal_matches(package, &evidence_texts(package), keywords)
+    signal_matches(package, &evidence_texts(package), "", keywords)
         .into_iter()
-        .map(|item| item.id.clone())
+        .map(|(item, _)| item.id.clone())
         .collect()
+}
+
+pub(crate) fn intake_rule(id: &str) -> bool {
+    matches!(
+        id,
+        "after_hours" | "call_first" | "appointment" | "intake_hiring"
+    )
+}
+
+/// Keep a quote inside a sentence. Splitting only at whitespace after
+/// punctuation preserves domains, decimals and phone numbers in the source.
+pub(crate) fn statements(mut line: &str) -> impl Iterator<Item = &str> {
+    static END: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[.!?]\s+").unwrap());
+    std::iter::from_fn(move || {
+        if line.is_empty() {
+            return None;
+        }
+        let end = END.find(line).map_or(line.len(), |m| m.end());
+        let (statement, rest) = line.split_at(end);
+        line = rest;
+        Some(statement.trim())
+    })
+}
+
+/// Apply the same checks to newly fetched text and historical excerpts.
+/// An FAQ question, customer anecdote or prevention tip does not establish
+/// the business's service hours, intake channel or scheduling process.
+pub(crate) fn supporting_statement<'a>(
+    id: &str,
+    keywords: &[String],
+    line: &'a str,
+    text: &Text,
+) -> Option<&'a str> {
+    let matches = |text: &Text| {
+        keywords
+            .iter()
+            .any(|keyword| matches_keyword(text, keyword))
+    };
+    if !intake_rule(id) {
+        return matches(text).then_some(line);
+    }
+    static ANECDOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:i (?:called|booked|scheduled|had|needed|recommend)|my (?:call|appointment)|they (?:scheduled|booked|called)|scheduled (?:an|the) appointment for (?:me|us|the next day))\b").unwrap()
+    });
+    static PREVENTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:avoid|prevent|reduce|reducing|preventing|avoiding|minimize|fewer)\b(?:\s+\w+){0,5}\s+emergency\b").unwrap()
+    });
+    // A previous version stored entire paragraphs. Never join words
+    // across sentence boundaries to recover a missing signal on re-score.
+    statements(line).find(|&sentence| {
+        if sentence.ends_with('?') {
+            return false;
+        }
+        let part;
+        let candidate = if sentence == line {
+            text
+        } else {
+            part = Text::new(sentence);
+            &part
+        };
+        matches(candidate)
+            && !ANECDOTE.is_match(sentence)
+            && (id != "after_hours" || !PREVENTION.is_match(sentence))
+    })
 }
 
 /// Keyword variants that mean the same thing in ordinary business copy.
@@ -625,7 +692,13 @@ fn keyword_variants(needle: &str) -> Vec<String> {
             "book an appointment",
             "request an appointment",
             "make an appointment",
-            "appointments",
+            "book appointment",
+            "schedule appointment",
+            "\"appointments available\"",
+            "\"weekend appointments\"",
+            "\"book online\"",
+            "\"schedule service\"",
+            "\"schedule a visit\"",
         ],
         "request service" => &["request service", "service request", "request a quote"],
         "dispatcher" => &["dispatcher", "dispatchers", "dispatch"],
@@ -1266,6 +1339,53 @@ mod tests {
             matching_signal_evidence_ids(&package, &["hiring".into()]),
             vec!["e".to_string()]
         );
+    }
+
+    #[test]
+    fn intake_rescore_rejects_questions_prevention_tips_and_customer_stories() {
+        let mut package = package();
+        let mut brief = brief_with(vec![], &[], "United States");
+        brief.positive_signals = crate::signals::default_focus();
+        for excerpt in [
+            "Do you offer emergency plumbing services?",
+            "A seasonal tune-up is a smart way to reduce emergency repairs.",
+            "I called the plumber yesterday. They scheduled an appointment for the next day.",
+            "Our technician will explain what to expect during your appointment.",
+            "We handle a range of issues in an emergency. Repair instructions follow.",
+        ] {
+            package.evidence[0].excerpt = excerpt.into();
+            let result = assess_for_search(&package, &brief);
+            assert_eq!(result.assessment.signal_relevance, 0, "{excerpt}");
+        }
+        package.evidence[0].excerpt =
+            "Do you offer emergency service? We provide emergency repairs every day.".into();
+        let result = assess_for_search(&package, &brief);
+        assert!(result.features.iter().any(|f| f.rule_id == "after_hours"));
+        assert_ne!(result.state, "qualified");
+    }
+
+    #[test]
+    fn historical_paragraph_and_new_sentence_cannot_double_count_the_same_claim() {
+        let mut package = package();
+        let mut brief = brief_with(vec![], &[], "United States");
+        brief.positive_signals = crate::signals::default_focus();
+        let old = &mut package.evidence[0];
+        old.source_kind = "rule_excerpt".into();
+        old.excerpt = "Welcome to Acme. Call us for 24/7 service.".into();
+        let mut new = old.clone();
+        new.id = "current".into();
+        new.excerpt = "Call us for 24/7 service.".into();
+        package.evidence.push(new);
+        let result = assess_for_search(&package, &brief);
+        assert_eq!(
+            result
+                .features
+                .iter()
+                .filter(|f| f.component == "signal")
+                .count(),
+            1
+        );
+        assert_ne!(result.state, "qualified");
     }
 
     #[test]

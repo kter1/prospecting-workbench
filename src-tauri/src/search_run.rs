@@ -1525,7 +1525,30 @@ mod live_eval {
                     "signals": signals,
                 }));
             }
+            // Compare the two shortlist settings against identical pages. The
+            // diagnostic never changes the saved ranking or fetches a site twice.
+            let wider = if std::env::var_os("PROSPECTOR_PILOT").is_some() && outcome.is_ok() {
+                let mut conn = state.connection().unwrap();
+                let tx = conn.transaction().unwrap();
+                let (count, _) = db::finalize_search_ranking(
+                    &tx,
+                    &run.id,
+                    brief.qualification_threshold,
+                    20,
+                    brief.result_limit,
+                )
+                .unwrap();
+                tx.rollback().unwrap();
+                println!(
+                    "Shortlist comparison: {} within {} points, {count} within 20 points",
+                    run.strong_count, brief.quality_band
+                );
+                Some(count)
+            } else {
+                None
+            };
             requests.push(json!({
+                "wideShortlist": wider,
                 "query": query,
                 "geography": geography,
                 "segments": brief.segments.iter().map(|segment| &segment.label).collect::<Vec<_>>(),

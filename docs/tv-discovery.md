@@ -9,9 +9,12 @@ when the reviewed sites return results.
 ## What the list establishes
 
 The [source list](../src-tauri/src/signals/producer_sites.rs) stores names,
-public office areas and starting URLs only. The list is intentionally selective,
-concentrated around Los Angeles and capped at 12 companies. A country-only
-entry cannot satisfy a state or city request. The list contains no inboxes,
+public office areas and starting URLs only. This sample covers 12 companies
+in the US, with locations in California, Florida, Kansas and New York.
+A nationwide search checks a company with multiple offices once. A local
+search selects a matching office. A country-only entry cannot satisfy a
+state or city request. A state-only entry cannot satisfy a city request.
+The list contains no inboxes,
 stored submission instructions or permission flags. Some companies also
 manage writers. A management service alone cannot satisfy the producer check.
 
@@ -19,8 +22,11 @@ First-party pages reviewed on 2026-12-27:
 
 | Candidate | Pages |
 | --- | --- |
-| Zero Gravity Management | [Writer contact page](https://www.zerogravitymanagement.com/contact-us/) and [production work](https://www.zerogravitymanagement.com/about-us/) |
+| Zero Gravity Management | [Writer contact page and offices in Los Angeles and New York](https://www.zerogravitymanagement.com/contact-us/) and [production work](https://www.zerogravitymanagement.com/about-us/) |
 | Night Drive Management | [Company and contact information](https://nightdrivela.com/) |
+| Auracle Productions | [Malibu studio and query instructions](https://auracleproductions.com/). The invitation is general and the address uses a different domain. Confirm TV eligibility and the official route first. |
+| TCBL Productions | [Project review in development](https://www.tcbrainlab.com/) and [Miami Beach office](https://www.tcbrainlab.com/copy-of-catalogue). The site links to a separate form for project submissions. |
+| SPACEMOB | [TV series pitch process](https://space-mob.com/pitch-us/), [production work](https://space-mob.com/) and [Kansas location](https://space-mob.com/privacy-policy/). Check the preferred production stage and whether the project fits. |
 | Robb Entertainment | [Submission process](https://robbent.com/submissions/) and [company FAQ](https://robbent.com/faqs/) |
 | Shaky Alibi Productions | [Reality pitches](https://www.shakyalibiproductions.com/pitch-us), [production work](https://www.shakyalibiproductions.com/about) and [office](https://www.shakyalibiproductions.com/contac) |
 | Movikarma | [Pitch process](https://www.movikarma.org/pitch) and [organization](https://www.movikarma.org/) |

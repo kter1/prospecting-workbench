@@ -10,46 +10,63 @@ pub(crate) const SOURCE: &str = "tv_policy_sites";
 pub(crate) const LABEL: &str = "Producer policy pages";
 const LIMIT: usize = 12;
 const LA: &str = "Los Angeles, California, United States";
+const NYC: &str = "New York City, New York, United States";
 
-// Producer, public office area, official page to check.
-const SITES: &[(&str, &str, &str)] = &[
+// Producer, public office areas, official page to check. A company with
+// multiple offices still gets only one site check per run.
+const SITES: &[(&str, &[&str], &str)] = &[
     (
         "Zero Gravity Management",
-        LA,
+        &[LA, NYC],
         "https://www.zerogravitymanagement.com/contact-us/",
     ),
-    ("Night Drive Management", LA, "https://nightdrivela.com/"),
+    ("Night Drive Management", &[LA], "https://nightdrivela.com/"),
+    (
+        "Auracle Productions",
+        &["Malibu, California, United States"],
+        "https://auracleproductions.com/",
+    ),
+    (
+        "TCBL Productions",
+        &["Miami Beach, Florida, United States"],
+        "https://www.tcbrainlab.com/",
+    ),
+    (
+        "SPACEMOB",
+        &["Kansas, United States"],
+        "https://space-mob.com/pitch-us/",
+    ),
     (
         "Robb Entertainment",
-        "United States",
+        &["United States"],
         "https://robbent.com/submissions/",
     ),
     (
         "Shaky Alibi Productions",
-        "Woodland Hills, California, United States",
+        &["Woodland Hills, California, United States"],
         "https://www.shakyalibiproductions.com/pitch-us",
     ),
     (
         "Movikarma",
-        "United States",
+        &["United States"],
         "https://www.movikarma.org/pitch",
     ),
     (
         "Happy Misfit Productions",
-        LA,
+        &[LA],
         "https://www.happy-misfit.com/contact",
     ),
     (
         "YASNY Entertainment",
-        LA,
+        &[LA],
         "https://www.yasnyentertainment.com/pitch-us",
     ),
     (
         "Karga Seven Pictures",
-        LA,
+        &[LA],
         "https://karga7la.com/pitch-your-idea",
     ),
-    ("B6 Studios", LA, "https://www.b6studios.com/"),
+    ("B6 Studios", &[LA], "https://www.b6studios.com/"),
 ];
 
 pub fn lane() -> DiscoveryLane {
@@ -58,7 +75,7 @@ pub fn lane() -> DiscoveryLane {
         label: LABEL.into(),
         mode: "automatic".into(),
         source: SOURCE.into(),
-        reason: "Check a small reviewed list of US production company websites for current TV query policies.".into(),
+        reason: format!("Check up to {} reviewed US producer websites for current TV query policies in the search area.", SITES.len().min(LIMIT)),
         limitation: "The list is selective. Each producer must still publish an open invitation and a usable query channel.".into(),
     }
 }
@@ -92,11 +109,14 @@ pub(crate) fn candidates(brief: &SearchBrief) -> Vec<DiscoveryResult> {
     if !super::is_tv_search(brief) || !super::is_tv_query(&brief.query) {
         return Vec::new();
     }
-    SITES.iter().filter(|(_,location,_)| in_scope(&brief.geography, location))
-        .filter_map(|&(company,location,site)| {
+    SITES.iter()
+        .filter_map(|&(company, offices, site)| {
+            let location = offices.iter().copied().find(|place| in_scope(&brief.geography, place))?;
             let domain = db::normalize_domain(site)?;
             let identity = Text::new(&format!("{company} {domain} {location}"));
-            if brief.exclusions.iter().any(|exclusion| !exclusion.trim().is_empty() && identity.mentions(exclusion)) {
+            if brief.exclusions.iter().any(|exclusion| {
+                !exclusion.trim().is_empty() && identity.mentions(exclusion)
+            }) {
                 return None;
             }
             let url = db::normalize_public_url(site)?;
@@ -109,7 +129,7 @@ pub(crate) fn candidates(brief: &SearchBrief) -> Vec<DiscoveryResult> {
                 source_url: url,
                 source_external_id: None,
                 business_phone: None,
-                reason: "Reviewed website to check for current producer instructions. Inclusion alone establishes no permission.".into(),
+                reason: format!("Reviewed producer site in {location}. Check its current TV query instructions before outreach."),
                 location: Some(location.into()),
                 identity_confidence: Some("medium".into()),
             })
@@ -168,5 +188,49 @@ mod tests {
         assert!(in_scope("California", LA));
         assert!(in_scope("Los Angeles, CA", LA));
         assert!(!in_scope("San Francisco, CA", LA));
+        assert!(!in_scope("Topeka, KS", "Kansas, United States"));
+        assert!(!in_scope("Buffalo, NY", NYC));
+    }
+
+    #[tokio::test]
+    async fn office_selection_precedes_geography_and_exclusion_checks() {
+        let mut brief = crate::local_model::interpret_search_brief(
+            "Find TV producers open to queries about a scripted television pilot",
+            None,
+            "United States",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        let all = candidates(&brief);
+        assert_eq!(
+            all.len(),
+            SITES.len(),
+            "Every reviewed site must be reachable in a national search"
+        );
+        for (area, name, place) in [
+            ("New York City, NY", "Zero Gravity Management", NYC),
+            (
+                "Miami, FL",
+                "TCBL Productions",
+                "Miami Beach, Florida, United States",
+            ),
+            ("Kansas", "SPACEMOB", "Kansas, United States"),
+            (
+                "Malibu, CA",
+                "Auracle Productions",
+                "Malibu, California, United States",
+            ),
+        ] {
+            brief.geography = area.into();
+            let rows = candidates(&brief);
+            assert_eq!(rows.len(), 1, "{area}");
+            assert_eq!(rows[0].company_name, name);
+            assert_eq!(rows[0].location.as_deref(), Some(place));
+            brief.exclusions.push(rows[0].domain.clone().unwrap());
+            assert!(candidates(&brief).is_empty(), "{area}");
+            brief.exclusions.pop();
+        }
     }
 }

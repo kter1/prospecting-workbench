@@ -215,10 +215,12 @@ impl<'a> Policy<'a> {
                 }
                 if !query
                     && FORMAT.is_match(&text)
-                    && any(
+                    && (any(
                         &text,
                         &["pitch", "submi", "pilot script", "send us", "idea"],
-                    )
+                    ) || (Text::new(&text).affirms("\"currently reviewing\"")
+                        && any(&text, &["tv series", "television series"])
+                        && any(&text, &["development", "financing", "production"])))
                 {
                     self.alternate = Some((
                         row,
@@ -794,6 +796,38 @@ mod tests {
         assert_eq!(conditions.state, "needs_review");
         assert!(conditions.rejection_reasons[0].contains("release"));
         assert!(!conditions.features.iter().any(|f| f.rule_id == "tv_route"));
+    }
+
+    #[tokio::test]
+    async fn project_review_is_a_watchlist_lead_without_query_permission() {
+        let (mut package, brief) = fixture().await;
+        package.evidence.truncate(2);
+        let row = &mut package.evidence[1];
+        row.source_kind = "tv_policy".into();
+        row.excerpt =
+            "We are currently reviewing feature films and television series for development."
+                .into();
+        let watch = assess_for_search(&package, &brief);
+        assert_eq!(watch.state, "needs_review");
+        assert!(watch
+            .features
+            .iter()
+            .any(|f| f.rule_id == "tv_related_policy"));
+        assert!(!watch
+            .features
+            .iter()
+            .any(|f| matches!(f.rule_id.as_str(), "tv_queries" | "tv_format" | "tv_route")));
+
+        for unrelated in [
+            "Our newsletter is currently reviewing television series.",
+            "We are not currently reviewing TV series for development.",
+        ] {
+            package.evidence[1].excerpt = unrelated.into();
+            assert!(!assess_for_search(&package, &brief)
+                .features
+                .iter()
+                .any(|f| f.rule_id == "tv_related_policy"));
+        }
     }
 
     #[tokio::test]
