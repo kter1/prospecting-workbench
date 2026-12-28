@@ -19,6 +19,7 @@ mod public_claims;
 mod qualification;
 mod regions;
 mod research;
+mod reviews;
 mod safety;
 mod search_run;
 mod signals;
@@ -229,6 +230,8 @@ pub fn run() {
             native_test::e2e_report,
             projects::list_projects,
             projects::save_project,
+            reviews::review_prospects,
+            reviews::export_usable,
             workflow::inbox,
             workflow::save_notes,
             workflow::read_activity,

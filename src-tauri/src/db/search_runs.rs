@@ -980,7 +980,7 @@ fn selected_accounts(
                 }
                 reasons
             };
-            Ok(SearchRunAccount {
+            let mut item = SearchRunAccount {
                 verification: verification::details(connection, run_id, &account.id)?,
                 related,
                 account,
@@ -994,7 +994,9 @@ fn selected_accounts(
                 assessment: assessment_json.and_then(|json| serde_json::from_str(&json).ok()),
                 rank,
                 result_tier,
-            })
+            };
+            crate::reviews::annotate(connection, run_id, &mut item)?;
+            Ok(item)
         })
         .collect::<Result<Vec<_>, rusqlite::Error>>()?;
 

@@ -21,12 +21,17 @@ pub(super) fn hidden_expr(c: &Connection) -> AppResult<String> {
     };
     // A new project usually has no holds. In that case there is no
     // reason to visit every company row to compute a page of totals.
-    if shared.is_empty() && !c.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE trashed_at IS NOT NULL OR status='suppressed') OR EXISTS(SELECT 1 FROM suppressions) OR EXISTS(SELECT 1 FROM prospect_notes WHERE decision='pass')",[],|r|r.get::<_,bool>(0))?{
+    let holds = if crate::reviews::has_holds(c)? {
+        " OR EXISTS(SELECT 1 FROM review_holds h WHERE h.search_run_id=ra.search_run_id AND h.account_id=ra.account_id)"
+    } else {
+        ""
+    };
+    if holds.is_empty() && shared.is_empty() && !c.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE trashed_at IS NOT NULL OR status='suppressed') OR EXISTS(SELECT 1 FROM suppressions) OR EXISTS(SELECT 1 FROM prospect_notes WHERE decision='pass')",[],|r|r.get::<_,bool>(0))?{
         return Ok("0".into());
     }
     Ok(format!("(a.trashed_at IS NOT NULL OR a.status='suppressed'
         OR EXISTS(SELECT 1 FROM suppressions s WHERE s.account_id=a.id)
-        OR EXISTS(SELECT 1 FROM prospect_notes n WHERE n.account_id=a.id AND n.decision='pass') {shared})"))
+        OR EXISTS(SELECT 1 FROM prospect_notes n WHERE n.account_id=a.id AND n.decision='pass') {shared}{holds})"))
 }
 
 /// Eligibility excludes display limits. Callers must also validate the
@@ -112,13 +117,14 @@ fn counts(
             ..Default::default()
         };
     }
-    let mut info=c.prepare_cached("SELECT ra.related,
+    let operators = crate::reviews::operator_table(c)?;
+    let mut info=c.prepare_cached(&format!("SELECT ra.related,
        COUNT(DISTINCT CASE WHEN d.state='confirmed' THEN d.operator_id END),
        COUNT(DISTINCT CASE WHEN d.state='provisional' THEN d.operator_id END),
        SUM(CASE WHEN ra.matched_features_json LIKE '%tv_%' THEN EXISTS(SELECT 1 FROM json_each(ra.matched_features_json) f WHERE json_extract(f.value,'$.ruleId') IN ('tv_queries','tv_format','tv_related_policy') AND json_array_length(f.value,'$.evidenceIds')>0) ELSE 0 END),
        COUNT(*)
-       FROM search_run_accounts ra LEFT JOIN operator_decisions d ON d.account_id=ra.account_id AND d.search_run_id=ra.search_run_id
-       WHERE ra.search_run_id=?1 GROUP BY ra.related")?;
+       FROM search_run_accounts ra LEFT JOIN {operators} d ON d.account_id=ra.account_id AND d.search_run_id=ra.search_run_id
+       WHERE ra.search_run_id=?1 GROUP BY ra.related"))?;
     let mut rows = info.query([run])?;
     while let Some(r) = rows.next()? {
         let counts = &mut both[usize::from(r.get::<_, bool>(0)?)];
@@ -213,13 +219,14 @@ pub(super) fn select_page(
     };
     // Filter offices before grouping. A search for a branch must open that
     // branch even if another location ordinarily represents the operator.
+    let operators = crate::reviews::operator_table(c)?;
     let grouped = !matches!(request.view.as_str(),"shortlist"|"qualified") && c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operator_decisions WHERE search_run_id=?1 AND operator_id<>account_id
-        GROUP BY operator_id HAVING count(*)>1)",[run],|r|r.get::<_,bool>(0))?;
+        &format!("SELECT EXISTS(SELECT 1 FROM {operators} WHERE search_run_id=?1 AND operator_id<>account_id
+        GROUP BY operator_id HAVING count(*)>1)"),[run],|r|r.get::<_,bool>(0))?;
     let group_join = if grouped {
-        "LEFT JOIN operator_decisions d ON d.account_id=ra.account_id AND d.search_run_id=ra.search_run_id"
+        format!("LEFT JOIN {operators} d ON d.account_id=ra.account_id AND d.search_run_id=ra.search_run_id")
     } else {
-        ""
+        String::new()
     };
     let where_sql = format!(
         "FROM search_run_accounts ra JOIN accounts a ON a.id=ra.account_id {group_join} WHERE {}",
