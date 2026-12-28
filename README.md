@@ -41,7 +41,7 @@ This project takes the opposite position: **the app may only state what it can c
 
 **Search at scale.** The shortlist limit controls display. The full pool stays searchable under Discovered, Checked and Qualified. Original and related markets have separate counts. Coverage shows data gaps and bytes read by source. A US pass may download several gigabytes. Pause to keep your place. Closing the app stops all work. Reopening it resumes searches that were still running.
 
-See [regional source coverage](docs/overture-evaluation.md) and the [trial protocol](docs/scale-trial.md). Discovery uses free sources without a purchased key. Companies without a site remain visible. Every qualified match can enter manual outreach review, including matches beyond the shortlist.
+See [regional source coverage](docs/overture-evaluation.md) and the [desktop results and limits](docs/scale-trial.md). Discovery uses free sources without a purchased key. Companies without a site remain visible. Qualified matches beyond the shortlist can enter manual outreach review. A map number alone cannot establish a current company contact. Review repeated branch contacts and missing evidence before preparing a message.
 
 ## Results on the previous releases
 

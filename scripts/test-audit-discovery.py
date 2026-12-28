@@ -74,6 +74,15 @@ def read_csv(path):
 
 
 class AuditTests(unittest.TestCase):
+    def test_name_diagnostic_keeps_no_site_and_removes_both_collisions(self):
+        screen = runpy.run_path(str(HERE / "audit-discovery.py"))["name_screen"]
+        names = ["Coast Heating", "Coast Heating", "Brook Plumbing", "ABC Plumbing Supply",
+                 "Water HVAC", "Unknown"]
+        rows = [dict(id=i, name=n, location="US", state="rejected" if i == 4 else "discovered",
+                     domain=None) for i, n in enumerate(names)]
+        self.assertEqual(screen(rows, lambda key: key < 2), {
+            "noSharedKeys": 4, "tradeNames": 1, "tradeNamesWithoutDomain": 1})
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

@@ -129,6 +129,20 @@ def index_duplicates(db, cohort):
     return conflicts
 
 
+def name_screen(original, conflicts):
+    """Two-trade diagnostic. Exclude all colliding records without altering the sample."""
+    trade = re.compile(r"\b(?:plumb(?:er|ers|ing)?|heating|air conditioning|cooling|hvac)\b", re.I)
+    other = re.compile(
+        r"\b(?:supply|supplies|distributors?|manufacturing|wholesale|showroom|appliance|"
+        r"warehouses?|remodeling|rental|school|association|marketing|duct cleaning|industries)\b",
+        re.I)
+    unique = [row for row in original if not conflicts(row["id"])]
+    named = [row for row in unique if row["location"] and row["state"] != "rejected"
+             and trade.search(row["name"]) and not other.search(row["name"])]
+    return {"noSharedKeys": len(unique), "tradeNames": len(named),
+            "tradeNamesWithoutDomain": sum(not row["domain"] for row in named)}
+
+
 def cell(value):
     # Public site excerpts, names and phones may start with formulas.
     if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
@@ -280,6 +294,8 @@ def collect(db, output):
         "duplicateFlagsInSample":sum(bool(rows[r["id"]][0]["possible_duplicates"]) for r in sample),
         "targets":{"discovered":2000,"qualified":50,"accuracyDraw":100,"requiredVerified":95}
     }
+    if runs[0]["query"] == "I sell an AI receptionist to small businesses like plumbing and HVAC companies":
+        report["tradeNameDiagnostic"] = name_screen(original, conflicts)
     return report
 
 
