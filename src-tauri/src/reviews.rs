@@ -202,7 +202,7 @@ fn review(
 }
 
 // A contact export is separate from a private, lossless project backup.
-fn export_row(c: &Connection, run: &str, id: &str, token: &str) -> AppResult<Value> {
+pub(crate) fn export_row(c: &Connection, run: &str, id: &str, token: &str) -> AppResult<Value> {
     let pkg = db::get_package_for_run(c, id, Some(run))?;
     workflow::check_route(c, &pkg, Some(run))?;
     if token != workflow::fingerprint(&pkg, db::load_sales_play(c)?.as_ref())? {
@@ -211,8 +211,13 @@ fn export_row(c: &Connection, run: &str, id: &str, token: &str) -> AppResult<Val
         ));
     }
     let (primary, usable) = db::verification::permitted_routes(c, &pkg)?;
-    let primary = primary.ok_or_else(|| invalid("No permitted primary contact."))?;
     let mut routes = vec![];
+    if let Some(form) = workflow::saved_query_form(&pkg).filter(|_| primary.is_none()) {
+        routes.push(
+            json!({"primary":true,"kind":"query_form","value":form.source_url,
+            "sources":[{"url":form.source_url,"checked":form.retrieved_at}]}),
+        );
+    }
     for contact in &pkg.contacts {
         let Some(ids) = usable.get(&contact.id) else {
             continue;
@@ -226,7 +231,7 @@ fn export_row(c: &Connection, run: &str, id: &str, token: &str) -> AppResult<Val
         if citations.is_empty() || citations.len() != ids.len() {
             return Err(invalid("A contact citation changed."));
         }
-        routes.push(json!({"primary":primary==contact.id,"kind":contact.kind,"value":contact.value,"sources":citations}));
+        routes.push(json!({"primary":primary.as_ref()==Some(&contact.id),"kind":contact.kind,"value":contact.value,"sources":citations}));
     }
     if !routes.iter().any(|r| r["primary"] == true) {
         return Err(invalid("Contact no longer available."));
@@ -237,7 +242,13 @@ fn export_row(c: &Connection, run: &str, id: &str, token: &str) -> AppResult<Val
     let instructions = context
         .matched_features
         .iter()
-        .filter(|f| f.component == "policy" || f.rule_id == "tv_body_guidance")
+        .filter(|f| {
+            f.component == "policy"
+                || matches!(
+                    f.rule_id.as_str(),
+                    "tv_route" | "tv_body_guidance" | "tv_queries" | "tv_format"
+                )
+        })
         .map(|f| &f.label)
         .collect::<Vec<_>>();
     Ok(

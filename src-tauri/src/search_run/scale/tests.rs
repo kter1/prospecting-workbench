@@ -138,18 +138,23 @@ async fn same_policy_is_reviewable_at_eleven_and_nine_until_withdrawn() {
                     "Source returned HTTP 404 Not Found.".into(),
                 ));
             }
+            let form = url.host_str() == Some("producer0.example");
             Ok(safety::FetchResult {
                 title: "Home".into(),
-                text: format!(
-                    "We are a production company. We accept open TV queries at queries@{}.",
-                    url.host_str().unwrap()
-                ),
+                text: if form {
+                    "We are a production company. We welcome queries about original television shows. Please use the query form.".into()
+                } else {
+                    format!(
+                        "We are a production company. We accept open TV queries at queries@{}.",
+                        url.host_str().unwrap()
+                    )
+                },
                 final_url: url,
                 links: vec![],
                 etag: None,
                 modified_at: None,
                 cached_at: None,
-                tv_form: None,
+                tv_form: form.then(|| "Submit a TV query".into()),
                 contact_blocks: None,
                 technologies: vec![],
             })
@@ -200,6 +205,20 @@ async fn same_policy_is_reviewable_at_eleven_and_nine_until_withdrawn() {
     )
     .unwrap();
     assert_eq!(page.accounts.len(), 11);
+    let form_id = &page
+        .accounts
+        .iter()
+        .find(|row| row.account.name == "Producer 0")
+        .unwrap()
+        .account
+        .id;
+    let form_pkg = db::get_package_for_run(&c, form_id, Some(&id)).unwrap();
+    assert!(form_pkg.contacts.is_empty());
+    workflow::check_route(&c, &form_pkg, Some(&id)).unwrap();
+    let token =
+        workflow::fingerprint(&form_pkg, db::load_sales_play(&c).unwrap().as_ref()).unwrap();
+    let exported = crate::reviews::export_row(&c, &id, form_id, &token).unwrap();
+    assert_eq!(exported["routes"][0]["kind"], "query_form");
     let key = &page.accounts[10].account.id;
     assert_ne!(page.accounts[10].result_tier, "strong");
     let check = || {
@@ -222,6 +241,12 @@ async fn same_policy_is_reviewable_at_eleven_and_nine_until_withdrawn() {
     )
     .unwrap();
     assert!(check().is_err());
+    c.execute(
+        "UPDATE evidence SET retired_at=?1 WHERE account_id=?2 AND source_kind='tv_form'",
+        params![db::now(), form_id],
+    )
+    .unwrap();
+    assert!(crate::reviews::export_row(&c, &id, form_id, &token).is_err());
 }
 
 #[tokio::test]

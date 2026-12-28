@@ -571,6 +571,23 @@ pub(crate) fn fingerprint(pkg: &ProspectPackage, play: Option<&SalesPlay>) -> Ap
     let bytes = serde_json::to_vec(&(&pkg.account.id, run, facts, contacts, play, pkg.suppressed))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
+// Forms have an official URL and policy citation instead of a contacts row.
+// Validate the stored URL against the current policy before every action.
+pub(crate) fn saved_query_form(pkg: &ProspectPackage) -> Option<&Evidence> {
+    let saved = pkg
+        .discovery_context
+        .as_ref()?
+        .matched_features
+        .iter()
+        .find(|f| f.rule_id == "tv_route")?;
+    pkg.evidence.iter().find(|e| {
+        e.source_kind == "tv_form"
+            && saved.evidence_ids.contains(&e.id)
+            && e.source_url == saved.value
+            && qualification::official(pkg, e)
+    })
+}
+
 pub(crate) fn check_route(
     c: &Connection,
     pkg: &ProspectPackage,
@@ -609,13 +626,24 @@ pub(crate) fn check_route(
                 .is_ok_and(|time| time >= Utc::now() - Duration::days(age))
         });
         let decision = qualification::assess_for_search(&current, &brief);
+        let saved_form = saved_query_form(pkg);
+        let current_form = signals::is_tv_search(&brief)
+            && saved_form.is_some_and(|form| {
+                decision.features.iter().any(|f| {
+                    f.rule_id == "tv_route"
+                        && f.value == form.source_url
+                        && f.evidence_ids.contains(&form.id)
+                })
+            });
         let held=c.query_row("SELECT EXISTS(SELECT 1 FROM operator_decisions WHERE search_run_id=?1 AND account_id=?2 AND state<>'confirmed')",
             params![context.search_run_id,pkg.account.id],|r|r.get::<_,bool>(0))?;
         if !brief.approved
             || held
             || !db::is_search_eligible(c, &context.search_run_id, &pkg.account.id)?
             || decision.state != "qualified"
+            || (saved_form.is_some() && !current_form)
             || (qualification::invitation_search(&brief)
+                && !current_form
                 && db::verification::permitted_routes(c, &current)?.0.is_none())
         {
             return Err(err("Required evidence is missing, outdated or no longer qualifies. Recheck the prospect before outreach."));
