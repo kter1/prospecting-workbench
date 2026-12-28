@@ -157,6 +157,13 @@ pub(crate) fn contact_evidence_ids(
         .iter()
         .filter(|row| {
             row.id == contact.evidence_id
+                && crate::research::contacts::allowed_purpose(&row.excerpt, &contact.value)
+                && (!contact.kind.ends_with("email")
+                    || (row
+                        .excerpt
+                        .to_ascii_lowercase()
+                        .contains(&contact.value.to_ascii_lowercase())
+                        && !matches!(row.source_kind.as_str(), "careers_page" | "company_news")))
                 && (row.source_kind != "contact_record"
                     || contact.kind.ends_with("email")
                     || crate::research::contacts::scoped_line(

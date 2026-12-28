@@ -325,7 +325,7 @@ pub async fn interpret_search_brief(
     let television = segments
         .iter()
         .any(|segment| segment.id == signals::TV_SEGMENT);
-    if television {
+    if television && signals::is_tv_query(included) {
         lanes.push(signals::tv_policy_lane());
         lanes.push(DiscoveryLane {
             id: "tv-production".into(),
@@ -1184,7 +1184,7 @@ fn tv_context(package: &ProspectPackage) -> Option<&DiscoveryContext> {
             || ctx
                 .matched_features
                 .iter()
-                .any(|f| f.rule_id == "segment:tv_production")
+                .any(|f| f.rule_id == "tv_queries")
     })
 }
 

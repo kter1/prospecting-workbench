@@ -147,6 +147,16 @@ export function queryKeywords(query: string, limit = 6): string[] {
     .slice(0, limit);
 }
 
+export function isSubmissionSearch(
+  brief: Pick<SearchBrief, "query" | "segments" | "positiveSignals">
+) {
+  return (
+    brief.segments.some(({ id }) => id === "tv_production") &&
+    (brief.positiveSignals.some(({ id }) => id === "tv_queries") ||
+      /\b(quer(?:y|ies)|submissions?|pitch(?:es)?|submit|logline|unsolicited)\b/i.test(brief.query))
+  );
+}
+
 /**
  * Browser queries for the guided path.
  *
@@ -160,6 +170,15 @@ export function guidedSearchQueries(
     Partial<Pick<SearchBrief, "discoveryLanes">>
 ): string[] {
   const geography = brief.geography.trim();
+  if (
+    brief.segments.some(({ id }) => id === "tv_production") &&
+    !isSubmissionSearch(brief) &&
+    !brief.discoveryLanes?.some(({ source }) => source === "tv_policy_sites")
+  ) {
+    return ['"television production company" "about us"', '"TV production company" "contact"'].map(
+      (terms) => `${terms} ${geography}`.trim()
+    );
+  }
   // Browser links leave the app. For producer policies, never interpolate
   // pitch text, editable signal labels or model-generated descriptions.
   if (

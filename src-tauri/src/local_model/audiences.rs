@@ -79,6 +79,16 @@ pub(super) fn reference_targets(query: &str, segments: &mut Vec<TargetSegment>) 
         .any(|t| text.contains(t))
         {
             ("public_company", "Public reporting company")
+        } else if [
+            "television production compan",
+            "tv production compan",
+            "television studio",
+            "tv studio",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+        {
+            (signals::TV_SEGMENT, "Television production companies")
         } else if text.contains("literary agen") {
             ("literary_agency", "Literary agency")
         } else if text.contains("book publish") || text.contains("publisher") {

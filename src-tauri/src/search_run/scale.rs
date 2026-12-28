@@ -429,10 +429,6 @@ pub(super) async fn execute(
                let (total,checked)=update(&*state.connection()?,id,b)?;
                let (stage,percent)=if done.load(Ordering::Acquire){("Checking evidence",50+49*checked/total.max(1))}else{("Discovering and checking",5)};
                publish_search_progress(state,sink,id,percent,&format!("{stage} · {checked} of {total} original prospects checked"))?;
-               #[cfg(feature="native-e2e")]
-               if total>=2000 && checked>=50 {
-                   crate::native_test::await_snapshot(state,id).await?;
-               }
            }
         }
     }

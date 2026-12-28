@@ -572,6 +572,7 @@ export function DiscoveryResults({
         <section className="discovery-insight" aria-label="Business verification">
           <span>
             <b>{numberLabel(counts.confirmed ?? 0)} confirmed operators</b> ·{" "}
+            {numberLabel(counts.locations ?? counts.discovered)} locations ·{" "}
             {numberLabel(counts.provisional ?? 0)} groups under review ·{" "}
             {numberLabel(counts.checking)} awaiting checks
           </span>

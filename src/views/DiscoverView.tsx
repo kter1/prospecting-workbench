@@ -10,6 +10,7 @@ import {
   canRunAutomatically,
   coverageLabel,
   guidedSearchQueries,
+  isSubmissionSearch,
   mergeSuggestedRules
 } from "../lib/search";
 import { SignalEditor } from "../SignalEditor";
@@ -120,7 +121,7 @@ export function DiscoverView({
   const [savedBrief, setSavedBrief] = useState<SearchBrief>();
   const [revision, setRevision] = useState<{ mode: PlanMode; run: SearchRun }>();
   const rescoreFrom = revision?.mode === "repeat" ? undefined : revision?.run;
-  const tv = brief?.segments.some((segment) => segment.id === "tv_production") ?? false;
+  const tv = brief ? isSubmissionSearch(brief) : false;
   const showPlan = (next: SearchBrief, previous?: typeof revision) => {
     setRevision(previous);
     setSuggestionStatus(undefined);
@@ -340,10 +341,14 @@ export function DiscoverView({
   const forTV =
     run &&
     (currentBrief
-      ? currentBrief.segments.some((segment) => segment.id === "tv_production")
+      ? isSubmissionSearch(currentBrief)
       : run.accounts.some((item) =>
           item.matchedFeatures.some((feature) => feature.ruleId.startsWith("tv_"))
-        ) || /\b(tv|television)\b/i.test(run.query));
+        ) ||
+        (/\b(tv|television|pilot)\b/i.test(run.query) &&
+          /\b(quer(?:y|ies)|submissions?|pitch(?:es)?|submit|logline|unsolicited)\b/i.test(
+            run.query
+          )));
   const preview = rescoreFrom && brief ? shortlistPreview(rescoreFrom.accounts, brief) : undefined;
   const inspectSeeds = () => {
     if (brief && onImportForSearch) {

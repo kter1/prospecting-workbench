@@ -355,6 +355,11 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         let matched = signal_matches(package, &texts, &rule.id, &rule.keywords);
         let mut available = matched
             .into_iter()
+            // Keep the full citation at extraction. A booking prompt or
+            // emergency phone line cannot earn a second score for intake.
+            .filter(|(_, quote)| {
+                rule.id != "call_first" || (!URGENT.is_match(quote) && !SCHEDULING.is_match(quote))
+            })
             .filter(|(_, quote)| !awarded_excerpts.contains(&matcher::normalized(quote)))
             .collect::<Vec<_>>();
         available.sort_by_key(|(item, _)| {
@@ -620,6 +625,17 @@ fn evidence_texts(package: &ProspectPackage) -> Vec<Text> {
 /// is how "Law firms" used to match any page saying "firms".
 fn segment_needles(segment: &TargetSegment) -> Vec<String> {
     let mut needles = vec![segment.label.clone()];
+    if segment.id == signals::TV_SEGMENT {
+        needles.extend(
+            [
+                "TV production company",
+                "television production company",
+                "TV studio",
+                "television studio",
+            ]
+            .map(str::to_owned),
+        );
+    }
     if let Some(category) = segment
         .discovery_category
         .as_deref()
@@ -723,6 +739,18 @@ pub(crate) fn statements(mut line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+static SCHEDULING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:schedul(?:e|ing)|appoint(?:ment|ments)|book(?:ing)?|consultations?|reserve|select (?:a |your )?(?:date|time))\b"
+    ).unwrap()
+});
+static URGENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:24[ /-]7|24[ -]hours?|after[ -]hours|emergency|at night|around the clock)\b",
+    )
+    .unwrap()
+});
+
 /// Apply the same checks to newly fetched text and historical excerpts.
 /// An FAQ question, customer anecdote or prevention tip does not establish
 /// the business's service hours, intake channel or scheduling process.
@@ -755,6 +783,30 @@ pub(crate) fn supporting_statement<'a>(
         )
         .unwrap()
     });
+    static NON_SERVICE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)\b(?:opt[ -]?out|unsubscribe|marketing consent|technical storage|privacy policy|cookies?|legitimate purpose|utility company|local utility|gas company|call 911|following day|next business day|for additional questions)\b"
+    ).unwrap()
+    });
+    static SERVICE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)\b(?:emergenc(?:y|ies)|dispatch\w*|repairs?|plumb\w*|technicians?|dental|veterinary|assistance|service[s]?|support|answer\w*|respond\w*|on[ -]call|hotline|delivery|urgent care|contractors?|heating|cooling|maintenance|response|appointments?|estimates?|consultations?|book|scheduling)\b"
+    ).unwrap()
+    });
+    let operational = |s: &str| {
+        if NON_SERVICE.is_match(s) {
+            return false;
+        }
+        match id {
+            "after_hours" => SERVICE.is_match(s),
+            "call_first" => SERVICE.is_match(s),
+            "appointment" => {
+                SCHEDULING.is_match(s) && !URGENT.is_match(s) && s.split_whitespace().count() >= 3
+            }
+            "intake_hiring" => !s.to_lowercase().contains("fee"),
+            _ => true,
+        }
+    };
     // A previous version stored entire paragraphs. Never join words
     // across sentence boundaries to recover a missing signal on re-score.
     statements(line).find(|&sentence| {
@@ -769,6 +821,7 @@ pub(crate) fn supporting_statement<'a>(
             &part
         };
         matches(candidate)
+            && operational(sentence)
             && !ANECDOTE.is_match(sentence)
             && (id != "call_first" || !GENERIC_CALL.is_match(sentence))
             && (id != "after_hours"
@@ -1723,6 +1776,13 @@ mod tests {
             "Please provide notice (at least 24 hours) for cancellations.",
             "24 hours notice is required.",
             "Call Us Now:",
+            "Call us at",
+            "Open 24 Hours",
+            "You may call us to opt out of appointment reminders.",
+            "Request service now!",
+            "A dispatch fee applies to each visit.",
+            "After-hours service scheduled for the following day.",
+            "The technical storage is strictly necessary for the legitimate purpose of a service request.",
             "Give us a call today!",
             "Call us now and enjoy our fantastic offers.",
             "A seasonal tune-up is a smart way to reduce emergency repairs.",

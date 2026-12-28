@@ -295,6 +295,9 @@ export function DiscoveryEvidence({
                   : "Checking identity"}
           </h4>
           <p>{item.verification.reason}</p>
+          {Number.isFinite(Date.parse(item.verification.updatedAt)) && (
+            <small>Last change · {formatDate(item.verification.updatedAt)}</small>
+          )}
           {item.verification.locations.length > 1 && (
             <details>
               <summary>{item.verification.locations.length} locations · View offices</summary>
@@ -341,11 +344,18 @@ export function DiscoveryEvidence({
       {ready && (
         <section className="discovery-route">
           <h4>{isTv ? "Written query only" : "Business contact"}</h4>
-          {routes.map((route) => {
+          {routes.map((route, index) => {
             const ids = isTv ? route.cited.filter((id) => !cited.has(id)) : route.cited;
             return ids.length ? (
               <details key={route.label}>
                 <summary>{isTv ? route.label : `${route.channel} · ${route.label}`}</summary>
+                {!isTv && index === 0 && (
+                  <small>
+                    {account.domain
+                      ? "Preferred public contact on the company website"
+                      : "Business line confirmed by independent sources"}
+                  </small>
+                )}
                 <Quotes ids={ids} evidence={evidence} />
               </details>
             ) : (

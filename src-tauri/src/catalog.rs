@@ -106,6 +106,7 @@ pub const CATEGORIES: &[Category] = &[
     Category { id: "truck_repair", label: "Truck and fleet repair", synonyms: &["fleet maintenance", "truck service", "diesel repair"], filters: &["[\"shop\"=\"truck_repair\"]"], sector: "automotive", signals: TRADE_SIGNALS },
     Category { id: "car_rental", label: "Vehicle rental", synonyms: &["car rental", "equipment rental", "rental company"], filters: &["[\"amenity\"=\"car_rental\"]"], sector: "automotive", signals: VENUE_SIGNALS },
     Category { id: "driving_school", label: "Driving schools", synonyms: &["driving instruction", "drivers education"], filters: &["[\"amenity\"=\"driving_school\"]"], sector: "automotive", signals: APPOINTMENT_SIGNALS },
+    Category { id: "bicycle", label: "Bicycle shops and repair", synonyms: &["bicycles", "bike shops", "bicycle shops", "bike repair", "bicycle repair", "cycle shops"], filters: &["[\"shop\"=\"bicycle\"]","[\"craft\"=\"bicycle_repair\"]"], sector: "retail", signals: RETAIL_SIGNALS },
     Category { id: "motorcycle", label: "Motorcycle dealers and repair", synonyms: &["motorcycles", "powersports"], filters: &["[\"shop\"=\"motorcycle\"]"], sector: "automotive", signals: RETAIL_SIGNALS },
 
     // ---- Food, drink, and hospitality ----

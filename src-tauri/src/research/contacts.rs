@@ -27,6 +27,106 @@ static BUSINESS: LazyLock<Regex> = LazyLock::new(|| {
 static EXCLUDE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:mobile|cell(?:ular)?|text me|personal (?:phone|email|line|number)|private|sample|demo|example (?:phone|email|number)|tracking|fax|web design|designed by|powered by|website by|vendor|directory|advertiser|do not (?:call|contact)|no longer|closed permanently|former (?:office|number))\b").unwrap()
 });
+// A dedicated urgent, personal or administrative channel is not a public
+// office line. Match the purpose next to the value, not the industry or offer.
+static LIMITED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)\b(?:existing (?:customers|clients|patients|members)|(?:customer|member|patient|emergency|emergencies|text|sms|support|service|after[- ]hours) only|for (?:emergencies|emergency (?:calls|service)|after[- ]hours (?:help|service))|(?:emergency|after[- ]hours) (?:hotline|number|line|calls|phone)|^(?:emergency|emergency service|after[- ]hours)\s*:?\s*(?:tel:)?\+?1?\s*\(?[2-9]\d{2,10}|opt[- ]out|unsubscribe|privacy (?:inquiries|requests)|(?:media|press) (?:contacts?|inquiries)|employment applications?|send (?:your )?(?:resume|cv)|applicants only|technical support|billing inquiries|accounts (?:receivable|payable))\b"
+).unwrap()
+});
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b([a-z][a-z.'-]*)\s*,\s*([a-z]{2})\b(?:\s+(\d{5})\b)?").unwrap()
+});
+static DIRECT_ROLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)\b(?:business (?:inquiries|email)|sales|contact us|office|customer service|service requests|appointments|estimates|reservations|general inquiries|reach us|email us|requests for quotes)\b"
+).unwrap()
+});
+
+pub(crate) fn allowed_purpose(quote: &str, value: &str) -> bool {
+    if LIMITED.is_match(quote) || EXCLUDE.is_match(quote) {
+        return false;
+    }
+    let Some((local, _)) = value.split_once('@') else {
+        return true;
+    };
+    let local = local.to_ascii_lowercase();
+    let bare = local.split('+').next().unwrap_or("");
+    let role = bare
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    if matches!(
+        role,
+        "hr" | "jobs"
+            | "careers"
+            | "career"
+            | "hiring"
+            | "recruiting"
+            | "employment"
+            | "resumes"
+            | "press"
+            | "media"
+            | "pr"
+            | "legal"
+            | "privacy"
+            | "billing"
+            | "accounting"
+            | "payroll"
+            | "invoices"
+            | "payments"
+            | "abuse"
+            | "webmaster"
+            | "security"
+            | "compliance"
+            | "noreply"
+            | "donotreply"
+            | "test"
+            | "example"
+            | "personal"
+            | "sample"
+            | "returns"
+            | "complaints"
+            | "warranty"
+            | "technical"
+            | "investors"
+            | "investor"
+            | "refunds"
+            | "copyright"
+            | "accessibility"
+            | "donations"
+    ) || matches!(bare, "no-reply" | "do-not-reply")
+    {
+        return false;
+    }
+    matches!(
+        role,
+        "info"
+            | "sales"
+            | "contact"
+            | "hello"
+            | "general"
+            | "business"
+            | "service"
+            | "services"
+            | "shop"
+            | "support"
+            | "office"
+            | "admin"
+            | "dispatch"
+            | "inquiries"
+            | "bookings"
+            | "appointments"
+            | "estimates"
+            | "quotes"
+            | "reservations"
+            | "reception"
+            | "frontdesk"
+            | "queries"
+            | "submissions"
+    ) || DIRECT_ROLE.is_match(&EMAIL.replace_all(quote, ""))
+}
+
 const MAX_BLOCKS: usize = 48;
 
 // Bare city labels in branch selectors often omit "office". A short
@@ -65,13 +165,16 @@ pub(crate) fn scoped_line(account: &Account, quote: &str, value: &str) -> bool {
     let Some(location) = &account.location else {
         return true;
     };
-    static ADDRESS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\b([a-z][a-z.'-]*)\s*,\s*([a-z]{2})\s+\d{5}\b").unwrap());
     for address in ADDRESS.captures_iter(quote) {
+        let Some(actual) = crate::regions::place(&address[2]) else {
+            continue;
+        };
         let expected = crate::regions::place(location);
-        let actual = crate::regions::place(&address[2]);
-        if matches!((expected,actual),(Some(a),Some(b)) if a.state!=b.state)
-            || (location.contains(',') && !Text::new(location).mentions(&address[1]))
+        if expected.is_some_and(|a| a.state != actual.state)
+            || (address.get(3).is_some()
+                && location.contains(',')
+                && !location.contains(" metro")
+                && !Text::new(location).mentions(&address[1]))
         {
             return false;
         }
@@ -79,9 +182,13 @@ pub(crate) fn scoped_line(account: &Account, quote: &str, value: &str) -> bool {
     let prefix = quote[..first.start()].trim_end_matches([':', ' ', '-', '–']);
     let prefix = prefix.strip_suffix("tel").unwrap_or(prefix);
     let label = matcher::normalized(prefix);
+    let label = label
+        .trim_end_matches(" phone")
+        .trim_end_matches(" office")
+        .trim_end_matches(" branch");
     if label.is_empty()
         || label.split_whitespace().count() > 4
-        || BUSINESS.is_match(&label)
+        || BUSINESS.is_match(label)
         || label.split_whitespace().any(|word| {
             matches!(
                 word,
@@ -110,13 +217,15 @@ pub(crate) fn scoped_line(account: &Account, quote: &str, value: &str) -> bool {
     {
         return true;
     }
-    Text::new(location).mentions(&label) || Text::new(&account.name).mentions(&label)
+    Text::new(location).mentions(label) || Text::new(&account.name).mentions(label)
 }
 
 impl ContactBlock {
     pub(super) fn contact(&self, account: &Account, url: &Url) -> Option<(String, String, String)> {
         let domain = account.domain.as_deref()?;
-        if db::normalize_domain(url.as_str()).as_deref() != Some(domain) {
+        if !allowed_purpose(&self.quote, &self.value)
+            || db::normalize_domain(url.as_str()).as_deref() != Some(domain)
+        {
             return None;
         }
         if let Some(owner) = &self.owner {
@@ -155,6 +264,9 @@ impl ContactBlock {
             }
         }
         if let Some((local, host)) = self.value.split_once('@') {
+            if matches!(source_kind(url).as_str(), "careers_page" | "company_news") {
+                return None;
+            }
             if !(host == domain || host.ends_with(&format!(".{domain}")))
                 || matches!(
                     local,
@@ -350,6 +462,36 @@ fn linked(node: ElementRef<'_>, href: &str) -> Option<ContactBlock> {
         .filter(|el| !matches!(el.value().name(), "body" | "main" | "article" | "section"))
         .map(context)
         .unwrap_or_default();
+    // A linked button is often inside a wrapper with its branch address
+    // and role in the adjacent heading. Do not borrow a sibling office card.
+    let mut local = local;
+    if !email && !ADDRESS.is_match(&local) && !LIMITED.is_match(&local) {
+        for wrapper in node
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .skip(1)
+            .take(3)
+        {
+            if matches!(
+                wrapper.value().name(),
+                "body" | "main" | "article" | "footer" | "nav"
+            ) {
+                break;
+            }
+            let nearby = context(wrapper);
+            if !nearby.contains(&local)
+                || PHONE
+                    .find_iter(&nearby)
+                    .any(|m| normalized_phone(m.as_str()).as_deref() != value.split(';').next())
+            {
+                break;
+            }
+            if ADDRESS.is_match(&nearby) || LIMITED.is_match(&nearby) {
+                local = nearby;
+                break;
+            }
+        }
+    }
     let detail = if local.is_empty() || !local.contains(&label) {
         &label
     } else {
@@ -441,6 +583,11 @@ fn structured(item: &Value, base: &Url, out: &mut Vec<ContactBlock>) {
         }
         let purpose = entry["contactType"].as_str().unwrap_or("");
         for key in ["telephone", "email"] {
+            // An unlabeled structured mailbox can be a stale CMS default.
+            // Visible mail links are independently collected above.
+            if key == "email" && !DIRECT_ROLE.is_match(purpose) {
+                continue;
+            }
             let Some(raw) = entry[key].as_str() else {
                 continue;
             };
@@ -572,4 +719,52 @@ pub(crate) fn from_html(raw: &str, base: &Url, links: &mut Vec<Url>) -> Vec<Cont
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedicated_routes_require_a_public_business_purpose() {
+        for addr in [
+            "jobs@acme.example",
+            "press@acme.example",
+            "billing@acme.example",
+            "no-reply@acme.example",
+        ] {
+            assert!(!allowed_purpose("Contact us", addr));
+        }
+        assert!(!allowed_purpose("Author Pat", "pat@acme.example"));
+        assert!(allowed_purpose("For sales contact Pat", "pat@acme.example"));
+        assert!(allowed_purpose("Email", "hello@acme.example"));
+        assert!(!allowed_purpose("For emergencies call us", "+13035550107"));
+        assert!(!allowed_purpose(
+            "Emergency Service tel:+13035550107",
+            "+13035550107"
+        ));
+        assert!(!allowed_purpose("Existing customers only", "+13035550107"));
+        assert!(allowed_purpose("Office for appointments", "+13035550107"));
+    }
+
+    #[test]
+    fn nested_role_and_office_labels_follow_their_link() {
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id":"a", "name":"Acme", "domain":"acme.example", "status":"new",
+            "location":"Newark, New Jersey, United States", "createdAt":"now"
+        }))
+        .unwrap();
+        let base = Url::parse("https://acme.example/contact").unwrap();
+        let accepted = |label: &str| {
+            let html = format!(
+                r#"<div><h2>{label}</h2><p><a href="tel:+19735550107">Office</a></p></div>"#
+            );
+            from_html(&html, &base, &mut vec![])
+                .iter()
+                .any(|b| b.contact(&account, &base).is_some())
+        };
+        assert!(accepted("Newark, NJ 07102"));
+        assert!(!accepted("Portland, ME"));
+        assert!(!accepted("Emergency line"));
+    }
 }

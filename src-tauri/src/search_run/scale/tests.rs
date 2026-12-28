@@ -346,3 +346,16 @@ async fn unmapped_industries_use_local_categories_and_keep_reference_discovery()
     let b = brief("I sell software to plumbing companies serving restaurants").await;
     assert!(b.segments.iter().any(|s| s.id == "plumber"));
 }
+
+#[tokio::test]
+async fn sales_to_television_companies_do_not_require_permission_to_pitch_a_script() {
+    let b = brief("I sell payroll software to TV production companies").await;
+    assert_eq!(b.segments[0].id, crate::signals::TV_SEGMENT);
+    assert!(!crate::signals::is_tv_search(&b));
+    let tasks = sources::plan(&b);
+    assert!(tasks.iter().any(|t| t.source == "overture"));
+    assert!(tasks.iter().any(|t| t.source == "wikidata"));
+    assert!(!tasks
+        .iter()
+        .any(|t| t.source == crate::signals::producer_sites::SOURCE));
+}

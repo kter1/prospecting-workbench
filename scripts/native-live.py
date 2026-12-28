@@ -82,7 +82,12 @@ def capture(label, event):
         raise SystemExit("Expected one private default database.")
     output = root / (prefix + label + ".sqlite3")
     early = root / (prefix + "early.sqlite3")
-    if (label == "checkpoint" and early.exists() and
+    ranked = root / ("ranked-" + label + ".sqlite3")
+    if label in {"early", "checkpoint"} and ranked.is_file() and not ranked.is_symlink():
+        at = datetime.fromtimestamp(ranked.stat().st_mtime, timezone.utc).isoformat()
+        with ranked.open("rb") as source, output.open("xb") as target:
+            shutil.copyfileobj(source, target)
+    elif (label == "checkpoint" and early.exists() and
             json.loads(early.with_suffix(".json").read_text())["ui"].get("releaseReady")):
         # Both thresholds crossed together. Preserve byte-identical copies.
         at = json.loads(early.with_suffix(".json").read_text())["capturedAt"]
@@ -146,7 +151,7 @@ if options.reopen:
     for marker in ("early", "checkpoint", "hour"):
         if list(root.glob("*" + marker + ".sqlite3")):
             milestones.add(marker)
-    baseline = max(root.glob("*.sqlite3"), key=lambda path: path.stat().st_mtime, default=root / "missing")
+    baseline = max((p for p in root.glob("*.sqlite3") if not p.name.startswith("ranked-")), key=lambda path: path.stat().st_mtime, default=root / "missing")
     if baseline.is_file():
         with closing(sqlite3.connect(baseline.as_uri() + "?mode=ro&immutable=1", uri=True)) as old:
             if not run_id:

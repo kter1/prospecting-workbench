@@ -325,6 +325,8 @@ pub(crate) async fn get_search_page(
     let c = state.connection()?;
     let mut run = db::get_search_page(&c, &run_id, &request)?;
     scale::decorate(&c, &mut run)?;
+    #[cfg(feature = "native-e2e")]
+    crate::native_test::pin_page(&state, &c, &run, &request)?;
     Ok(run)
 }
 

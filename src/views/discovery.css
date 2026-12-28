@@ -791,6 +791,25 @@
 .discovery-window .discovery-evidence {
   gap: 15px;
 }
+.discovery-verification {
+  padding: 10px 13px;
+  border-radius: 8px;
+  background: #f1f5ef;
+}
+.discovery-verification p {
+  margin: 4px 0;
+  line-height: 1.45;
+}
+.discovery-verification small,
+.discovery-route details small {
+  color: var(--quiet);
+  font-size: 11px;
+}
+.discovery-verification details button {
+  display: block;
+  text-align: left;
+  white-space: normal;
+}
 .discovery-claims details[open] {
   background: var(--paper);
   padding: 11px 13px;
