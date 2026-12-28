@@ -3,7 +3,7 @@
 
 use crate::error::AppError;
 use crate::error::AppResult;
-use crate::jobs::{create_job, execute_quick_research, fail_job};
+use crate::jobs::{create_job, execute_research_with_depth, fail_job};
 use crate::models::*;
 use crate::signals::producer_sites;
 use crate::AppState;
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 pub(crate) mod scale;
 
-struct SearchJob<'a>(&'a AppState, &'a str);
+pub(crate) struct SearchJob<'a>(pub(crate) &'a AppState, pub(crate) &'a str);
 impl Drop for SearchJob<'_> {
     fn drop(&mut self) {
         if let Ok(c) = self.0.connection() {
@@ -28,8 +28,31 @@ async fn process_search_candidate(
     account_id: &str,
     brief: &SearchBrief,
 ) -> AppResult<()> {
+    // All search paths, including TV and small imports, share the same
+    // permits. An ordinary check may borrow a free watch permit for at
+    // most 40s. Due work has first refusal when that permit returns.
+    let (_permit, borrowed) = crate::workflow::research_slot().await;
+    let work = check_candidate(state, run_id, account_id, brief);
+    if borrowed {
+        tokio::time::timeout(Duration::from_secs(40), work)
+            .await
+            .map_err(|_| AppError::Message("Public research timed out.".into()))?
+    } else {
+        work.await
+    }
+}
+
+async fn check_candidate(
+    state: &AppState,
+    run_id: &str,
+    account_id: &str,
+    brief: &SearchBrief,
+) -> AppResult<()> {
     if db::search_run_is_cancelled(&*state.connection()?, run_id)? {
         return Ok(());
+    }
+    if !crate::workflow::lookup_allowed(&*state.connection()?, run_id, account_id)? {
+        return hold_check(state, run_id, account_id);
     }
     let account = db::get_account(&*state.connection()?, account_id)?;
     let original_brief = brief;
@@ -37,6 +60,7 @@ async fn process_search_candidate(
         db::verification::scoped(&*state.connection()?, run_id, account_id, original_brief)?;
     let brief = &scoped;
     let tv = crate::signals::is_tv_search(brief);
+    let invitation = qualification::invitation_search(brief);
     let registry_error =
         if !tv && db::search_run_reuse_source(&*state.connection()?, run_id)?.is_none() {
             db::verification::lookup(state, run_id, &account)
@@ -46,6 +70,9 @@ async fn process_search_candidate(
             None
         };
     let checked_since = chrono::Utc::now();
+    if !crate::workflow::lookup_allowed(&*state.connection()?, run_id, account_id)? {
+        return hold_check(state, run_id, account_id);
+    }
     let research_error = if account.website_url.is_some() || account.domain.is_some() {
         db::update_search_run_account(
             &*state.connection()?,
@@ -67,28 +94,26 @@ async fn process_search_candidate(
         let job_id = create_job(
             state,
             Some(account_id),
-            if tv { "deep_check" } else { "quick_crawl" },
+            if invitation {
+                "deep_check"
+            } else {
+                "quick_crawl"
+            },
         )?;
         let _guard = SearchJob(state, &job_id);
-        // TV policy and eligibility are checked together in a single bounded
+        // Invitation and eligibility are checked together in a single bounded
         // live pass, including on a re-score. Do not repeat the same requests.
-        let result = if tv {
-            let mut focus = brief.positive_signals.clone();
-            if !focus.iter().any(|rule| rule.id.starts_with("tv_")) {
-                focus.extend(crate::signals::tv_rules());
-            }
-            crate::jobs::execute_research_with_depth(
-                state,
-                account_id,
-                &job_id,
-                false,
-                &focus,
-                &brief.target_personas,
-            )
-            .await
-        } else {
-            execute_quick_research(state, account_id, &job_id, brief).await
-        };
+        let focus = crate::workflow::check_focus(brief, "");
+        let result = execute_research_with_depth(
+            state,
+            account_id,
+            &job_id,
+            !invitation,
+            &focus,
+            &brief.target_personas,
+            Some(run_id),
+        )
+        .await;
         result.err().map(|error| {
             let _ = fail_job(state, &job_id, &error.to_string());
             error.to_string()
@@ -101,7 +126,7 @@ async fn process_search_candidate(
     }
     let load_current = |c: &rusqlite::Connection| -> AppResult<_> {
         let mut package = db::get_package_for_run(c, account_id, Some(run_id))?;
-        if tv {
+        if invitation {
             // A readable homepage alone must not make a prior permission or
             // query address usable again after its policy page stopped responding.
             package.evidence.retain(|item| {
@@ -114,14 +139,20 @@ async fn process_search_candidate(
     };
     let package = load_current(&*state.connection()?)?;
     let decision = qualification::assess_for_search(&package, brief);
-    // Spend the additional page budget only where a public site has
-    // already supplied a useful clue. A re-score never makes this second pass.
+    // Follow the missing evidence. A saved business or an unresolved office
+    // can justify a deeper check even without an early positive sales signal.
+    let source = crate::workflow::next_source(brief, &package.account, &decision.rejection_reasons);
+    let mut deep_error = None;
     if research_error.is_none()
         && decision.state == "needs_review"
-        && account.website_url.is_some()
-        && !tv
-        && decision.features.iter().any(|f| f.component == "signal")
+        && (account.website_url.is_some() || account.domain.is_some())
+        && !invitation
+        && (account.saved_at.is_some()
+            || decision.features.iter().any(|f| f.component == "signal")
+            || qualification::has_business_contact(&package)
+            || crate::workflow::office_pending(&*state.connection()?, run_id, account_id)?)
         && db::search_run_reuse_source(&*state.connection()?, run_id)?.is_none()
+        && crate::workflow::lookup_allowed(&*state.connection()?, run_id, account_id)?
     {
         let job_id = create_job(state, Some(account_id), "deep_check")?;
         let _guard = SearchJob(state, &job_id);
@@ -130,8 +161,9 @@ async fn process_search_candidate(
             account_id,
             &job_id,
             false,
-            &brief.positive_signals,
+            &crate::workflow::check_focus(brief, source),
             &brief.target_personas,
+            Some(run_id),
         )
         .await
         {
@@ -140,12 +172,19 @@ async fn process_search_candidate(
                     return Ok(());
                 }
             }
-            Err(e) => fail_job(state, &job_id, &e.to_string())?,
+            Err(e) => {
+                fail_job(state, &job_id, &e.to_string())?;
+                deep_error = Some(e.to_string());
+            }
         }
     }
     let connection = state.connection()?;
     if db::search_run_is_cancelled(&connection, run_id)? {
         return Ok(());
+    }
+    if !crate::workflow::lookup_allowed(&connection, run_id, account_id)? {
+        drop(connection);
+        return hold_check(state, run_id, account_id);
     }
     let tx = connection.unchecked_transaction()?;
     let package = load_current(&tx)?;
@@ -169,14 +208,32 @@ async fn process_search_candidate(
         decision.state = "needs_review".into();
         decision
             .rejection_reasons
-            .push(if registry_error.is_some() {
-                "Public business records are temporarily unavailable. Retry the identity check."
-                    .into()
+            .push(if let Some(error) = registry_error.as_ref() {
+                format!(
+                    "Public business records are temporarily unavailable. {}",
+                    error.to_string().chars().take(220).collect::<String>()
+                )
             } else {
                 "Checking independent business records for the missing evidence.".into()
             });
     }
+    if let Some(error) = deep_error {
+        decision.rejection_reasons.push(format!(
+            "Further research failed: {}",
+            error.chars().take(240).collect::<String>()
+        ));
+    }
     db::verification::assess(&tx, run_id, &package, &mut decision)?;
+    if decision.state == "needs_review"
+        && (account.domain.is_some() || account.website_url.is_some())
+    {
+        if let Some(error) = registry_error {
+            decision.rejection_reasons.push(format!(
+                "Public business records are temporarily unavailable. {}",
+                error.to_string().chars().take(220).collect::<String>()
+            ));
+        }
+    }
     db::update_search_run_account(
         &connection,
         run_id,
@@ -197,6 +254,28 @@ async fn process_search_candidate(
         },
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+fn hold_check(state: &AppState, run: &str, id: &str) -> AppResult<()> {
+    let c = state.connection()?;
+    if !db::search_run_is_cancelled(&c, run)? {
+        db::update_search_run_account(
+            &c,
+            run,
+            id,
+            db::SearchRunAccountUpdate {
+                state: "rejected",
+                score: None,
+                confidence: "low",
+                rejection_reasons: &["Research is on hold for this business.".into()],
+                features: &[],
+                assessment: None,
+                rank: None,
+                result_tier: "excluded",
+            },
+        )?;
+    }
     Ok(())
 }
 

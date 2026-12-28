@@ -359,3 +359,95 @@ async fn sales_to_television_companies_do_not_require_permission_to_pitch_a_scri
         .iter()
         .any(|t| t.source == crate::signals::producer_sites::SOURCE));
 }
+
+#[test]
+fn rotating_priority_advances_older_saved_provisional_siteless_and_related_records() {
+    let mut c = db::open(std::path::Path::new(":memory:")).unwrap();
+    let b = db::tests::ranking_brief(4);
+    let run = db::create_search_run(&c, &b).unwrap().id;
+    let mut ids = vec![];
+    for i in 0..30 {
+        ids.push(db::tests::seed_ranked_candidate(&mut c, &run, i, 95));
+    }
+    c.execute("UPDATE search_run_accounts SET state='discovered'", [])
+        .unwrap();
+    c.execute(
+        "UPDATE search_run_accounts SET created_at='2000' WHERE account_id=?1",
+        [&ids[0]],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE accounts SET saved_at='2020' WHERE id=?1",
+        [&ids[25]],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE accounts SET domain=NULL,website_url=NULL WHERE id=?1",
+        [&ids[26]],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE search_run_accounts SET related=1 WHERE account_id=?1",
+        [&ids[27]],
+    )
+    .unwrap();
+    c.execute("INSERT OR IGNORE INTO operator_decisions(search_run_id,account_id,operator_id,group_key,state,reason,updated_at)
+        SELECT ?1,id,id,id,'pending','Fixture','2020' FROM accounts",[&run]).unwrap();
+    c.execute(
+        "UPDATE operator_decisions SET state='provisional' WHERE account_id=?1",
+        [&ids[28]],
+    )
+    .unwrap();
+    let checks = (0..12)
+        .map(|n| claim_rotating(&c, &run, n).unwrap().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(checks.len(), 12);
+    for i in [0, 25, 26, 27, 28] {
+        assert!(checks.contains(&ids[i]), "No progress in category {i}");
+    }
+    c.execute("UPDATE search_runs SET status='paused'", [])
+        .unwrap();
+    for n in 0..12 {
+        assert!(claim_rotating(&c, &run, n).unwrap().is_none());
+    }
+}
+
+#[test]
+fn source_backoff_keeps_cursor_and_recovers_only_when_enabled() {
+    let c = db::open(std::path::Path::new(":memory:")).unwrap();
+    let b = db::tests::ranking_brief(4);
+    let run = db::create_search_run(&c, &b).unwrap().id;
+    let mut provider = Task::new("overture", "Overture Places", "plumber", "US");
+    provider.cursor = Some("cursor-2".into());
+    provider.wait_for_retry("Source returned HTTP 503 Service Unavailable.");
+    assert!(provider.retry_at.is_some());
+    let mut blocked = Task::new("wikidata", "Wikidata", "plumber", "US");
+    blocked.wait_for_retry("Source returned HTTP 403 Forbidden.");
+    assert!(blocked.retry_at.is_none());
+    let mut l = Ledger {
+        tasks: vec![provider, blocked],
+        retryable: true,
+        ..Default::default()
+    };
+    save(&c, &run, &l).unwrap();
+    c.execute("INSERT INTO search_schedules(brief_id) VALUES(?1)", [&b.id])
+        .unwrap();
+    db::finish_search_run(&c, &run, "complete", None).unwrap();
+    assert!(claim_retry(&c).unwrap().is_none());
+    c.execute("UPDATE search_runs SET status='running'", [])
+        .unwrap();
+    l.tasks[0].retry_at = Some("2000-01-01".into());
+    save(&c, &run, &l).unwrap();
+    db::finish_search_run(&c, &run, "complete", None).unwrap();
+    c.execute("UPDATE search_schedules SET watch_enabled=0", [])
+        .unwrap();
+    assert!(claim_retry(&c).unwrap().is_none());
+    c.execute("UPDATE search_schedules SET watch_enabled=1", [])
+        .unwrap();
+    assert_eq!(claim_retry(&c).unwrap(), Some(run.clone()));
+    assert!(claim_retry(&c).unwrap().is_none());
+    let tasks = initialize(&c, &run, &b, None).unwrap();
+    assert_eq!(tasks[0].cursor.as_deref(), Some("cursor-2"));
+    assert_eq!(tasks[1].summary.status, "waiting");
+    assert!(tasks[1].retry_at.is_none());
+}

@@ -13,6 +13,11 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, State};
 use uuid::Uuid;
 
+pub(crate) mod queue;
+pub(crate) use queue::{
+    check_focus, check_version, lookup_allowed, next_source, office_pending, research_slot,
+};
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Notes {
@@ -44,6 +49,9 @@ struct Schedule {
     next_check_at: Option<String>,
     run_id: String,
     query: String,
+    due_checks: i64,
+    retrying: i64,
+    exhausted: i64,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +70,11 @@ pub(crate) struct Detail {
     blocked_elsewhere: bool,
     history: Vec<(String, String)>,
     next_check_at: Option<String>,
+    check_gap: Option<String>,
+    retry_attempt: i64,
+    retry_exhausted: bool,
+    next_source: Option<String>,
+    last_attempt_at: Option<String>,
     draft_blocker: Option<String>,
     contacted: bool,
     token: String,
@@ -149,12 +162,22 @@ fn read_inbox(c: &Connection) -> AppResult<Inbox> {
     due.retain(|item| !projects::blocked_elsewhere(c, &item.account_id).unwrap_or(true));
     let activity=entries("SELECT e.id,a.id,a.name,e.detail,e.run_id,e.created_at FROM activity e JOIN accounts a ON a.id=e.account_id
         LEFT JOIN prospect_notes n ON n.account_id=a.id WHERE e.seen=0 AND a.trashed_at IS NULL AND coalesce(n.decision,'')!='pass' ORDER BY e.created_at DESC LIMIT 100")?;
-    let schedules=c.prepare("SELECT s.brief_id,s.interval_hours,s.watch_enabled,s.next_run_at,
-       (SELECT MIN(w.next_check_at) FROM watch_entries w LEFT JOIN prospect_notes n ON w.account_id=n.account_id
-         WHERE w.brief_id=s.brief_id AND coalesce(n.paused,0)=0 AND coalesce(n.decision,'')!='pass' AND s.watch_enabled=1),
-       (SELECT id FROM search_runs WHERE brief_id=s.brief_id ORDER BY started_at DESC LIMIT 1),b.query
-       FROM search_schedules s JOIN search_briefs b ON b.id=s.brief_id WHERE EXISTS(SELECT 1 FROM search_runs WHERE brief_id=s.brief_id) ORDER BY b.created_at DESC")?
-        .query_map([],|r|Ok(Schedule{brief_id:r.get(0)?,interval_hours:r.get(1)?,watch_enabled:r.get(2)?,next_run_at:r.get(3)?,next_check_at:r.get(4)?,run_id:r.get(5)?,query:r.get(6)?}))?.collect::<Result<Vec<_>,_>>()?;
+    let schedules=c.prepare("WITH checks AS (
+       SELECT w.brief_id,min(w.next_check_at) AS next,
+         count(*) FILTER (WHERE w.next_check_at<=?1) AS due,
+         count(*) FILTER (WHERE w.tier='retry' AND w.next_check_at IS NOT NULL) AS retrying,
+         count(*) FILTER (WHERE w.tier='retry' AND w.next_check_at IS NULL) AS exhausted
+       FROM watch_entries w JOIN search_runs r ON r.id=w.run_id JOIN accounts a ON a.id=w.account_id
+       LEFT JOIN prospect_notes n ON w.account_id=n.account_id
+       WHERE r.status IN ('running','complete') AND coalesce(n.paused,0)=0 AND coalesce(n.decision,'')!='pass'
+       AND a.trashed_at IS NULL AND NOT EXISTS(SELECT 1 FROM suppressions WHERE account_id=a.id)
+       GROUP BY w.brief_id)
+       SELECT s.brief_id,s.interval_hours,s.watch_enabled,s.next_run_at,checks.next,
+       (SELECT id FROM search_runs WHERE brief_id=s.brief_id ORDER BY started_at DESC LIMIT 1),b.query,
+       coalesce(checks.due,0),coalesce(checks.retrying,0),coalesce(checks.exhausted,0)
+       FROM search_schedules s JOIN search_briefs b ON b.id=s.brief_id LEFT JOIN checks ON checks.brief_id=s.brief_id AND s.watch_enabled
+       WHERE EXISTS(SELECT 1 FROM search_runs WHERE brief_id=s.brief_id) ORDER BY b.created_at DESC")?
+        .query_map([db::now()],|r|Ok(Schedule{brief_id:r.get(0)?,interval_hours:r.get(1)?,watch_enabled:r.get(2)?,next_run_at:r.get(3)?,next_check_at:r.get(4)?,run_id:r.get(5)?,query:r.get(6)?,due_checks:r.get(7)?,retrying:r.get(8)?,exhausted:r.get(9)?}))?.collect::<Result<Vec<_>,_>>()?;
     let passes=c.prepare("SELECT reason,count(*) FROM prospect_notes WHERE decision='pass' AND reason<>'' GROUP BY reason COLLATE NOCASE HAVING count(*)>=2 ORDER BY count(*) DESC LIMIT 3")?
         .query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<Vec<_>,_>>()?;
     Ok(Inbox {
@@ -245,7 +268,7 @@ fn record_rows(
         if checked.is_some_and(|x| x != id)
             || matches!(
                 row.state.as_str(),
-                "discovered" | "screening" | "researching" | "failed"
+                "discovered" | "screening" | "researching"
             )
         {
             continue;
@@ -262,7 +285,25 @@ fn record_rows(
         } else {
             row.result_tier.as_str()
         };
-        if tier == "excluded" && old.is_none() {
+        let source = if office_pending(&tx, run_id, id)?
+            && !qualification::invitation_search(brief)
+            && row.account.website_url.is_some()
+        {
+            queue::OFFICE
+        } else {
+            next_source(brief, &row.account, &row.rejection_reasons)
+        };
+        if let Some(message) = queue::failure(row) {
+            let retry_source = if message.starts_with("Public business records") {
+                queue::REGISTRY
+            } else {
+                source
+            };
+            queue::record_failure(&tx, run_id, id, brief, retry_source, message, 0)?;
+            continue;
+        }
+        let opening = queue::closed_window(&tx, run_id, row, brief)?;
+        if tier == "excluded" && old.is_none() && opening.is_none() {
             continue;
         }
         let gap = row.rejection_reasons.first().cloned().unwrap_or_else(|| {
@@ -279,7 +320,7 @@ fn record_rows(
             0
         };
         let delay = if tier == "strong" {
-            if signals::is_tv_search(brief) {
+            if qualification::invitation_search(brief) {
                 6
             } else {
                 27
@@ -291,10 +332,12 @@ fn record_rows(
                 _ => 7,
             }
         };
-        let next = (tier != "excluded").then(|| (Utc::now() + Duration::days(delay)).to_rfc3339());
-        tx.execute("INSERT INTO watch_entries(brief_id,account_id,run_id,tier,gap,next_check_at,attempts) VALUES(?1,?2,?3,?4,?5,?6,?7)
-        ON CONFLICT(brief_id,account_id) DO UPDATE SET run_id=excluded.run_id,tier=excluded.tier,gap=excluded.gap,next_check_at=excluded.next_check_at,attempts=excluded.attempts",
-            params![brief.id,id,run_id,tier,gap,next,attempts])?;
+        let next = opening.or_else(|| {
+            (tier != "excluded").then(|| (Utc::now() + Duration::days(delay)).to_rfc3339())
+        });
+        tx.execute("INSERT INTO watch_entries(brief_id,account_id,run_id,tier,gap,next_check_at,attempts,last_attempt_at,next_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        ON CONFLICT(brief_id,account_id) DO UPDATE SET run_id=excluded.run_id,tier=excluded.tier,gap=excluded.gap,next_check_at=excluded.next_check_at,attempts=excluded.attempts,last_attempt_at=excluded.last_attempt_at,next_source=excluded.next_source",
+            params![brief.id,id,run_id,tier,gap,next,attempts,db::now(),source])?;
         if !unchanged && (tier == "strong" || old.is_some()) {
             let detail = if tier == "strong" {
                 format!(
@@ -331,14 +374,31 @@ fn record_rows(
 }
 
 pub(crate) fn reassess(c: &Connection, run_id: &str, id: &str) -> AppResult<()> {
+    reassess_since(c, run_id, id, None)
+}
+
+fn reassess_since(
+    c: &Connection,
+    run_id: &str,
+    id: &str,
+    started: Option<chrono::DateTime<Utc>>,
+) -> AppResult<()> {
     let brief_id: String = c.query_row(
         "SELECT brief_id FROM search_runs WHERE id=?1",
         [run_id],
         |row| row.get(0),
     )?;
     let brief = db::get_search_brief(c, &brief_id)?;
-    let pkg = db::get_package_for_run(c, id, Some(run_id))?;
+    let mut pkg = db::get_package_for_run(c, id, Some(run_id))?;
     let brief = db::verification::scoped(c, run_id, id, &brief)?;
+    // Re-reading the homepage must not revive an earlier invitation if its
+    // own instructions could not be checked on this pass.
+    if let Some(start) = started.filter(|_| qualification::invitation_search(&brief)) {
+        pkg.evidence.retain(|ev| {
+            ev.source_kind.ends_with("_record")
+                || chrono::DateTime::parse_from_rfc3339(&ev.retrieved_at).is_ok_and(|t| t >= start)
+        });
+    }
     let mut decision = qualification::assess_for_search(&pkg, &brief);
     let tx = c.unchecked_transaction()?;
     db::verification::assess(c, run_id, &pkg, &mut decision)?;
@@ -382,7 +442,8 @@ fn claim_search(c: &Connection) -> AppResult<Option<String>> {
     let tx = c.unchecked_transaction()?;
     let next: Option<(String, i64)> = tx
         .query_row(
-            "SELECT brief_id,interval_hours FROM search_schedules WHERE interval_hours IN (24,168)
+            "SELECT s.brief_id,interval_hours FROM search_schedules s WHERE interval_hours IN (24,168)
+        AND NOT EXISTS(SELECT 1 FROM search_runs r WHERE r.brief_id=s.brief_id AND r.status='paused')
         AND julianday(next_run_at)<=julianday('now') ORDER BY next_run_at LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -400,76 +461,17 @@ fn claim_search(c: &Connection) -> AppResult<Option<String>> {
     tx.commit()?;
     Ok(Some(run.id))
 }
-fn take_watch(c: &Connection) -> AppResult<Option<(String, String, SearchBrief)>> {
-    let next:Option<(String,String,String)>=c.query_row("SELECT w.account_id,w.run_id,w.brief_id FROM watch_entries w
-        JOIN search_schedules s ON s.brief_id=w.brief_id JOIN accounts a ON a.id=w.account_id
-        LEFT JOIN prospect_notes n ON n.account_id=a.id WHERE s.watch_enabled=1 AND julianday(w.next_check_at)<=julianday('now')
-        AND coalesce(n.paused,0)=0 AND coalesce(n.decision,'')!='pass' AND a.trashed_at IS NULL
-        AND NOT EXISTS(SELECT 1 FROM suppressions WHERE account_id=a.id) ORDER BY w.next_check_at LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((id, run, brief)) = next else {
-        return Ok(None);
-    };
-    c.execute(
-        "UPDATE watch_entries SET next_check_at=?1 WHERE account_id=?2 AND brief_id=?3",
-        params![(Utc::now() + Duration::hours(1)).to_rfc3339(), id, brief],
-    )?;
-    if projects::blocked_elsewhere(c, &id)? {
-        return Ok(None);
-    }
-    Ok(Some((id, run, db::get_search_brief(c, &brief)?)))
-}
-async fn check_watch(
-    state: AppState,
-    id: String,
-    run: String,
-    brief: SearchBrief,
-) -> AppResult<()> {
-    let account = db::get_account(&*state.connection()?, &id)?;
-    if !signals::is_tv_search(&brief) {
-        let result = db::verification::lookup(&state, &run, &account).await;
-        if account.domain.is_none() && account.website_url.is_none() {
-            let c = state.connection()?;
-            if result.is_err() {
-                c.execute(
-                    "UPDATE watch_entries SET next_check_at=?1 WHERE account_id=?2 AND run_id=?3",
-                    params![(Utc::now() + Duration::days(1)).to_rfc3339(), id, run],
-                )?;
-                return Ok(());
-            }
-            return refresh_assessments(&c, &id);
-        }
-    }
-    let job = crate::jobs::create_job(&state, Some(&id), "watch")?;
-    if let Err(e) = crate::jobs::execute_research_with_depth(
-        &state,
-        &id,
-        &job,
-        false,
-        &brief.positive_signals,
-        &brief.target_personas,
-    )
-    .await
-    {
-        crate::jobs::fail_job(&state, &job, &e.to_string())?;
-        // Preserve the last observation on transient failure.
-        let c = state.connection()?;
-        c.execute(
-            "UPDATE watch_entries SET next_check_at=?1 WHERE account_id=?2 AND run_id=?3",
-            params![(Utc::now() + Duration::days(1)).to_rfc3339(), id, run],
-        )?;
-        return Ok(());
-    }
-    let c = state.connection()?;
-    refresh_assessments(&c, &id)
-}
 // Expiry is a local eligibility decision. A paused monitor makes no requests
 // and cannot turn the last successful visit into permanent permission.
-fn expire(c: &Connection) -> AppResult<()> {
-    db::verification::expire_registrations(c)?;
+fn expire(state: &AppState) -> AppResult<()> {
+    let c = state.connection()?;
+    db::verification::expire_registrations(&c)?;
     let rows = c
         .prepare(
             "SELECT w.run_id,w.account_id,w.brief_id FROM watch_entries w
-          JOIN search_runs r ON r.id=w.run_id WHERE w.tier='strong' AND r.status='complete'",
+          JOIN search_runs r ON r.id=w.run_id
+          JOIN search_run_accounts ra ON ra.account_id=w.account_id AND ra.search_run_id=r.id
+          WHERE w.tier IN ('strong','retry','blocked') AND ra.state='qualified' AND r.status IN ('running','complete','paused')",
         )?
         .query_map([], |r| {
             Ok((
@@ -479,35 +481,69 @@ fn expire(c: &Connection) -> AppResult<()> {
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    drop(c);
     for (run, id, brief_id) in rows {
+        let c = &*state.connection()?;
         let pkg = db::get_package_for_run(c, &id, Some(&run))?;
         let brief = db::get_search_brief(c, &brief_id)?;
         let brief = db::verification::scoped(c, &run, &id, &brief)?;
         if qualification::assess_for_search(&pkg, &brief).state != "qualified" {
+            // Local expiry is not a network attempt. In particular, an
+            // overdue permission check must still run on reopening the app.
+            let previous = c
+                .query_row(
+                    "SELECT tier,attempts,last_attempt_at,next_check_at,gap,next_source
+               FROM watch_entries WHERE run_id=?1 AND account_id=?2",
+                    params![run, id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
             reassess(c, &run, &id)?;
+            if let Some((tier, attempts, last, next, gap, source)) = previous {
+                if tier == "strong" {
+                    c.execute("UPDATE watch_entries SET last_attempt_at=?3,next_check_at=CASE
+                      WHEN next_check_at IS NOT NULL THEN min(next_check_at,?4) END WHERE run_id=?1 AND account_id=?2",
+                       params![run,id,last,db::now()])?;
+                } else {
+                    c.execute("UPDATE watch_entries SET tier=?3,attempts=?4,last_attempt_at=?5,next_check_at=?6,gap=?7,next_source=?8
+                       WHERE run_id=?1 AND account_id=?2",params![run,id,tier,attempts,last,next,gap,source])?;
+                }
+            }
         }
     }
     Ok(())
 }
 #[tauri::command]
 pub(crate) async fn run_due(workspace: State<'_, Workspace>, app: AppHandle) -> AppResult<()> {
-    let states = workspace.states()?;
+    let mut states = workspace.states()?;
+    states.sort_by(|a, b| a.project_id.cmp(&b.project_id));
     for state in &states {
-        if !db::running_search_run_ids(&*state.connection()?)?.is_empty() {
-            continue;
-        }
-        expire(&*state.connection()?)?;
-        let run = claim_search(&*state.connection()?)?;
+        expire(state)?;
+        let run = {
+            let c = state.connection()?;
+            if db::running_search_run_ids(&c)?.is_empty() {
+                match claim_search(&c)? {
+                    Some(id) => Some(id),
+                    None => crate::search_run::scale::claim_retry(&c)?,
+                }
+            } else {
+                None
+            }
+        };
         if let Some(id) = run {
             crate::commands::launch_search(app.clone(), state.clone(), id);
-            continue;
-        }
-        let watch = take_watch(&*state.connection()?)?;
-        if let Some((id, run, brief)) = watch {
-            check_watch(state.clone(), id, run, brief).await?;
         }
     }
-    Ok(())
+    queue::check_due(&states).await
 }
 
 pub(crate) fn fingerprint(pkg: &ProspectPackage, play: Option<&SalesPlay>) -> AppResult<String> {
@@ -563,7 +599,11 @@ pub(crate) fn check_route(
         let brief = db::get_search_brief(c, &brief_id)?;
         let brief = db::verification::scoped(c, &context.search_run_id, &pkg.account.id, &brief)?;
         let mut current = pkg.clone();
-        let age = if signals::is_tv_search(&brief) { 7 } else { 30 };
+        let age = if qualification::invitation_search(&brief) {
+            7
+        } else {
+            30
+        };
         current.evidence.retain(|ev| {
             chrono::DateTime::parse_from_rfc3339(&ev.retrieved_at)
                 .is_ok_and(|time| time >= Utc::now() - Duration::days(age))
@@ -575,6 +615,8 @@ pub(crate) fn check_route(
             || held
             || !db::is_search_eligible(c, &context.search_run_id, &pkg.account.id)?
             || decision.state != "qualified"
+            || (qualification::invitation_search(&brief)
+                && db::verification::permitted_routes(c, &current)?.0.is_none())
         {
             return Err(err("Required evidence is missing, outdated or no longer qualifies. Recheck the prospect before outreach."));
         }
@@ -629,8 +671,20 @@ fn detail(c: &Connection, id: &str, run: Option<&str>) -> AppResult<Detail> {
         .unwrap_or_default();
     let history=c.prepare("SELECT outcome,created_at FROM outcomes WHERE account_id=?1 ORDER BY created_at DESC,rowid DESC")?
         .query_map([id],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<Vec<_>,_>>()?;
-    let next_check_at=c.query_row("SELECT min(w.next_check_at) FROM watch_entries w JOIN search_schedules s ON w.brief_id=s.brief_id
-       WHERE w.account_id=?1 AND s.watch_enabled AND (?2 IS NULL OR w.run_id=?2)",params![id,run],|r|r.get(0))?;
+    let (mut next_check_at,check_gap,retry_attempt,retry_exhausted,next_source,last_attempt_at)=c.query_row(
+       "SELECT CASE WHEN s.watch_enabled AND r.status IN ('running','complete') THEN w.next_check_at END,w.gap,
+       CASE WHEN w.tier='retry' THEN w.attempts ELSE 0 END,w.tier='retry' AND w.next_check_at IS NULL,w.next_source,w.last_attempt_at
+       FROM watch_entries w JOIN search_schedules s ON w.brief_id=s.brief_id JOIN search_runs r ON r.id=w.run_id
+       WHERE w.account_id=?1 AND (?2 IS NULL OR w.run_id=?2) ORDER BY w.next_check_at IS NULL,w.next_check_at LIMIT 1",
+       params![id,run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?.unwrap_or_default();
+    if notes.paused
+        || notes.decision == "pass"
+        || pkg.suppressed
+        || pkg.account.trashed_at.is_some()
+        || projects::blocked_elsewhere(c, id)?
+    {
+        next_check_at = None;
+    }
     let route_blocker = check_route(c, &pkg, run).err().map(|e| e.to_string());
     let draft_blocker = pkg.draft.as_ref().and_then(|d| {
         if !d.verified {
@@ -654,7 +708,11 @@ fn detail(c: &Connection, id: &str, run: Option<&str>) -> AppResult<Detail> {
         .discovery_context
         .as_ref()
         .is_some_and(|v| signals::is_tv_query(&v.query));
-    let (primary_contact_id, usable_contacts) = db::verification::routes(&pkg);
+    let (primary_contact_id, usable_contacts) = if route_blocker.is_none() {
+        db::verification::permitted_routes(c, &pkg)?
+    } else {
+        Default::default()
+    };
     Ok(Detail {
         primary_contact_id,
         usable_contacts,
@@ -664,6 +722,11 @@ fn detail(c: &Connection, id: &str, run: Option<&str>) -> AppResult<Detail> {
         prior_contact: projects::previous_contact(c, id)?,
         blocked_elsewhere: projects::blocked_elsewhere(c, id)?,
         next_check_at,
+        check_gap,
+        retry_attempt,
+        retry_exhausted,
+        next_source,
+        last_attempt_at,
         draft_blocker,
         contacted: contacted(c, id)?,
         token: fingerprint(&pkg, db::load_sales_play(c)?.as_ref())?,
@@ -774,10 +837,10 @@ mod tests {
         c.execute("UPDATE watch_entries SET next_check_at='2000-01-01'", [])
             .unwrap();
         schedule(&c, &brief.id, 0, false).unwrap();
-        assert!(take_watch(&c).unwrap().is_none());
+        assert!(queue::take_watch(&c).unwrap().is_none());
         schedule(&c, &brief.id, 0, true).unwrap();
-        assert!(take_watch(&c).unwrap().is_some());
-        assert!(take_watch(&c).unwrap().is_none());
+        assert!(queue::take_watch(&c).unwrap().is_some());
+        assert!(queue::take_watch(&c).unwrap().is_none());
         let mut notes = Notes {
             follow_up: Some("2020-01-01".into()),
             ..Default::default()

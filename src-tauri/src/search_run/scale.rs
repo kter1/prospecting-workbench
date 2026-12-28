@@ -7,7 +7,6 @@ use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::Semaphore;
 mod federal;
 mod irs;
 mod sources;
@@ -28,8 +27,29 @@ struct Task {
     cursor: Option<String>,
     summary: Coverage,
     version: String,
+    #[serde(default)]
+    last_attempt_at: Option<String>,
+    #[serde(default)]
+    retry_at: Option<String>,
+    #[serde(default)]
+    retries: i64,
 }
 impl Task {
+    fn wait_for_retry(&mut self, message: &str) {
+        use crate::workflow::queue::{retry_at, transient};
+        self.summary.status = "waiting".into();
+        self.retry_at = transient(message)
+            .then(|| retry_at(self.retries, message))
+            .flatten();
+        self.summary.detail = match self.retry_at.as_ref() {
+            Some(date) => format!("{message} · Next check {date}"),
+            None if self.retries >= 3 => {
+                format!("{message} · Retry limit reached. Resume manually.")
+            }
+            None => message.to_string(),
+        };
+    }
+
     fn new(source: &str, name: &str, target: &str, area: &str) -> Self {
         Self {
             source: source.into(),
@@ -110,6 +130,28 @@ pub(crate) fn decorate(c: &Connection, run: &mut SearchRun) -> AppResult<()> {
     }
     Ok(())
 }
+// Reclaim a due cursor only for the latest approved pass of an enabled
+// search. An automatic retry never starts a new discovery run or restarts
+// an unrelated blocked/exhausted source.
+pub(crate) fn claim_retry(c: &Connection) -> AppResult<Option<String>> {
+    let tx = c.unchecked_transaction()?;
+    let due:Option<String>=tx.query_row("SELECT r.id FROM search_runs r
+        JOIN search_schedules s ON s.brief_id=r.brief_id JOIN search_briefs b ON b.id=s.brief_id,
+        json_each(r.source_versions_json,'$.scale.tasks') task
+        WHERE r.status='complete' AND s.watch_enabled AND b.approved AND r.query=b.query
+        AND NOT EXISTS(SELECT 1 FROM search_runs WHERE status='running')
+        AND NOT EXISTS(SELECT 1 FROM search_runs other WHERE other.brief_id=r.brief_id AND other.started_at>r.started_at)
+        AND json_extract(task.value,'$.summary.status')='waiting'
+        AND json_extract(task.value,'$.retry_at')<=?1
+        ORDER BY json_extract(task.value,'$.retry_at') LIMIT 1",
+        [db::now()],|r|r.get(0)).optional()?;
+    if let Some(id) = &due {
+        tx.execute("UPDATE search_runs SET status='running',completed_at=NULL,progress_stage='Retrying sources' WHERE id=?1",[id])?;
+    }
+    tx.commit()?;
+    Ok(due)
+}
+
 fn initialize(
     c: &Connection,
     id: &str,
@@ -118,12 +160,21 @@ fn initialize(
 ) -> AppResult<Vec<Task>> {
     let tx = c.unchecked_transaction()?;
     let mut l = if let Some(mut ledger) = load(&tx, id)? {
+        let manual = tx.query_row(
+            "SELECT progress_stage='Resuming' FROM search_runs WHERE id=?1",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?;
         for task in &mut ledger.tasks {
-            if task.summary.status == "waiting" {
+            if task.summary.status == "waiting" && manual && task.retry_at.is_none() {
+                task.retries = 0;
                 task.summary.status = "pending".into();
             }
         }
-        ledger.retryable = false;
+        ledger.retryable = ledger
+            .tasks
+            .iter()
+            .any(|task| task.summary.status == "waiting");
         ledger
     } else {
         let seeded: bool = tx.query_row(
@@ -156,6 +207,10 @@ fn initialize(
         }
     }
     tx.execute("UPDATE search_run_accounts SET state='discovered' WHERE search_run_id=?1 AND state IN ('screening','researching')",[id])?;
+    tx.execute(
+        "INSERT OR IGNORE INTO search_schedules(brief_id) VALUES(?1)",
+        [&brief.id],
+    )?;
     save(&tx, id, &l)?;
     tx.commit()?;
     Ok(l.tasks)
@@ -186,40 +241,64 @@ async fn produce(
         .iter()
         .enumerate()
         .filter(|(_, t)| {
-            t.summary.status == "running"
+            (t.summary.status == "running" || t.retry_at.is_some())
                 && match t.source.as_str() {
                     "overture" | "wa_li" => t.source == lane,
                     _ => lane == "other",
                 }
         })
-        .map(|(i, t)| (i, t.clone(), 0u32))
+        .map(|(i, t)| (i, t.clone()))
         .collect::<std::collections::VecDeque<_>>();
-    while let Some((i, mut task, tries)) = queue.pop_front() {
+    while !queue.is_empty() {
         if db::search_run_is_cancelled(&*state.connection()?, id)? {
             break;
         }
+        // Keep the lane available to other sources while a provider cools
+        // down. Leave future work to the app-open tick once research drains.
+        let now = db::now();
+        let Some(index) = queue
+            .iter()
+            .position(|(_, task)| task.retry_at.as_ref().map_or(true, |date| date <= &now))
+        else {
+            let pending = state.connection()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM search_run_accounts
+                WHERE search_run_id=?1 AND state='discovered')",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if !pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        let (i, mut task) = queue.remove(index).expect("position is in this queue");
+        if task.retry_at.take().is_some() {
+            let enabled = state.connection()?.query_row(
+                "SELECT watch_enabled FROM search_schedules WHERE brief_id=?1",
+                [&b.id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if !enabled {
+                continue;
+            }
+            task.retries += 1;
+            task.summary.status = "running".into();
+        }
+        task.last_attempt_at = Some(now);
         let fetched = sources::fetch(state, id, b, &task).await;
         let page = match fetched {
             Ok(page) => page,
             Err(e) => {
                 record_rate_limit_backoff(state, &task.source, &e)?;
                 let message = e.to_string().chars().take(350).collect::<String>();
-                if tries < 2
-                    && !message.contains("RATE_LIMIT")
-                    && (message.contains("timeout")
-                        || message.contains("timed out")
-                        || message.contains("503")
-                        || message.contains("502"))
-                {
-                    queue.push_back((i, task, tries + 1));
-                    tokio::time::sleep(Duration::from_secs(1 << tries)).await;
-                    continue;
-                }
                 let c = state.connection()?;
                 let mut l = load(&c, id)?
                     .ok_or_else(|| AppError::Message("Missing search checkpoint".into()))?;
-                task.summary.status = "waiting".into();
-                task.summary.detail = message.clone();
+                task.wait_for_retry(&message);
+                if task.retry_at.is_some() {
+                    queue.push_back((i, task.clone()));
+                }
                 l.tasks[i] = task.clone();
                 l.retryable = true;
                 save(&c, id, &l)?;
@@ -262,6 +341,7 @@ async fn produce(
                 })
                 .collect::<Vec<_>>();
             rows.sort_by_key(|(r, _)| (r.website_url.is_none(), r.business_phone.is_none()));
+            task.retries = 0;
             task.summary.bytes += page.bytes;
             task.summary.area = page.area;
             task.summary.records += rows.len() as i64;
@@ -282,11 +362,12 @@ async fn produce(
                 }
             }
             l.tasks[i] = task.clone();
+            l.retryable = l.tasks.iter().any(|t| t.summary.status == "waiting");
             db::import_discovery_batch(&mut c, id, &rows, |tx| save(tx, id, &l))?;
             c.query_row("SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND state='discovered'",[id],|r|r.get::<_,i64>(0))?
         };
         if task.summary.status == "running" {
-            queue.push_back((i, task, 0));
+            queue.push_back((i, task));
         }
         let delay = if lane == "other" {
             700
@@ -317,6 +398,25 @@ fn claim_priority(c: &Connection, id: &str, condition: &'static str) -> AppResul
     Ok(picked)
 }
 
+fn claim_rotating(c: &Connection, id: &str, index: usize) -> AppResult<Option<String>> {
+    if db::search_run_is_cancelled(c, id)? {
+        return Ok(None);
+    }
+    // Every round includes oldest-first slots independent of evidence or
+    // source. Empty priority lanes immediately fall back to those queues.
+    let priority = match index % 12 {
+        2 | 8 => claim_priority(c, id, "a.website_url IS NULL AND a.domain IS NULL")?,
+        4 => claim_priority(c, id, "d.state='provisional'")?,
+        6 => claim_priority(c, id, "a.trashed_at IS NULL AND a.saved_at IS NOT NULL")?,
+        0 | 1 | 3 | 7 => claim_priority(c, id, "a.website_url IS NOT NULL AND d.state='pending'")?,
+        _ => None,
+    };
+    match priority {
+        Some(key) => Ok(Some(key)),
+        None => claim(c, id, index % 6 == 5),
+    }
+}
+
 fn claim(c: &Connection, id: &str, related: bool) -> AppResult<Option<String>> {
     let select = |audience: bool| -> rusqlite::Result<Option<String>> {
         c.prepare_cached("SELECT account_id FROM search_run_accounts WHERE search_run_id=?1 AND state='discovered' AND related=?2 ORDER BY created_at,account_id LIMIT 1")?.query_row(params![id,audience],|r|r.get(0)).optional()
@@ -338,7 +438,6 @@ async fn research(
     done: &AtomicBool,
     worker: usize,
 ) -> AppResult<()> {
-    static SLOTS: Semaphore = Semaphore::const_new(12);
     let mut index = worker;
     loop {
         let finished = done.load(Ordering::Acquire);
@@ -347,21 +446,7 @@ async fn research(
             if db::search_run_is_cancelled(&c, id)? {
                 return Ok(());
             }
-            // Reserve work for companies without websites and unresolved
-            // branches even when a large source orders website rows first.
-            let rotated = match index % 12 {
-                2 | 8 => claim_priority(&c, id, "a.website_url IS NULL")?,
-                4 => claim_priority(&c, id, "d.state='provisional'")?,
-                0 | 1 | 3 | 6 | 7 | 9 => {
-                    claim_priority(&c, id, "a.website_url IS NOT NULL AND d.state='pending'")?
-                }
-                _ => None,
-            };
-            if rotated.is_some() {
-                rotated
-            } else {
-                claim(&c, id, index % 6 == 5)?
-            }
+            claim_rotating(&c, id, index)?
         };
         let Some(key) = picked else {
             if finished {
@@ -370,10 +455,12 @@ async fn research(
             tokio::time::sleep(Duration::from_millis(180)).await;
             continue;
         };
-        let _permit = SLOTS.acquire().await.expect("static worker semaphore");
         index += 1;
         if let Err(e) = process_search_candidate(state, id, &key, b).await {
             let c = state.connection()?;
+            if db::search_run_is_cancelled(&c, id)? {
+                return Ok(());
+            }
             let reasons =
                 serde_json::to_string(&[e.to_string().chars().take(220).collect::<String>()])?;
             c.execute("UPDATE search_run_accounts SET state='failed',rejection_reasons_json=?3 WHERE search_run_id=?1 AND account_id=?2",params![id,key,reasons])?;

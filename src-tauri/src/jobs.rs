@@ -172,24 +172,7 @@ pub(crate) async fn execute_research(
         Some(brief) => (brief.positive_signals, brief.target_personas),
         None => (signals::default_focus(), Vec::new()),
     };
-    execute_research_with_depth(state, account_id, job_id, false, &focus, &personas).await
-}
-
-pub(crate) async fn execute_quick_research(
-    state: &AppState,
-    account_id: &str,
-    job_id: &str,
-    brief: &SearchBrief,
-) -> AppResult<()> {
-    execute_research_with_depth(
-        state,
-        account_id,
-        job_id,
-        true,
-        &brief.positive_signals,
-        &brief.target_personas,
-    )
-    .await
+    execute_research_with_depth(state, account_id, job_id, false, &focus, &personas, None).await
 }
 
 pub(crate) async fn execute_research_with_depth(
@@ -199,22 +182,26 @@ pub(crate) async fn execute_research_with_depth(
     quick: bool,
     focus: &[QualificationRule],
     personas: &[String],
+    run: Option<&str>,
 ) -> AppResult<()> {
-    let (account, manual) = {
+    let (account, kind, version) = {
         let connection = state.connection()?;
-        connection.execute(
-            "UPDATE jobs SET status='running',attempts=attempts+1 WHERE id=?1",
+        if connection.execute(
+            "UPDATE jobs SET status='running',attempts=attempts+1 WHERE id=?1 AND status IN ('pending','running')",
             params![job_id],
-        )?;
+        )? == 0 {
+            return Err(AppError::Message("Check no longer active.".into()));
+        }
         (
             db::get_account(&connection, account_id)?,
-            connection.query_row(
-                "SELECT kind IN ('crawl','public_refresh','daily_scan') FROM jobs WHERE id=?1",
-                [job_id],
-                |r| r.get::<_, bool>(0),
-            )?,
+            connection.query_row("SELECT kind FROM jobs WHERE id=?1", [job_id], |r| {
+                r.get::<_, String>(0)
+            })?,
+            run.map(|id| crate::workflow::check_version(&connection, id, account_id))
+                .transpose()?,
         )
     };
+    let manual = matches!(kind.as_str(), "crawl" | "public_refresh" | "daily_scan");
     // A deadline rather than a timeout around the whole crawl: a slow site
     // still yields the pages it served in time, instead of nothing at all.
     let (page_budget, allowance) = if quick {
@@ -242,11 +229,26 @@ pub(crate) async fn execute_research_with_depth(
     {
         let mut connection = state.connection()?;
         let transaction = connection.transaction()?;
+        if let Some(run) = run {
+            if Some(crate::workflow::check_version(
+                &transaction,
+                run,
+                account_id,
+            )?) != version
+            {
+                return Err(AppError::Message(
+                    "The prospect changed during research. Recheck the current evidence.".into(),
+                ));
+            }
+        }
         db::apply_crawl(&transaction, account_id, report)?;
-        transaction.execute(
-            "UPDATE jobs SET status='complete',completed_at=?2,last_error=NULL WHERE id=?1",
-            params![job_id, db::now()],
-        )?;
+        // A watch job also leases its account through re-assessment.
+        if kind != "watch" {
+            transaction.execute(
+                "UPDATE jobs SET status='complete',completed_at=?2,last_error=NULL WHERE id=?1",
+                params![job_id, db::now()],
+            )?;
+        }
         transaction.commit()?;
     }
     Ok(())

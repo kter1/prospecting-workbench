@@ -298,7 +298,7 @@ function App() {
       }
     }
     const start = window.setTimeout(tick, 750);
-    const timer = window.setInterval(tick, 60_000);
+    const timer = window.setInterval(tick, 15_000);
     return () => {
       stopped = true;
       window.clearTimeout(start);
