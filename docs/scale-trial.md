@@ -1,4 +1,7 @@
-# Discovery at scale
+# Discovery at scale, historical trial
+
+For the current branch, see the [verification trial](verification-trial.md).
+The older snapshots and sampling rules below describe the scale branch only.
 
 **Development build · 28 December 2026**. The latest unseeded US desktop run reached thousands of candidate businesses. Public evidence supported 75 of 100 discoveries and 32 of the first 50 machine matches. The release requires 95 and 50 respectively. Both quality checks failed. Keep outreach under manual review.
 

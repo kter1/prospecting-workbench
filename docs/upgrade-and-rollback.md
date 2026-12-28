@@ -1,4 +1,31 @@
-# Rolling back discovery at scale
+# Upgrade and rollback
+
+## Verified prospects
+
+Branch `codex/verified-prospects` starts at `e2de2e9`. The local tag
+`rollback/before-verification-e2de2e9` and verified Git bundle
+`artifacts/prospector-before-verification-e2de2e9.bundle` preserve the source.
+Keep the separate private data copies in `artifacts/verification/backup` and
+`artifacts/verification/restore` outside Git. This machine had one legacy
+database and its SQLite sidecars. There was no project catalog to restore.
+The isolated migration test checked the database before and after reopening.
+
+On first launch the new build stages and validates `workspace-v4` from
+`workspace-v3` when present, otherwise from the original storage. It keeps
+the previous workspace. Run only one build at a time.
+
+1. Export each changed project from Settings as a v6 JSONL backup. Quit the app. Save a private copy of the entire application data directory including `workspace-v4`, its catalog and all project files.
+2. Open the previous app against its own workspace. For a separate source checkout, run the commands below from the repository root. Do not point an older binary at the new database.
+3. Reconcile all subsequent blocks, suppression, prior contact and ownership decisions before acting on a restored result. Changes in the newer workspace stay there. Older builds cannot read v6.
+4. To return, close the old build and reopen this branch with its saved `workspace-v4`. Import a project backup into a separate blank project if needed. Compare histories, citations and blocked contacts before re-enabling schedules. The new importer also understands earlier backup formats.
+
+```sh
+git bundle verify artifacts/prospector-before-verification-e2de2e9.bundle
+git clone artifacts/prospector-before-verification-e2de2e9.bundle ../prospector-before-verification
+git -C ../prospector-before-verification switch --detach rollback/before-verification-e2de2e9
+```
+
+## Historical rollback for discovery at scale
 
 The scale branch `codex/discovery-at-scale` starts at `56823ac`. The local
 tag `rollback/before-scale-56823ac` and the verified Git bundle

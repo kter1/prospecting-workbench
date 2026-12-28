@@ -8,6 +8,13 @@ who you want to reach, review the search criteria and check the published
 evidence behind each match. This development branch supports both selling a
 service and looking for organizations that explicitly welcome inquiries.
 
+The shortlist shows up to ten matches for review. Open all discoveries to
+see pending businesses, related markets and locations still being checked.
+Each usable contact needs a published source. A business without a website
+needs two independent sources for the same business phone and location.
+Read the [verification trial and remaining accuracy gaps](docs/verification-trial.md)
+before relying on the results.
+
 For a TV pitch, start with [how producer policies are checked](docs/tv-discovery.md)
 and the [official source review](docs/tv-source-review.md). A verified query
 route only covers the type of inquiry the producer explicitly invites.
