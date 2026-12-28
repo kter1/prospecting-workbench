@@ -129,6 +129,41 @@ pub(crate) fn allowed_purpose(quote: &str, value: &str) -> bool {
 
 const MAX_BLOCKS: usize = 48;
 
+// Some sites publish a menu of "number (town)" links. All anchors can
+// share the same surrounding text. Match the label immediately following
+// each number, never the mere presence of the expected town in the menu.
+fn city_menu(account: &Account, quote: &str, value: &str) -> Option<bool> {
+    if !quote.contains('(') || !quote.contains(')') {
+        return None;
+    }
+    let (city, _) = account.location.as_deref()?.split_once(',')?;
+    let city = matcher::normalized(city);
+    if city.is_empty() || city.ends_with(" metro") {
+        return None;
+    }
+    static LABEL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*\(([\p{L}][\p{L} .’'-]{1,50})\)").unwrap());
+    let mut labels = HashSet::new();
+    let mut matched = false;
+    let mut different = false;
+    for m in PHONE.find_iter(quote) {
+        let Some(captures) = LABEL.captures(&quote[m.end()..]) else {
+            continue;
+        };
+        let label = matcher::normalized(&captures[1]);
+        if normalized_phone(m.as_str()).as_deref() == Some(value) {
+            if label == city {
+                matched = true;
+            } else {
+                different = true;
+            }
+        }
+        labels.insert(label);
+    }
+    (labels.len() > 1 && labels.contains(&city) && (matched || different))
+        .then_some(matched && !different)
+}
+
 // Bare city labels in branch selectors often omit "office". A short
 // unknown location label is ambiguous even when it is absent from our metro
 // list. A contact for another location must not escape through cached evidence.
@@ -136,6 +171,9 @@ pub(crate) fn scoped_line(account: &Account, quote: &str, value: &str) -> bool {
     let Some(number) = db::normalize_us_phone(value) else {
         return false;
     };
+    if city_menu(account, quote, &number) == Some(false) {
+        return false;
+    }
     let Some(first) = PHONE.find(quote) else {
         return false;
     };
@@ -229,6 +267,16 @@ pub(crate) fn another_office(account: &Account, quote: &str, value: &str) -> boo
     let Some(number) = PHONE.find(quote) else {
         return false;
     };
+    if let Some(local) = city_menu(account, quote, value) {
+        return !local;
+    }
+    // A postal box alone cannot assign a service phone to another office.
+    // The box still does not establish a positive contact at this location.
+    static MAILBOX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:p\.?\s*o\.?|post office)\s+box\s+\d").unwrap());
+    if MAILBOX.is_match(quote) {
+        return false;
+    }
     // A tel link often repeats the printed number. Different phones
     // leave the association ambiguous, even when one is the target.
     if PHONE
@@ -914,6 +962,24 @@ mod tests {
                 .iter()
                 .any(|b| b.contact(&account, &base).is_some())
         };
+        let menu="973-555-0107 (East Orange) 973-555-0108 (Newark) 973-555-0109 (Trenton) tel:+19735550107";
+        assert!(another_office(&account, menu, "+19735550107"));
+        assert!(!scoped_line(&account, menu, "+19735550107"));
+        assert!(!another_office(&account, menu, "+19735550108"));
+        assert!(scoped_line(&account, menu, "+19735550108"));
+        assert!(!another_office(
+            &account,
+            "PO Box 17 Trenton, NJ 08601 Phone: 973-555-0108",
+            "+19735550108"
+        ));
+        assert_eq!(
+            city_menu(
+                &account,
+                "973-555-0107 (Sales) 973-555-0108 (Support)",
+                "+19735550108"
+            ),
+            None
+        );
         // A ZIP ending in 1 must not become a phone's country code.
         let other = "+19735550107";
         assert!(another_office(
