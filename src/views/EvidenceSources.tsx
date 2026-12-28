@@ -18,6 +18,9 @@ export function needsCitation(feature: FitFeature) {
 export function isCurrent(source?: Evidence) {
   return (
     source?.freshness === "fresh" &&
+    source.qualityFlags.every(
+      (flag) => !flag.startsWith("expires=") || Date.parse(flag.slice(8)) > Date.now()
+    ) &&
     !source.qualityFlags.some((flag) => ["retired", "stale", "contradictory"].includes(flag))
   );
 }
@@ -25,7 +28,9 @@ export function isCurrent(source?: Evidence) {
 function SourceQuote({ source }: { source: Evidence }) {
   const [error, setError] = useState<string>();
   const url = safePublicWebsite(source.sourceUrl);
-  const flags = Array.from(new Set([source.freshness, ...source.qualityFlags]));
+  const flags = Array.from(
+    new Set([source.freshness, ...source.qualityFlags.filter((flag) => !flag.includes("="))])
+  );
   return (
     <figure className="discovery-quote">
       <blockquote>{source.excerpt}</blockquote>

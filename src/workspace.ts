@@ -24,6 +24,8 @@ export type Notes = {
   paused: boolean;
 };
 export type Detail = {
+  primaryContactId?: string;
+  usableContacts?: Record<string, string[]>;
   package?: ProspectPackage;
   notes: Notes;
   priorContact: boolean;

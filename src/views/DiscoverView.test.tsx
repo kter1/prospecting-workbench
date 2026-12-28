@@ -464,7 +464,8 @@ describe("Shortlist review", () => {
     const { user, update } = setup({
       activeRun: run({ ...updating, accounts: [{ ...withClaim("One"), state: "researching" }] })
     });
-    expect(screen.getByRole("region", { name: "Checking" })).toBeVisible();
+    expect(screen.getByRole("region", { name: "Shortlist" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Checking 1" })).toBeVisible();
     const one = scored("One", 76);
     const two = scored("Two", 94);
     update({ activeRun: run({ ...updating, accounts: [two, one] }) });

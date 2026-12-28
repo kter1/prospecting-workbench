@@ -134,7 +134,7 @@ function Coverage({ run }: { run: SearchRun }) {
         <p>No source has returned a company for this search yet.</p>
       )}
       <p>
-        Counts reflect distinct companies. Open a company to check its citations and business
+        Counts include individual locations. Open a company to check its citations and business
         contact. Qualified companies outside the top score range can appear on the watchlist.
       </p>
     </details>
@@ -270,7 +270,11 @@ export function DiscoveryResults({
   const prior = run.page?.[audience] ?? localCounts;
   const target = filtered.find((item) => item.account.id === picked);
   const automatic: View =
-    prior.shortlist || (paged && audience === "original" && run.strongCount)
+    (audience === "original" &&
+      !hasFilter &&
+      (running || paged || local.some((item) => item.verification))) ||
+    prior.shortlist ||
+    (paged && audience === "original" && run.strongCount)
       ? "Shortlist"
       : running && (prior.checking || (paged && !run.page))
         ? "Checking"
@@ -303,7 +307,13 @@ export function DiscoveryResults({
   const related = meta?.related.discovered ?? run.accounts.filter((item) => item.related).length;
   const relatedMarkets = brief?.relatedSegments?.map((segment) => segment.label).join(" · ");
   const relatedReasons = brief?.assumptions.filter((line) => line.startsWith("Related market · "));
-  const localRows = filtered.filter((item) => stageMatches(item, current));
+  const localGroups = new Map<string, SearchRun["accounts"][number]>();
+  for (const item of filtered) {
+    if (!stageMatches(item, current)) continue;
+    const key = item.verification?.operatorId ?? item.account.id;
+    if (!localGroups.has(key) || item.account.id === picked) localGroups.set(key, item);
+  }
+  const localRows = Array.from(localGroups.values());
   const visible = paged ? (page?.accounts ?? []) : localRows.slice(offset, offset + limit);
   const total = page?.page?.total ?? localRows.length;
   const start = page?.page?.offset ?? offset;
@@ -325,7 +335,7 @@ export function DiscoveryResults({
       if (!feature.ruleId.startsWith("tv_")) signalOptions.set(feature.ruleId, feature.label);
     }
   }
-  const policies = tv ? local.filter(hasPolicyLead).length : 0;
+  const policies = tv ? (counts.policies ?? local.filter(hasPolicyLead).length) : 0;
   const more = Math.max(0, counts.qualified - counts.shortlist);
   const canWiden =
     !running &&
@@ -489,6 +499,8 @@ export function DiscoveryResults({
       aria-label="Search results"
       ref={panel}
       data-run-id={run.id}
+      data-candidates={counts.discovered}
+      data-confirmed={counts.confirmed ?? 0}
       data-run-status={run.status}
       data-market={audience}
       data-loading={loading}
@@ -556,6 +568,20 @@ export function DiscoveryResults({
         <p role="alert">Search failed. {run.lastError}</p>
       )}
       <Stages counts={counts} current={current} choose={changeList} />
+      {counts.discovered > 0 && (
+        <section className="discovery-insight" aria-label="Business verification">
+          <span>
+            <b>{numberLabel(counts.confirmed ?? 0)} confirmed operators</b> ·{" "}
+            {numberLabel(counts.provisional ?? 0)} groups under review ·{" "}
+            {numberLabel(counts.checking)} awaiting checks
+          </span>
+          {current === "Shortlist" && (
+            <button type="button" onClick={() => changeList("Discovered")}>
+              View all {numberLabel(counts.discovered)} candidates
+            </button>
+          )}
+        </section>
+      )}
       {(more > 0 || (running && unchecked > 0)) && !hasFilter && (
         <div className="discovery-insight">
           <span>

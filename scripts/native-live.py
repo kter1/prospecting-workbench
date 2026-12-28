@@ -4,6 +4,13 @@ import argparse
 import json
 import os
 import pathlib
+import plistlib
+import queue
+import shutil
+import threading
+from contextlib import closing
+from datetime import datetime, timezone
+from audit_snapshot import describe, digest, freeze
 import sqlite3
 import subprocess
 import tempfile
@@ -16,9 +23,22 @@ args.add_argument("--query", default="")
 args.add_argument("--snapshot-only", action="store_true", help="End a comparison at search completion.")
 args.add_argument("--no-restart", action="store_true", help="Diagnostic only. Skip restart checks.")
 args.add_argument("--reopen", type=pathlib.Path, help="Resume an interrupted private native run. Keep earlier attempts intact.")
+args.add_argument("--active-seconds", type=int, help="Diagnostic stop after this many active seconds. Retains incomplete snapshots.")
 options = args.parse_args()
+if options.active_seconds is not None and options.active_seconds < 1:
+    args.error("Active duration must be positive.")
 if not options.snapshot_only and (options.query or options.geography != "United States"):
     args.error("Use --snapshot-only for comparison queries or a custom geography.")
+
+binary = pathlib.Path(options.binary).resolve()
+info = binary.parent.parent / "Info.plist"
+if not binary.is_file() or not info.is_file() or binary.parent.name != "MacOS":
+    args.error("Use scripts/native-live.sh with the native-test bundle.")
+with info.open("rb") as stream:
+    bundle = plistlib.load(stream)
+if bundle.get("CFBundleIdentifier") != "org.prospectingworkbench.nativetest" or (
+        bundle.get("CFBundleExecutable") != binary.name):
+    args.error("Refusing to launch a non-test app.")
 
 phases = ("import", "research", "resume")
 if options.snapshot_only:
@@ -42,46 +62,100 @@ else:
 print("NATIVE private directory", root)
 run_id = None
 prior_ids = set()
+prior_proof = set()
+prior_jobs = set()
+milestones = set()
+with (root / (prefix + "manifest.json")).open("x") as manifest:
+    json.dump({"created": datetime.now(timezone.utc).isoformat(), "seed": 56823,
+               "binarySha256": digest(binary), "phases": phases,
+               "settings": vars(options), "early": [2000, 50], "release": [2000, 60],
+               "driverSha256": digest(pathlib.Path(__file__))}, manifest, default=str, indent=2)
 active = 0.0
 started = None
 
 
-def capture(label):
-    # Keep a consistent SQLite copy including changes still in the WAL.
+def capture(label, event):
+    if label in milestones:
+        return
     found = list(root.glob("workspace/**/projects/default/prospecting.sqlite3"))
-    if len(found) != 1:
-        raise SystemExit("Expected exactly one private default database.")
+    if len(found) != 1 or not found[0].resolve().is_relative_to(root / "workspace"):
+        raise SystemExit("Expected one private default database.")
     output = root / (prefix + label + ".sqlite3")
-    source = sqlite3.connect(found[0].as_uri() + "?mode=ro", uri=True, timeout=30)
-    db = sqlite3.connect(output)
-    try:
-        source.backup(db)
-        if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-            raise SystemExit("Private backup failed the SQLite consistency check.")
-        if db.execute("SELECT id FROM search_runs").fetchall() != [(run_id,)]:
-            raise SystemExit("Expected one unseeded search across restarts.")
-        ids = [row[0] for row in db.execute(
-            "SELECT account_id FROM search_run_accounts WHERE search_run_id=?", (run_id,)
-        )]
-        if len(ids) != len(set(ids)) or not prior_ids.issubset(ids):
-            raise SystemExit("Lost or repeated account IDs after restart.")
-        prior_ids.update(ids)
-        print(f"NATIVE {label} verified {len(ids)} memberships in {output}")
-    finally:
-        db.close()
-        source.close()
+    early = root / (prefix + "early.sqlite3")
+    if (label == "checkpoint" and early.exists() and
+            json.loads(early.with_suffix(".json").read_text())["ui"].get("releaseReady")):
+        # Both thresholds crossed together. Preserve byte-identical copies.
+        at = json.loads(early.with_suffix(".json").read_text())["capturedAt"]
+        with early.open("rb") as source, output.open("xb") as target:
+            shutil.copyfileobj(source, target)
+    else:
+        with closing(sqlite3.connect(found[0].as_uri() + "?mode=ro", uri=True, timeout=30)) as source:
+            at = freeze(source, output)
+    meta, ids, proof, jobs = describe(output, event, at)
+    meta["lostEvidence"] = len(prior_proof - proof)
+    meta["removedJobs"] = len(prior_jobs - jobs)
+    meta["lostMemberships"] = len(prior_ids - ids)
+    with output.with_suffix(".json").open("x") as record:
+        json.dump(meta, record, indent=2)
+    if meta["run"] != run_id or not prior_ids.issubset(ids):
+        raise SystemExit("Search changed or lost account IDs on restart.")
+    prior_ids.update(ids)
+    prior_proof.clear()
+    prior_proof.update(proof)
+    prior_jobs.clear()
+    prior_jobs.update(jobs)
+    milestones.add(label)
+    print(f"NATIVE {label} verified {len(ids)} memberships in {output}, UI totals match={meta['sameTotals']}")
+    if label == "snapshot" and (not meta["sameTotals"] or meta.get("sameOrder") is False):
+        raise SystemExit(f"Completed results differed from the saved database. See {output}")
+    if label in ("early", "checkpoint") and (not meta["sameTotals"] or meta.get("sameOrder") is False):
+        print("NATIVE competing update, retaining unverified snapshot for diagnosis only.")
+
+
+def lines_for(process):
+    messages = queue.Queue()
+
+    def reader():
+        try:
+            for line in process.stdout:
+                messages.put(line)
+        finally:
+            messages.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
+    while True:
+        try:
+            line = messages.get(timeout=0.5)
+        except queue.Empty:
+            line = ""
+        if line is None:
+            return
+        yield line
 
 
 if options.reopen:
     events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
-    run_id = next(e["run"] for e in events if e.get("run"))
+    run_id = next((e["run"] for e in events if e.get("run")), None)
     started = next(e["at"] for e in events if e["event"] == "approve")
-    active = events[-1]["activeSeconds"]
-    baseline = root / "checkpoint.sqlite3"
+    for attempt in sorted(root.glob("reopen-*-events.jsonl")):
+        events.extend(json.loads(line) for line in attempt.read_text().splitlines())
+    active = max(e["activeSeconds"] or 0 for e in events)
+    original_manifest = root / "manifest.json"
+    if original_manifest.is_file() and json.loads(original_manifest.read_text())["binarySha256"] != digest(binary):
+        args.error("Reopen the interrupted trial with the same build. Keep different builds separate.")
+    for marker in ("early", "checkpoint", "hour"):
+        if list(root.glob("*" + marker + ".sqlite3")):
+            milestones.add(marker)
+    baseline = max(root.glob("*.sqlite3"), key=lambda path: path.stat().st_mtime, default=root / "missing")
     if baseline.is_file():
-        with sqlite3.connect(baseline.as_uri() + "?mode=ro", uri=True) as old:
+        with closing(sqlite3.connect(baseline.as_uri() + "?mode=ro&immutable=1", uri=True)) as old:
+            if not run_id:
+                run_id = old.execute("SELECT id FROM search_runs").fetchone()[0]
+            prior_jobs.update(row[0] for row in old.execute("SELECT id FROM jobs"))
+            prior_proof.update(row[0] for row in old.execute("SELECT id FROM evidence"))
             prior_ids.update(row[0] for row in old.execute(
                 "SELECT account_id FROM search_run_accounts WHERE search_run_id=?", (run_id,)))
+limit = active + options.active_seconds if options.active_seconds else None
 with (root / (prefix + "events.jsonl")).open("x", encoding="utf-8") as log:
     for phase in phases:
         status = None
@@ -95,10 +169,22 @@ with (root / (prefix + "events.jsonl")).open("x", encoding="utf-8") as log:
             "PROSPECTOR_LIVE_QUERY": options.query,
             "PROSPECTOR_TEST_ROOT": str(root),
         }
-        app = subprocess.Popen([options.binary], env=env, stdout=subprocess.PIPE,
+        app = subprocess.Popen([str(binary)], env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, errors="replace")
+        event = {}
+        timed_out = False
         try:
-            for line in app.stdout:
+            for line in lines_for(app):
+                elapsed = active + time.monotonic() - began
+                if started and run_id and elapsed >= 3600 and "hour" not in milestones:
+                    capture("hour", {**event, "activeSeconds": elapsed})
+                if limit and started and elapsed >= limit:
+                    timed_out = True
+                    break
+                if not started and elapsed > 180:
+                    raise SystemExit("No search approval within 180 seconds.")
+                if not line:
+                    continue
                 print(line, end="")
                 if not line.startswith("NATIVE "):
                     continue
@@ -115,16 +201,36 @@ with (root / (prefix + "events.jsonl")).open("x", encoding="utf-8") as log:
                     run_id = event["run"]
                 event["activeSeconds"] = active + time.monotonic() - began if started else None
                 event["elapsedSeconds"] = (event["at"] - started) / 1000 if started else None
+                if event["event"] in {"early", "checkpoint"}:
+                    # Pin the DB before sampling memory or flushing other logs.
+                    capture(event["event"], event)
+                if event["event"] in {"progress", "early", "checkpoint"}:
+                    memory = subprocess.run(["ps", "-o", "rss=", "-p", str(app.pid)],
+                                            text=True, capture_output=True).stdout.strip()
+                    event["rssKiB"] = int(memory) if memory.isdigit() else None
                 print(json.dumps(event), file=log, flush=True)
-                if event["event"] == "checkpoint":
-                    capture("checkpoint")
-            code = app.wait()
+            code = None if timed_out else app.wait(timeout=15)
+        except KeyboardInterrupt:
+            timed_out = True
         finally:
             if app.poll() is None:
                 app.terminate()
-                app.wait(timeout=15)
+                try:
+                    app.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    app.kill()
+                    app.wait(timeout=15)
         active += time.monotonic() - began
+        if timed_out:
+            event = {**event, "event": "incomplete", "activeSeconds": active}
+            print(json.dumps(event), file=log, flush=True)
+            if run_id:
+                capture("incomplete", event)
+            print(f"NATIVE diagnostic duration reached. Incomplete, preserved for --reopen {root}")
+            raise SystemExit(0 if options.no_restart or options.snapshot_only else 2)
         if code or status != ("pass" if phase == phases[-1] else "restart"):
+            if run_id:
+                capture("incomplete", event)
             raise SystemExit(f"Live desktop phase {phase} incomplete. See {root}")
-        capture(phase)
+        capture(phase, event)
 print(f"NATIVE desktop observation complete. Private review pending in {root}")

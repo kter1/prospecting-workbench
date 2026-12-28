@@ -69,6 +69,13 @@ function nextStep(item: SearchRunAccount, tv: boolean, active: boolean) {
   const missing = item.assessment?.hardGates.find((gate) => gate.status !== "pass");
   if (tv)
     return "Check the producer’s current invitation, accepted formats and query instructions.";
+  if (item.verification?.state === "provisional") return "Check which operator runs each location.";
+  if (
+    !item.account.websiteUrl &&
+    !item.account.domain &&
+    missing?.label === "Published business contact"
+  )
+    return "Check the same business phone and location against two independent sources.";
   if (missing?.label === "Published business contact")
     return "Check the company’s contact page for a published office number or email.";
   if (missing?.label === "Two independent signals")
@@ -276,6 +283,35 @@ export function DiscoveryEvidence({
           </strong>
         )}
       </div>
+      {item.verification && (
+        <section className="discovery-verification" aria-label="Business identity">
+          <h4>
+            {item.verification.state === "confirmed"
+              ? "Operator confirmed"
+              : item.verification.state === "provisional"
+                ? "Ownership under review"
+                : item.verification.state === "excluded"
+                  ? "Outside this search"
+                  : "Checking identity"}
+          </h4>
+          <p>{item.verification.reason}</p>
+          {item.verification.locations.length > 1 && (
+            <details>
+              <summary>{item.verification.locations.length} locations · View offices</summary>
+              {item.verification.locations.map((place) => (
+                <button
+                  key={place.id}
+                  type="button"
+                  className="button ghost"
+                  onClick={() => onOpenAccount(place.id, runId)}
+                >
+                  {place.name} · {place.location ?? "Location unknown"}
+                </button>
+              ))}
+            </details>
+          )}
+        </section>
+      )}
       <section aria-label="Cited claims" className="discovery-claims">
         <h4>Why this one</h4>
         {error ? (
@@ -308,12 +344,12 @@ export function DiscoveryEvidence({
           {routes.map((route) => {
             const ids = isTv ? route.cited.filter((id) => !cited.has(id)) : route.cited;
             return ids.length ? (
-              <details key={route.channel}>
+              <details key={route.label}>
                 <summary>{isTv ? route.label : `${route.channel} · ${route.label}`}</summary>
                 <Quotes ids={ids} evidence={evidence} />
               </details>
             ) : (
-              <p key={route.channel}>{route.label}</p>
+              <p key={route.label}>{route.label}</p>
             );
           })}
         </section>

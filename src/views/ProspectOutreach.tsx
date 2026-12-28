@@ -16,7 +16,12 @@ interface Route {
 
 // Public business data is actionable only when the source agrees with this
 // company. Route eligibility is checked again on desktop at the moment of copy.
-function routesFor(selected: ProspectPackage, evidence: Map<string, Evidence>, tv: boolean) {
+function routesFor(
+  selected: ProspectPackage,
+  evidence: Map<string, Evidence>,
+  tv: boolean,
+  detail?: Detail
+) {
   const byChannel = new Map<Channel, Route>();
   const domain = selected.account.domain?.toLowerCase();
   const official = (row: Evidence) => {
@@ -60,6 +65,36 @@ function routesFor(selected: ProspectPackage, evidence: Map<string, Evidence>, t
       }
     ] satisfies Route[];
   }
+  if (detail?.usableContacts) {
+    const usable = detail.usableContacts;
+    const primary = selected.contacts.find((c) => c.id === detail.primaryContactId)?.value;
+    return selected.contacts
+      .flatMap((contact): Route[] => {
+        const ids = usable[contact.id];
+        if (
+          contact.accountId !== selected.account.id ||
+          !ids?.length ||
+          (!domain && (new Set(ids).size < 2 || contact.kind !== "company_main")) ||
+          !ids.every((id) => {
+            const source = evidence.get(id);
+            return (
+              source &&
+              isCurrent(source) &&
+              Date.parse(source.retrievedAt) >= Date.now() - 30 * 86400000
+            );
+          })
+        )
+          return [];
+        return [
+          {
+            channel: contact.kind.endsWith("email") ? "Email" : "Call",
+            label: contact.value,
+            cited: ids
+          }
+        ];
+      })
+      .sort((a, b) => Number(b.label === primary) - Number(a.label === primary));
+  }
   for (const contact of selected.contacts) {
     const source = evidence.get(contact.evidenceId);
     if (
@@ -83,17 +118,14 @@ function routesFor(selected: ProspectPackage, evidence: Map<string, Evidence>, t
 export function outreachState(selected: ProspectPackage, detail?: Detail) {
   const context = selected.discoveryContext;
   const tv = Boolean(
-    detail?.tv ||
-      context?.matchedFeatures.some(
-        (feature) => feature.ruleId.startsWith("tv_") || feature.ruleId === "segment:tv_production"
-      )
+    detail?.tv || context?.matchedFeatures.some((feature) => feature.ruleId.startsWith("tv_"))
   );
   const evidence = new Map(
     selected.evidence
       .filter((row) => row.accountId === selected.account.id)
       .map((row) => [row.id, row])
   );
-  const routes = routesFor(selected, evidence, tv);
+  const routes = routesFor(selected, evidence, tv, detail);
   const blocked = !detail
     ? "Checking outreach eligibility…"
     : selected.account.trashedAt || selected.suppressed || detail.blockedElsewhere
@@ -200,8 +232,9 @@ export function ProspectOutreach({
   reload: () => void;
 }) {
   const { tv, staleDraft, routes, evidence, usableDraft, usableCall } = state;
-  const [channel, setChannel] = useState<Channel>(routes[0].channel);
-  const route = routes.find((item) => item.channel === channel) ?? routes[0];
+  const [selectedRoute, setSelectedRoute] = useState(routes[0].label);
+  const route = routes.find((item) => item.label === selectedRoute) ?? routes[0];
+  const channel = route.channel;
   const [edits, setEdits] = useState<Partial<Record<Channel, { subject: string; body: string }>>>(
     {}
   );
@@ -287,14 +320,16 @@ export function ProspectOutreach({
             {routes.map((item) => (
               <button
                 type="button"
-                aria-pressed={item.channel === channel}
-                key={item.channel}
+                aria-pressed={item.label === route.label}
+                key={item.label}
                 onClick={() => {
-                  setChannel(item.channel);
+                  setSelectedRoute(item.label);
                   resetReview();
                 }}
               >
                 {item.channel}
+                {routes.filter((other) => other.channel === item.channel).length > 1 &&
+                  ` · ${item.label}`}
               </button>
             ))}
           </div>

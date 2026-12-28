@@ -126,6 +126,15 @@ export interface FitFeature {
 }
 
 export interface SearchRunAccount {
+  verification?: {
+    state: "pending" | "confirmed" | "provisional" | "excluded";
+    operatorId: string;
+    primaryContactId?: string;
+    reason: string;
+    locations: { id: string; name: string; location?: string }[];
+    updatedAt: string;
+    revision: number;
+  };
   account: Account;
   related?: boolean;
   state:
@@ -190,6 +199,10 @@ export type SearchStage =
   | "watchlist"
   | "excluded";
 export interface AudienceCounts {
+  confirmed?: number;
+  locations?: number;
+  policies?: number;
+  provisional?: number;
   discovered: number;
   checked: number;
   qualified: number;
@@ -330,7 +343,7 @@ export interface Evidence {
   contentHash: string;
   confidence: Confidence;
   freshness: "fresh" | "aging" | "stale" | "unknown";
-  qualityFlags: Array<"stale" | "contradictory" | "incomplete">;
+  qualityFlags: string[];
 }
 
 export interface Signal {

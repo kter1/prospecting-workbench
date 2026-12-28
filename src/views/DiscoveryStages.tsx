@@ -3,7 +3,7 @@ import { type List, listFor, outsideShortlist } from "../lib/discovery";
 import type { AudienceCounts, SearchRunAccount, SearchStage, SourceCoverage } from "../types";
 
 export const stages = [
-  ["Discovered", "discovered", "Distinct businesses"],
+  ["Discovered", "discovered", "All candidates"],
   ["Checked", "checked", "Initial review done"],
   ["Qualified", "qualified", "Passed all checks"],
   ["Shortlist", "shortlist", "Top matches"]
@@ -28,6 +28,17 @@ export function stageMatches(item: SearchRunAccount, name: View) {
 export function stageCounts(items: SearchRunAccount[]): AudienceCounts {
   return {
     discovered: items.length,
+    confirmed: new Set(
+      items
+        .filter((i) => i.verification?.state === "confirmed")
+        .map((i) => i.verification?.operatorId)
+    ).size,
+    provisional: new Set(
+      items
+        .filter((i) => i.verification?.state === "provisional")
+        .map((i) => i.verification?.operatorId)
+    ).size,
+    locations: items.length,
     checked: items.filter((item) => stageMatches(item, "Checked")).length,
     qualified: items.filter((item) => stageMatches(item, "Qualified")).length,
     shortlist: items.filter((item) => listFor(item) === "Shortlist").length,

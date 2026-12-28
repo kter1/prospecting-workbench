@@ -4,7 +4,9 @@ import type { PageRequest, SearchRun } from "../types";
 
 export function usesPages(run: SearchRun) {
   return Boolean(
-    run.page || run.candidateCount > 60 || (isDesktopRuntime && run.status === "running")
+    run.page ||
+      run.candidateCount > 60 ||
+      (isDesktopRuntime && (run.status === "running" || run.candidateCount > run.accounts.length))
   );
 }
 

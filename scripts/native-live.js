@@ -59,7 +59,21 @@
       "Missing stage totals"
     );
     check(root.dataset.market === "original", "Related markets leaked into original totals");
+    const candidates = Number(root.dataset.candidates ?? values.discovered);
+    const confirmed = Number(
+      root.dataset.confirmed ?? one('[data-stage="confirmed"]')?.dataset.count ?? -1
+    );
+    check(
+      Number.isInteger(candidates) && Number.isInteger(confirmed) && confirmed <= candidates,
+      "Invalid candidate or confirmed operator count"
+    );
+    const shortlist = one('.discovery-list[aria-label="Shortlist"][aria-busy="false"]');
     return {
+      shortlistIds: shortlist
+        ? Array.from(shortlist.querySelectorAll(".discovery-row"), (row) => row.dataset.id)
+        : null,
+      candidates,
+      confirmed: confirmed < 0 ? null : confirmed,
       run: root.dataset.runId,
       status: root.dataset.runStatus,
       importing: root.dataset.importing === "true",
@@ -67,6 +81,32 @@
     };
   };
   const ready = () => one('.discovery-window[data-loading="false"]');
+  // The terminal progress event and final SQLite page arrive separately.
+  // A transient empty local list must not be frozen as a completed search.
+  const settled = async (run, minimum) => {
+    let previous;
+    let since;
+    return wait("waiting for the final results page", () => {
+      if (!ready()) {
+        previous = undefined;
+        return false;
+      }
+      const page = stats();
+      check(page.run === run, "Search changed while loading the last page");
+      if (page.status !== "complete" || page.candidates < minimum) {
+        previous = undefined;
+        return false;
+      }
+      const fingerprint = JSON.stringify(page);
+      if (fingerprint !== previous) {
+        previous = fingerprint;
+        since = Date.now();
+        return false;
+      }
+      // Wait through a full 1.5 second results refresh interval.
+      return Date.now() - since >= 2000 && page;
+    });
+  };
   try {
     check(!(await report("connected")), "The live test must run without a model");
     await wait("isolated default project", () => one("select#active-project")?.value === "default");
@@ -110,6 +150,8 @@
     await report("opened", first);
     let last = 0;
     const once = new Set();
+    let early = false;
+    let candidates = first.candidates;
     while (true) {
       step = "watching live results";
       health();
@@ -117,20 +159,36 @@
         await sleep(200);
         continue;
       }
-      const s = stats();
+      const observed = stats();
+      candidates = Math.max(candidates, observed.candidates);
+      const s = observed.status === "complete" ? await settled(first.run, candidates) : observed;
       check(s.run === first.run && s.shortlist <= 10, "Search identity or shortlist limit changed");
+      if (phase !== "snapshot" && !early && s.candidates >= 2000 && s.qualified >= 50) {
+        await report("early", {
+          ...s,
+          releaseReady: (s.confirmed >= 2000 && s.qualified >= 60) || s.status === "complete"
+        });
+        early = true;
+      }
+      const checkpoint =
+        (phase === "resume" || phase === "diagnostic") &&
+        ((s.confirmed >= 2000 && s.qualified >= 60) || s.status === "complete");
+      if (checkpoint) await report("checkpoint", s);
       if (Date.now() - last > 15000) {
         await report("progress", s);
         last = Date.now();
       }
       for (const [name, value] of [
         ["qualified", 3],
-        ["discovered", 2000],
-        ["qualified", 50]
+        ["candidates", 2000],
+        ["confirmed", 2000],
+        ["qualified", 50],
+        ["qualified", 60]
       ]) {
-        if (s[name] < value || once.has(value)) continue;
-        once.add(value);
-        await report(`${name}-${value}`, s);
+        const key = `${name}-${value}`;
+        if (s[name] < value || once.has(key)) continue;
+        once.add(key);
+        await report(key, s);
       }
       if (phase === "snapshot" && s.status === "complete")
         return await report("snapshot", s, "pass");
@@ -143,12 +201,26 @@
         s.checked < s.discovered
       )
         return await report("quit-research", s, "restart");
-      if (
-        (phase === "resume" || phase === "diagnostic") &&
-        s.discovered >= 2000 &&
-        s.qualified >= 50
-      ) {
-        await report("checkpoint", s);
+      if (checkpoint) {
+        if (s.qualified < 11) return await report("shortfall", s, "fail");
+        if (s.status === "running") {
+          await wait(
+            "confirming continued work after checkpoint",
+            () => {
+              if (!ready()) return false;
+              const next = stats();
+              return (
+                next.run === s.run &&
+                (next.status === "complete" ||
+                  next.checked > s.checked ||
+                  next.candidates > s.candidates ||
+                  next.qualified > s.qualified)
+              );
+            },
+            180000
+          );
+          await report("continued", stats());
+        }
         break;
       }
       check(s.status === "running", "Search stopped before the required checkpoint");

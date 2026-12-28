@@ -440,3 +440,22 @@ describe("ProspectsView", () => {
     }
   );
 });
+
+it("holds a site-less phone as soon as a second citation expires or disappears", () => {
+  const p = prospect();
+  p.account.domain = undefined;
+  p.contacts[0].kind = "company_main";
+  p.contacts[0].value = "+13035550115";
+  for (const ev of p.evidence) ev.sourceKind = "verified_phone_record";
+  const detail = review({
+    package: p,
+    primaryContactId: "contact",
+    usableContacts: { contact: ["claim", "route"] }
+  });
+  expect(outreachState(p, detail).routes[0]?.cited).toEqual(["claim", "route"]);
+  p.evidence[0].qualityFlags = ["expires=2000-01-01T00:00:00Z"];
+  expect(outreachState(p, detail).routes).toHaveLength(0);
+  p.evidence[0].qualityFlags = [];
+  detail.usableContacts = { contact: ["route", "route"] };
+  expect(outreachState(p, detail).routes).toHaveLength(0);
+});
