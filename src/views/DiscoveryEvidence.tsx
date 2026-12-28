@@ -8,6 +8,7 @@ import type { Evidence, FitFeature, ProspectPackage, SearchRunAccount } from "..
 import { type Detail, workspace } from "../workspace";
 import { isCurrent, needsCitation, Quotes } from "./EvidenceSources";
 import { outreachState } from "./ProspectOutreach";
+import { type OnReview, ReviewControls } from "./ReviewControls";
 
 export { Quotes } from "./EvidenceSources";
 
@@ -117,7 +118,8 @@ export function DiscoveryEvidence({
   onOpenAccount,
   pinned = false,
   busy = false,
-  onRefresh
+  onRefresh,
+  onReview
 }: {
   item: SearchRunAccount;
   runId: string;
@@ -127,11 +129,15 @@ export function DiscoveryEvidence({
   pinned?: boolean;
   busy?: boolean;
   onRefresh?: (item: SearchRunAccount) => void;
+  onReview?: OnReview;
 }) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   const [linkError, setLinkError] = useState<string>();
+  const [exported, setExported] = useState<string>();
+  const [exporting, setExporting] = useState(false);
+  const [changed, setChanged] = useState(false);
   const { account } = item;
   const url = safePublicWebsite(account.websiteUrl);
   const pending = checking(item);
@@ -139,7 +145,7 @@ export function DiscoveryEvidence({
   // the reader and bookmark action in sync with its own current evidence.
   const syncPin = useEffectEvent((data: ProspectPackage) => {
     const context = data.discoveryContext;
-    if (!pinned || !context) return;
+    if (!pinned || !context || item.verification?.correction) return;
     onRefresh?.({
       ...item,
       ...context,
@@ -147,18 +153,29 @@ export function DiscoveryEvidence({
       score: context.assessment?.total ?? item.score
     });
   });
-  const follow = pinned && running;
+  const follow = isDesktopRuntime || (pinned && running);
   const updating = pinned && busy;
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload on explicit retry and on entering or leaving the visible page.
   useEffect(() => {
     let active = true;
     let timer: number;
+    let prior: string | undefined;
     setSnapshot(undefined);
     setError(undefined);
     async function read() {
       try {
         const result = await readEvidence(account.id, runId);
         if (!active) return;
+        const revision = JSON.stringify([
+          result.detail?.token,
+          result.detail?.routeBlocker,
+          result.detail?.usableContacts
+        ]);
+        if (prior !== undefined && revision !== prior) {
+          setChanged(true);
+          setExported(undefined);
+        }
+        prior = revision;
         syncPin(result.data);
         setSnapshot(result);
         setError(undefined);
@@ -167,14 +184,14 @@ export function DiscoveryEvidence({
         setSnapshot(undefined);
         setError(String(reason));
       }
-      if (follow && active) timer = window.setTimeout(read, 5000);
+      if (follow && active) timer = window.setTimeout(read, running ? 5000 : 15000);
     }
     if (!updating) void read();
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [account.id, runId, attempt, follow, pinned, updating]);
+  }, [account.id, runId, attempt, follow, pinned, updating, running]);
 
   const { data, detail } = snapshot ?? {};
   const eligibility = data && outreachState(data, detail);
@@ -210,7 +227,20 @@ export function DiscoveryEvidence({
     eligibility.tv === isTv
       ? eligibility.routes
       : [];
-  const ready = routes.length > 0;
+  const ready = routes.length > 0 && !item.verification?.correction;
+  async function exportContact() {
+    if (!ready || !detail || exporting) return;
+    setExporting(true);
+    try {
+      setExported(await workspace.exportUsable(runId, account.id, detail.token));
+    } catch (reason) {
+      setLinkError(String(reason));
+      setSnapshot(undefined);
+      setAttempt((v) => v + 1);
+    } finally {
+      setExporting(false);
+    }
+  }
   const claims = groupClaims(item.matchedFeatures, evidence, !ready);
   const cited = new Set(claims.flatMap((claim) => claim.groupedIds));
   const guidance = item.matchedFeatures.find((feature) => feature.ruleId === "tv_body_guidance");
@@ -283,6 +313,9 @@ export function DiscoveryEvidence({
           </strong>
         )}
       </div>
+      {changed && (
+        <p role="status">The evidence or contact restrictions changed. Check the latest sources.</p>
+      )}
       {item.verification && (
         <section className="discovery-verification" aria-label="Business identity">
           <h4>
@@ -295,6 +328,13 @@ export function DiscoveryEvidence({
                   : "Checking identity"}
           </h4>
           <p>{item.verification.reason}</p>
+          {!isTv && (
+            <small>
+              {account.employeeBand
+                ? `Reported size · ${account.employeeBand}`
+                : "Employee count unknown"}
+            </small>
+          )}
           {Number.isFinite(Date.parse(item.verification.updatedAt)) && (
             <small>Last change · {formatDate(item.verification.updatedAt)}</small>
           )}
@@ -392,6 +432,15 @@ export function DiscoveryEvidence({
               <Quotes ids={instructions ?? []} evidence={evidence} />
             </details>
           )}
+          {!ready && detail?.checkGap && <p>{detail.checkGap}</p>}
+          {detail?.lastAttemptAt && (
+            <small>Last attempt · {formatDate(detail.lastAttemptAt)}</small>
+          )}
+          {detail?.retryExhausted ? (
+            <small>Retries paused. Recheck manually or wait for new source data.</small>
+          ) : (
+            detail?.nextSource && <small>Next source · {detail.nextSource}</small>
+          )}
           {detail?.nextCheckAt &&
             Number.isFinite(Date.parse(detail.nextCheckAt)) &&
             !detail.notes.paused &&
@@ -406,6 +455,16 @@ export function DiscoveryEvidence({
         >
           Open prospect
         </button>
+        {isDesktopRuntime && ready && detail && (
+          <button
+            type="button"
+            className="button secondary"
+            disabled={exporting}
+            onClick={() => void exportContact()}
+          >
+            Export verified contact
+          </button>
+        )}
         {url && (
           <button
             type="button"
@@ -416,7 +475,11 @@ export function DiscoveryEvidence({
           </button>
         )}
       </div>
+      {exported && <p role="status">Saved locally · {exported}</p>}
       {linkError && <p role="alert">{linkError}</p>}
+      {isDesktopRuntime && onReview && (
+        <ReviewControls runId={runId} items={[item]} onReview={onReview} />
+      )}
       <details className="discovery-more">
         <summary>Discovery source · {item.discoverySource}</summary>
         <p>{item.discoveryReason}</p>

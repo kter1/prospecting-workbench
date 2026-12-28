@@ -364,6 +364,7 @@ export function DiscoverView({
           <DiscoveryResults
             key={run.id}
             run={run}
+            onReload={onOpenRun}
             status={runStatus}
             busy={busy}
             tv={Boolean(forTV)}

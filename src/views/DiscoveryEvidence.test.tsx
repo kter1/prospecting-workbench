@@ -238,3 +238,53 @@ describe("Discovery evidence", () => {
     expect(screen.queryByText(/office@company.example|24\/7 repairs are available/)).toBeNull();
   });
 });
+
+describe("Seller corrections", () => {
+  afterEach(() => vi.restoreAllMocks());
+  it("previews the named office and binds confirmation to the reviewed version", async () => {
+    const { item, detail } = fixture();
+    vi.spyOn(workspace, "detail").mockResolvedValue(detail);
+    vi.spyOn(workspace, "previewReview").mockResolvedValue({
+      token: "revision2",
+      effect: "Check the local number",
+      locations: [{ id: "company", name: "Office 1", location: "Albany" }]
+    });
+    vi.spyOn(workspace, "applyReview").mockResolvedValue({ changed: [item] });
+    const update = vi.fn();
+    render(
+      <DiscoveryEvidence
+        item={item}
+        tv={false}
+        running={false}
+        runId="run"
+        onOpenAccount={vi.fn()}
+        onReview={update}
+      />
+    );
+    fireEvent.click(await screen.findByText("Wrong office"));
+    expect(await screen.findByText("Office 1 · Albany")).toBeVisible();
+    expect(workspace.applyReview).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Apply correction"));
+    await screen.findByText("Wrong office");
+    expect(workspace.applyReview).toHaveBeenCalledWith(
+      "run",
+      ["company"],
+      "wrong_office",
+      "revision2"
+    );
+    expect(update).toHaveBeenCalledWith([item]);
+  });
+  it("does not export a superseded decision", async () => {
+    const { detail, show } = fixture();
+    const save = vi
+      .spyOn(workspace, "exportUsable")
+      .mockRejectedValue(new Error("Evidence withdrawn"));
+    show();
+    const exportButton = await screen.findByText("Export verified contact");
+    vi.mocked(workspace.detail).mockResolvedValue({ ...detail, routeBlocker: "Withdrawn" });
+    fireEvent.click(exportButton);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Evidence withdrawn");
+    expect(save).toHaveBeenCalledWith("run", "company", "v1");
+    expect(screen.queryByText("Export verified contact")).toBeNull();
+  });
+});

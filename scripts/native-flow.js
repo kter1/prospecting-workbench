@@ -130,6 +130,25 @@
       check(contact, "Published email is missing");
       if (!contact.parentElement.open) contact.click();
       check(contact.parentElement.querySelector("blockquote"), "Contact citation is missing");
+      await click("Export verified contact", ".discovery-evidence");
+      await wait("saving the verified channel locally", () =>
+        text(one(".discovery-evidence [role=status]")).includes("Saved locally")
+      );
+      await click("Wrong office", ".discovery-evidence");
+      await wait("previewing the affected office", () =>
+        text(one(".review-preview")).includes(company)
+      );
+      check(one(".discovery-route"), "Preview changed eligibility");
+      await click("Apply correction", ".review-preview");
+      await wait(
+        "withholding the corrected channel",
+        () => button("Undo correction", ".discovery-evidence") && !one(".discovery-route")
+      );
+      check(!button("Export verified contact"), "A held route was exportable");
+      await click("Undo correction", ".discovery-evidence");
+      await click("Confirm undo", ".review-preview");
+      await wait("rechecking original citations after undo", () => one(".discovery-route"));
+      await report("Verified contact exported locally, held, and restored after undo");
     }
     await input('[aria-label="Filter companies"]', "unmatched-company");
     await wait(

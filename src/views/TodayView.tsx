@@ -199,6 +199,12 @@ export function TodayView({
                     : "idle"
                   : "paused"}
               </p>
+              {item.watchEnabled && item.dueChecks != null && (
+                <small>
+                  {item.dueChecks} due · {item.retrying ?? 0} waiting to retry ·{" "}
+                  {item.exhausted ?? 0} need a new source or manual check
+                </small>
+              )}
             </div>
           </article>
         ))}

@@ -129,6 +129,7 @@ export interface SearchRunAccount {
   verification?: {
     state: "pending" | "confirmed" | "provisional" | "excluded";
     operatorId: string;
+    correction?: { id: string; action: string };
     primaryContactId?: string;
     reason: string;
     locations: { id: string; name: string; location?: string }[];

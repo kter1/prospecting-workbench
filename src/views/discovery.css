@@ -1076,3 +1076,24 @@
     flex-basis: 100%;
   }
 }
+
+.review-controls {
+  padding: 10px 14px;
+  border-top: 1px solid #d5dfda;
+}
+.review-preview {
+  background: var(--pale);
+  border-left: 3px solid var(--leaf);
+  padding: 12px 14px;
+  border-radius: 6px;
+}
+.review-preview ul {
+  max-height: 12rem;
+  overflow: auto;
+  padding-left: 1.25rem;
+}
+.discovery-verification small,
+.discovery-recommendation small {
+  display: block;
+  color: var(--quiet);
+}

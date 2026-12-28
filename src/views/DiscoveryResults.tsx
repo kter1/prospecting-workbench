@@ -12,6 +12,7 @@ import {
 } from "../lib/discovery";
 import { searchProgress } from "../lib/search";
 import type { Audience, LibraryAction, SearchBrief, SearchRun, SearchRunAccount } from "../types";
+import { nativeWorkspace } from "../workspace";
 import { checking, DiscoveryEvidence, signals } from "./DiscoveryEvidence";
 import {
   CoverageReport,
@@ -22,6 +23,7 @@ import {
   stageMatches,
   type View
 } from "./DiscoveryStages";
+import { ReviewControls } from "./ReviewControls";
 import { useDiscoveryPage, usesPages } from "./useDiscoveryPage";
 import "./discovery.css";
 
@@ -203,6 +205,7 @@ function Schedule({ schedule, onSchedule }: DiscoveryControls) {
 }
 
 interface ResultsProps extends DiscoveryControls {
+  onReload?: (runId: string) => Promise<void>;
   run: SearchRun;
   tv: boolean;
   busy?: string;
@@ -235,7 +238,8 @@ export function DiscoveryResults({
   schedule,
   onSchedule,
   onPause,
-  onResume
+  onResume,
+  onReload
 }: ResultsProps) {
   const panel = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -255,6 +259,7 @@ export function DiscoveryResults({
   const [focus, setFocus] = useState<Focus>(back?.focus ?? "all");
   const [order, setOrder] = useState<Order>(back?.order ?? "rank");
   const [checked, setChecked] = useState<SearchRunAccount[]>([]);
+  const [notice, setNotice] = useState<string>();
   const [compare, setCompare] = useState(false);
   const [resumeError, setResumeError] = useState<string>();
   const running = run.status === "running";
@@ -320,7 +325,7 @@ export function DiscoveryResults({
   const pageSize = page?.page?.limit ?? limit;
   const active =
     visible.find((item) => item.account.id === picked) ??
-    (paged && pin?.account.id === picked ? pin : undefined) ??
+    (pin?.account.id === picked ? pin : undefined) ??
     visible[0];
   const activeIndex = active ? visible.indexOf(active) : -1;
   const pinned = Boolean(active && activeIndex < 0);
@@ -447,10 +452,35 @@ export function DiscoveryResults({
     );
     select([]);
   };
+  async function reviewed(changed: SearchRunAccount[]) {
+    const selected = changed.find((i) => i.account.id === picked) ?? changed[0];
+    if (selected) {
+      setPicked(selected.account.id);
+      setPin(selected);
+      setList(selected.verification?.correction ? "Excluded" : "Discovered");
+      setOffset(0);
+      setFilter("");
+      setFocus("all");
+    }
+    select([]);
+    retry();
+    setNotice(
+      selected?.verification?.correction
+        ? "Correction saved. Outreach is on hold for the selected locations."
+        : "Correction undone. Current evidence and restrictions apply."
+    );
+    try {
+      await onReload?.(run.id);
+    } catch (e) {
+      setResumeError(String(e));
+    }
+  }
   const inspect = (item: SearchRunAccount) => (
     <DiscoveryEvidence
       key={[
         item.account.id,
+        item.verification?.revision,
+        item.verification?.correction?.id,
         item.state,
         item.account.researchedAt,
         item.account.trashedAt,
@@ -470,6 +500,7 @@ export function DiscoveryResults({
       pinned={pinned && active === item}
       busy={!!busy}
       onRefresh={setPin}
+      onReview={reviewed}
     />
   );
   const empty = loading
@@ -774,6 +805,22 @@ export function DiscoveryResults({
           </button>
           <button type="button" onClick={() => select([])}>
             Clear
+          </button>
+        </div>
+      )}
+      {nativeWorkspace && selected.length >= 2 && selected.length <= 50 && (
+        <ReviewControls
+          key={JSON.stringify(checkedIds)}
+          runId={run.id}
+          items={selected}
+          onReview={reviewed}
+        />
+      )}
+      {notice && (
+        <div role="status" className="discovery-insight">
+          {notice}
+          <button type="button" onClick={() => setNotice(undefined)}>
+            Dismiss
           </button>
         </div>
       )}
