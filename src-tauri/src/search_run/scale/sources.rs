@@ -2,6 +2,7 @@ use super::*;
 use crate::{catalog, matcher::Text, signals};
 use overture::Batch;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 fn categories(b: &SearchBrief) -> Vec<String> {
     b.segments
@@ -15,6 +16,13 @@ pub(super) fn plan(b: &SearchBrief) -> Vec<Task> {
     let mut out = Vec::new();
     for lane in b.discovery_lanes.iter().filter(|l| l.mode == "automatic") {
         if lane.source == "wa_li" && !overture::wa_supported(&b.geography, &categories(b)) {
+            continue;
+        }
+        if lane.source == "wikidata" && matches!(lane.id.as_str(), "tv-credits" | "tv-memberships")
+        {
+            if b.segments.iter().any(|s| s.id == signals::TV_SEGMENT) {
+                out.push(Task::new(&lane.source, &lane.label, &lane.id, &b.geography));
+            }
             continue;
         }
         if matches!(lane.source.as_str(), "sec" | "usaspending") {
@@ -104,9 +112,11 @@ pub(super) async fn fetch(
     .acquire()
     .await
     .expect("static source semaphore");
-    if matches!(t.source.as_str(), "overture" | "irs" | "wa_li")
-        && crate::projects::available_space(&state.app_data_dir)
-            .is_some_and(|n| n < 512 * 1024 * 1024)
+    if matches!(
+        t.source.as_str(),
+        "overture" | "irs" | "wa_li" | "or_ccb" | "ny_dob" | "ca_cslb"
+    ) && crate::projects::available_space(&state.app_data_dir)
+        .is_some_and(|n| n < 512 * 1024 * 1024)
     {
         return Err(invalid(
             "Less than 512 MB free. Progress is saved. Free space and resume the search.",
@@ -134,6 +144,16 @@ pub(super) async fn fetch(
             .await
         }
         "irs" => return irs::fetch(&state.client, &b.geography, t.cursor.as_deref()).await,
+        "or_ccb" | "ny_dob" | "ca_cslb" => {
+            return overture::registry_batch(
+                &state.client,
+                &t.source,
+                &b.geography,
+                &categories(b),
+                t.cursor.as_deref(),
+            )
+            .await
+        }
         "wa_li" => {
             return overture::wa_batch(
                 &state.client,
@@ -212,6 +232,33 @@ pub(super) async fn fetch(
     Ok(page)
 }
 async fn wiki(state: &AppState, b: &SearchBrief, t: &Task, page: &mut Batch) -> AppResult<()> {
+    if matches!(t.target.as_str(), "tv-credits" | "tv-memberships") {
+        let offset = t
+            .cursor
+            .as_deref()
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| invalid("Invalid credit offset."))?;
+        let (rows, n) = wikidata::producer_page(
+            &state.client,
+            t.target == "tv-credits",
+            offset,
+            regions::wikidata_state(&b.geography).as_ref(),
+        )
+        .await?;
+        page.rows = rows
+            .into_iter()
+            .map(|r| (signals::TV_SEGMENT.to_owned(), r))
+            .collect();
+        if n == 100 {
+            page.next_cursor = Some(offset.saturating_add(n).to_string());
+        }
+        if n == 0 && offset == 0 {
+            page.warnings
+                .push("No matching relationships returned. Coverage is unconfirmed.".into());
+        }
+        return Ok(());
+    }
     let target = b
         .segments
         .iter()

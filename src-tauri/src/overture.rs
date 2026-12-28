@@ -69,7 +69,10 @@ use files::FILES;
 use geography::Scope;
 use parquet::{Data, Group};
 use ranges::Transfer;
-pub(crate) use registry::{refresh_washington, registry_lookup, wa_batch, wa_supported, WA_LABEL};
+pub(crate) use registry::{
+    refresh_washington, registry_batch, registry_lanes, registry_lookup, wa_batch, wa_supported,
+    WA_LABEL,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

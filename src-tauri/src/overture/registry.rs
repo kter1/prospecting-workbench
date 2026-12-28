@@ -1,9 +1,11 @@
 //! Business discovery and verification. Requests contain only fixed column and
 //! license filters, never a lead's identity, phone, location or search text.
+mod markets;
 mod washington;
 use super::{AppError, AppResult, DiscoveryResult};
 use crate::{db, matcher, regions, safety};
 use chrono::{NaiveDate, Utc};
+pub(crate) use markets::{registry_batch, registry_lanes};
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -491,19 +493,24 @@ async fn load(source: Source, client: &Client) -> AppResult<(Index, u64, String)
         .send()
         .await?;
     if response.status() == StatusCode::TOO_MANY_REQUESTS {
-        if source == Source::Wa {
+        {
             let retry = response
                 .headers()
                 .get("retry-after")
                 .and_then(|s| s.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(3600)
-                .clamp(3600, 86400);
+                .max(3600);
+            let lane = match source {
+                Source::Wa => "wa_li",
+                Source::Or => "or_ccb",
+                Source::Ny => "ny_dob",
+                Source::Ca => "ca_cslb",
+            };
             return Err(AppError::Message(format!(
-                "RATE_LIMIT:wa_li:{retry}:Washington L&I asked us to wait before retrying."
+                "RATE_LIMIT:{lane}:{retry}:The register asked us to wait before retrying."
             )));
         }
-        return Err(error("Rate limited. Registry verification paused."));
     }
     const MAX: usize = 8 * 1024 * 1024;
     if !response.status().is_success() || response.content_length().is_some_and(|n| n > MAX as u64)
@@ -534,8 +541,8 @@ async fn cached(source: Source, client: &Client) -> AppResult<(Arc<Index>, u64, 
         let ttl = match &v.outcome {
             Ok(_) => 6 * 3600,
             Err(msg) => msg
-                .strip_prefix("RATE_LIMIT:wa_li:")
-                .and_then(|s| s.split(':').next()?.parse().ok())
+                .strip_prefix("RATE_LIMIT:")
+                .and_then(|s| s.split(':').nth(1)?.parse().ok())
                 .unwrap_or(3600),
         };
         if v.when.elapsed() < Duration::from_secs(ttl) {
@@ -632,6 +639,7 @@ fn record(source: Source, e: &Entry, trade: &str) -> DiscoveryResult {
     }
     if e.phone.is_some() {
         provenance["phoneOrigin"] = json!(label);
+        provenance["phoneUpstream"] = json!(label);
     }
     let description = if source == Source::Wa {
         "Active Washington contractor registration at mailing location"

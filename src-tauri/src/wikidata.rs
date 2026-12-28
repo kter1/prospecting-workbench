@@ -501,15 +501,73 @@ pub(crate) async fn fetch_page(
             REQUEST_TIMEOUT_SECONDS,
         ),
     };
+    execute_page(client, &query, timeout, &class.label, scope).await
+}
+
+fn producer_query(credits: bool, offset: usize, scope: Option<&regions::WikidataState>) -> String {
+    // Keep predicates fixed. Membership and credits are discovery evidence only.
+    let link = if credits {
+        "?work wdt:P31 wd:Q5398426; wdt:P272 ?item ."
+    } else {
+        r#"?item wdt:P463 ?association .
+        ?association rdfs:label ?label .
+        FILTER(LANG(?label)="en" && REGEX(?label,"(tv|television|screen|film).*produc|produc.*(tv|television|screen|film)","i"))
+        ?item wdt:P31/wdt:P279* wd:Q4830453 ."#
+    };
+    let area=scope.filter(|s|is_entity_id(s.id)).map(|s|format!(r#"?item wdt:P131* wd:{0} . wd:{0} rdfs:label ?scopeName . FILTER(LANG(?scopeName)="en")"#,s.id)).unwrap_or_default();
+    format!(
+        r#"SELECT DISTINCT ?item ?itemLabel ?site ?locLabel ?scopeName WHERE {{
+        {link}
+        ?item wdt:P17 wd:Q30 .
+        FILTER NOT EXISTS {{ ?item wdt:P31 wd:Q5 }}
+        FILTER NOT EXISTS {{ ?item wdt:P576 ?closed }}
+        {area}
+        OPTIONAL {{ ?item wdt:P856 ?site }}
+        OPTIONAL {{ ?item wdt:P131 ?loc }}
+        SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+    }} ORDER BY ?item ?site ?locLabel LIMIT 100 OFFSET {offset}"#
+    )
+}
+
+pub(crate) async fn producer_page(
+    client: &Client,
+    credits: bool,
+    offset: usize,
+    scope: Option<&regions::WikidataState>,
+) -> AppResult<(Vec<DiscoveryResult>, usize)> {
+    let query = producer_query(credits, offset, scope);
+    let origin = if credits {
+        "TV series production credit"
+    } else {
+        "producer association membership"
+    };
+    let (mut rows, n) =
+        execute_page(client, &query, REQUEST_TIMEOUT_SECONDS, origin, scope).await?;
+    for row in &mut rows {
+        row.reason=format!("Wikidata lists a {origin}. Check current activity and the producer’s own query policy.");
+        row.provenance = Some(
+            serde_json::json!({"relationship":if credits{"P272"}else{"P463"},"publisher":"Wikidata","authoritative":false}),
+        );
+    }
+    Ok((rows, n))
+}
+
+async fn execute_page(
+    client: &Client,
+    query: &str,
+    timeout: u64,
+    label: &str,
+    scope: Option<&regions::WikidataState>,
+) -> AppResult<(Vec<DiscoveryResult>, usize)> {
     let response = client
         .get(SPARQL_ENDPOINT)
         .timeout(std::time::Duration::from_secs(timeout))
         .header("Accept", "application/sparql-results+json")
-        .query(&[("format", "json"), ("query", &query)])
+        .query(&[("format", "json"), ("query", query)])
         .send()
         .await?;
     let payload = limited_json(response, "Wikidata Query Service").await?;
-    let results = parse_scoped_instances(&payload, &class.label, scope);
+    let results = parse_scoped_instances(&payload, label, scope);
     let rows = payload
         .pointer("/results/bindings")
         .and_then(Value::as_array)
@@ -607,6 +665,17 @@ mod tests {
 
     /// The hits the first live evaluation resolved audiences to. None of them
     /// is a kind of organization.
+    #[test]
+    fn credits_and_associations_are_separate_discovery_queries() {
+        let credits = producer_query(true, 100, None);
+        assert!(credits.contains("wdt:P272") && credits.ends_with("OFFSET 100"));
+        let membership = producer_query(false, 0, None);
+        assert!(membership.contains("wdt:P463") && membership.contains("wd:Q4830453"));
+        for q in [credits, membership] {
+            assert!(q.contains("wd:Q30") && q.contains("NOT EXISTS") && !q.contains("P968"));
+        }
+    }
+
     #[test]
     fn tv_candidates_use_a_fixed_class_and_do_not_assert_an_open_channel() {
         let class = production_company_class();

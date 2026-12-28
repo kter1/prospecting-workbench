@@ -261,6 +261,14 @@ pub async fn interpret_search_brief(
     }) {
         lanes.push(DiscoveryLane{id:"places".into(),label:"Overture Places".into(),mode:"automatic".into(),source:"overture".into(),reason:"Search US business listings including companies without websites. Check promising sites while discovery continues.".into(),limitation:format!("Release {}. A national pass can download multiple GB. Pause to save your place.",crate::overture::RELEASE)});
     }
+    lanes.extend(crate::overture::registry_lanes(
+        &geography,
+        &segments
+            .iter()
+            .chain(&related_segments)
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>(),
+    ));
     if crate::overture::wa_supported(
         &geography,
         &segments
@@ -327,6 +335,22 @@ pub async fn interpret_search_brief(
         .any(|segment| segment.id == signals::TV_SEGMENT);
     if television && signals::is_tv_query(included) {
         lanes.push(signals::tv_policy_lane());
+        for (id, label) in [
+            ("tv-credits", "Television production credits"),
+            ("tv-memberships", "Producer associations"),
+        ] {
+            lanes.push(DiscoveryLane {
+                id: id.into(),
+                label: label.into(),
+                source: "wikidata".into(),
+                mode: "automatic".into(),
+                reason: "Identify additional US producers through public Wikidata relationships."
+                    .into(),
+                limitation:
+                    "Verify the company and its current submission policy before preparing a query."
+                        .into(),
+            });
+        }
         lanes.push(DiscoveryLane {
             id: "tv-production".into(),
             label: "Television production companies".into(),
