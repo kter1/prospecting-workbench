@@ -17,7 +17,7 @@ static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b").unwrap());
 static PHONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\+?1[ .\-]?)?(?:\([2-9][0-9]{2}\)|[2-9][0-9]{2})[ .\-]?[2-9][0-9]{2}[ .\-]?[0-9]{4}(?:(?:;ext=|[, ]*(?:ext(?:ension)?\.?|x)[:. ]*)[0-9]{1,8})?\b",
+        r"(?i)(?:(?:\+1|\b1)[ .\-]?)?(?:\([2-9][0-9]{2}\)|[2-9][0-9]{2})[ .\-]?[2-9][0-9]{2}[ .\-]?[0-9]{4}(?:(?:;ext=|[, ]*(?:ext(?:ension)?\.?|x)[:. ]*)[0-9]{1,8})?\b",
     )
     .unwrap()
 });
@@ -220,10 +220,67 @@ pub(crate) fn scoped_line(account: &Account, quote: &str, value: &str) -> bool {
     Text::new(location).mentions(label) || Text::new(&account.name).mentions(label)
 }
 
+/// A current, explicitly labelled branch on a second page outweighs a
+/// repeated unlabelled header. Ignore lists with no one-to-one association.
+pub(crate) fn another_office(account: &Account, quote: &str, value: &str) -> bool {
+    if value.contains('@') || !allowed_purpose(quote, value) {
+        return false;
+    }
+    let Some(number) = PHONE.find(quote) else {
+        return false;
+    };
+    // A tel link often repeats the printed number. Different phones
+    // leave the association ambiguous, even when one is the target.
+    if PHONE
+        .find_iter(quote)
+        .any(|m| normalized_phone(m.as_str()).as_deref() != Some(value))
+    {
+        return false;
+    }
+    let mut addresses = ADDRESS
+        .captures_iter(quote)
+        .filter(|a| crate::regions::place(&a[2]).is_some());
+    let Some(address) = addresses.next() else {
+        return false;
+    };
+    if addresses.next().is_some() {
+        return false;
+    }
+    // In a card headed "City Office", the phone can precede the
+    // street address. Require the matching city in the address too.
+    if let Some(location) = account
+        .location
+        .as_ref()
+        .filter(|s| s.contains(',') && !s.contains(" metro"))
+    {
+        let heading = Text::new(&quote[..number.start()]);
+        if !Text::new(location).mentions(&address[1])
+            && (heading.mentions(&format!("{} office", &address[1]))
+                || heading.mentions(&format!("{} branch", &address[1])))
+        {
+            return true;
+        }
+    }
+    let end = address.get(0).unwrap().end();
+    address.get(3).is_some()
+        && end <= number.start()
+        && number.start() - end <= 96
+        && !scoped_line(account, quote, value)
+}
+
 impl ContactBlock {
+    pub(super) fn other_office(&self, account: &Account, url: &Url) -> bool {
+        self.owner.is_none()
+            && self.locality.is_none()
+            && account.domain.is_some()
+            && db::normalize_domain(url.as_str()) == account.domain
+            && another_office(account, &self.quote, &self.value)
+    }
+
     pub(super) fn contact(&self, account: &Account, url: &Url) -> Option<(String, String, String)> {
         let domain = account.domain.as_deref()?;
         if !allowed_purpose(&self.quote, &self.value)
+            || another_office(account, &self.quote, &self.value)
             || db::normalize_domain(url.as_str()).as_deref() != Some(domain)
         {
             return None;
@@ -615,6 +672,99 @@ fn structured(item: &Value, base: &Url, out: &mut Vec<ContactBlock>) {
     }
 }
 
+// A site often repeats every branch phone in its header without the city.
+// Where the body explicitly pairs those lines with separate addresses, cite
+// the actual address and phone together even for the header copies.
+fn bind_offices(doc: &Html, blocks: &mut [ContactBlock]) {
+    use std::collections::{HashMap, HashSet};
+    let numbers = blocks
+        .iter()
+        .filter(|b| !b.value.contains('@'))
+        .map(|b| b.value.as_str())
+        .collect::<HashSet<_>>();
+    if numbers.len() < 2 {
+        return;
+    }
+    let mut text = String::new();
+    for node in doc.tree.root().descendants().take(20_000) {
+        let Some(part) = node.value().as_text() else {
+            continue;
+        };
+        if part.trim().is_empty()
+            || !node
+                .parent()
+                .and_then(ElementRef::wrap)
+                .is_some_and(visible)
+        {
+            continue;
+        }
+        if text.len() + part.len() > 128_000 {
+            break;
+        }
+        text.push(' ');
+        text.push_str(part.trim());
+    }
+    let mut offices = HashMap::new();
+    for address in ADDRESS.captures_iter(&text) {
+        let Some(zip) = address.get(3) else {
+            continue;
+        };
+        let following = &text[zip.end()..];
+        let window = following
+            .char_indices()
+            .nth(96)
+            .map_or(following, |(end, _)| &following[..end]);
+        let Some(line) = PHONE.find(window) else {
+            continue;
+        };
+        if !matcher::normalized(&window[..line.start()])
+            .split_whitespace()
+            .all(|w| {
+                matches!(
+                    w,
+                    "phone"
+                        | "call"
+                        | "us"
+                        | "get"
+                        | "directions"
+                        | "tel"
+                        | "office"
+                        | "telephone"
+                        | "main"
+                )
+            })
+        {
+            continue;
+        }
+        let Some(number) = normalized_phone(line.as_str()) else {
+            continue;
+        };
+        if !numbers.contains(number.as_str()) {
+            continue;
+        }
+        let label = &text[address.get(0).unwrap().start()..zip.end() + line.end()];
+        offices
+            .entry(number)
+            .or_insert_with(HashMap::new)
+            .insert(matcher::normalized(&address[0]), label);
+    }
+    if offices.len() < 2 {
+        return;
+    }
+    for block in blocks {
+        let Some(labels) = offices.get(&block.value) else {
+            continue;
+        };
+        // Shared switchboards can legitimately appear beside several addresses.
+        if labels.len() == 1
+            && !ADDRESS.is_match(&block.quote)
+            && allowed_purpose(&block.quote, &block.value)
+        {
+            block.quote = labels.values().next().unwrap().to_string();
+        }
+    }
+}
+
 pub(crate) fn from_html(raw: &str, base: &Url, links: &mut Vec<Url>) -> Vec<ContactBlock> {
     let mut out = vec![];
     if !raw.contains('@')
@@ -718,6 +868,7 @@ pub(crate) fn from_html(raw: &str, base: &Url, links: &mut Vec<Url>) -> Vec<Cont
                 .take(available),
         );
     }
+    bind_offices(&doc, &mut out);
     out
 }
 
@@ -763,8 +914,42 @@ mod tests {
                 .iter()
                 .any(|b| b.contact(&account, &base).is_some())
         };
+        // A ZIP ending in 1 must not become a phone's country code.
+        let other = "+19735550107";
+        assert!(another_office(
+            &account,
+            "Trenton, NJ 08601 (973) 555-0107",
+            other
+        ));
+        assert!(another_office(
+            &account,
+            "Trenton Office 973-555-0107 12 First St, Trenton, NJ tel:973-555-0107",
+            other
+        ));
+        assert!(!another_office(
+            &account,
+            "Newark Office 973-555-0107 12 First St, Newark, NJ tel:973-555-0107",
+            other
+        ));
+        assert!(!another_office(
+            &account,
+            "Trenton Office 973-555-0107 12 First St, Trenton, NJ tel:973-555-0108",
+            other
+        ));
         assert!(accepted("Newark, NJ 07102"));
         assert!(!accepted("Portland, ME"));
         assert!(!accepted("Emergency line"));
+        let html = r#"<header><p>Phone: 973-555-0107</p><p>Phone: 973-555-0108</p><p>Office: 973-555-0109</p></header>
+         <address>Trenton, NJ 08608</address><p>Get Directions Call Us Phone: 973-555-0107</p>
+         <address>Newark, NJ 07102</address><p>Phone: 973-555-0108</p>
+         <p>Trenton , NJ 08608 Phone: 973-555-0107</p>"#;
+        let values = from_html(html, &base, &mut vec![])
+            .iter()
+            .filter_map(|b| b.contact(&account, &base))
+            .map(|c| c.1)
+            .collect::<HashSet<_>>();
+        assert!(!values.contains("+19735550107"));
+        assert!(values.contains("+19735550108"));
+        assert!(values.contains("+19735550109"));
     }
 }

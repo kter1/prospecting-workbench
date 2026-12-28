@@ -536,6 +536,15 @@ pub(crate) fn extract_facts(
                     citation.contacts.push(contact);
                     facts.push(citation);
                 }
+            } else if block.other_office(account, &page.final_url) {
+                // Preserve the scoped counterexample for rechecks. It creates
+                // neither a contact nor a fit claim, and retires with this page.
+                facts.push(line_fact(
+                    "contact_record",
+                    "Other office".into(),
+                    block.quote.clone(),
+                    "",
+                ));
             }
         }
     }
@@ -922,6 +931,30 @@ mod tests {
         page.links = links;
         page.contact_blocks = Some(contacts::from_html(markup, &url, &mut page.links));
         extract_facts(account, page, &crate::signals::default_focus(), &[])
+    }
+
+    #[test]
+    fn preserves_branch_counterevidence_without_creating_a_contact() {
+        let mut company = account();
+        company.location = Some("Newark, NJ, United States".into());
+        let rows = from_markup(
+            r#"<header><p>Phone: 973-555-0107</p><p>Phone: 973-555-0108</p></header>
+              <address>Trenton, NJ 08608</address><p>Phone: 973-555-0107</p>
+              <address>Newark, NJ 07102</address><p>Phone: 973-555-0108</p>"#,
+            &company,
+        );
+        assert!(rows.iter().any(|r| r.source_kind == "contact_record"
+            && r.excerpt.contains("Trenton")
+            && r.contacts.is_empty()
+            && r.signals.is_empty()));
+        assert!(rows
+            .iter()
+            .flat_map(|r| &r.contacts)
+            .any(|r| r.1 == "+19735550108"));
+        assert!(!rows
+            .iter()
+            .flat_map(|r| &r.contacts)
+            .any(|r| r.1 == "+19735550107"));
     }
 
     #[test]

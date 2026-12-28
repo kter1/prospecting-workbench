@@ -55,6 +55,42 @@ pub(super) fn matches_fit(package: &ProspectPackage, row: &Evidence, rule: &str)
         && consistent_scope(package, row)
 }
 
+// A directory may point a local listing at a namesake in another state.
+// A single page or lack of city text is inconclusive. Require the same
+// conflicting metro on separate pages and no evidence of the target area.
+fn conflicting_market<'a>(location: &str, pages: impl Iterator<Item = (&'a str, String)>) -> bool {
+    use crate::{matcher::Text, regions};
+    let Some(expected) = regions::place(location) else {
+        return false;
+    };
+    let city = location
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches(" metro");
+    let mut seen = HashSet::new();
+    let mut repeated = false;
+    for (url, text) in pages {
+        let words = Text::new(&text);
+        if (!city.is_empty() && words.mentions(city)) || words.mentions(expected.state) {
+            return false;
+        }
+        if let Some(actual) = regions::place(&text) {
+            if actual.state == expected.state {
+                return false;
+            }
+            if let Some(metro) = actual.metro {
+                repeated |= seen
+                    .iter()
+                    .any(|&(area, source)| area == metro && source != url);
+                seen.insert((metro, url));
+            }
+        }
+    }
+    repeated
+}
+
 /// Expiration is checked again when the user opens or acts on a result.
 pub(crate) fn verified_site(package: &ProspectPackage) -> bool {
     package.account.domain.is_some()
@@ -65,6 +101,24 @@ pub(crate) fn verified_site(package: &ProspectPackage) -> bool {
             ) && official(package, row)
         })
         && place_site_matches(package)
+        && !(package.evidence.iter().any(|e| {
+            matches!(
+                e.source_kind.as_str(),
+                "overture_places_record" | "openstreetmap_record"
+            )
+        }) && package.account.location.as_deref().is_some_and(|location| {
+            conflicting_market(
+                location,
+                package
+                    .evidence
+                    .iter()
+                    .filter(|e| {
+                        matches!(e.source_kind.as_str(), "company_page" | "contact_page")
+                            && official(package, e)
+                    })
+                    .map(|e| (e.source_url.as_str(), format!("{} {}", e.title, e.excerpt))),
+            )
+        }))
 }
 
 fn corroborated_phone(package: &ProspectPackage, value: &str) -> Vec<String> {
@@ -144,9 +198,16 @@ pub(crate) fn contact_evidence_ids(
     if contact.kind == "company_main" {
         let number = db::normalize_us_phone(&contact.value);
         let conflict = package.evidence.iter().any(|row| {
-            row.source_kind == "verified_phone_record"
+            (row.source_kind == "verified_phone_record"
                 && claimed(row, package)
-                && field(row, "phone=").and_then(db::normalize_us_phone) != number
+                && field(row, "phone=").and_then(db::normalize_us_phone) != number)
+                || (row.source_kind == "contact_record"
+                    && official(package, row)
+                    && crate::research::contacts::another_office(
+                        &package.account,
+                        &row.excerpt,
+                        &contact.value,
+                    ))
         });
         if conflict {
             return vec![];
@@ -184,4 +245,24 @@ pub(crate) fn contact_evidence_ids(
         })
         .map(|row| row.id.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_remote_market_requires_no_local_evidence() {
+        let held = |pages: &[(&str, &str)]| {
+            conflicting_market(
+                "Newark, NJ, United States",
+                pages.iter().map(|(url, text)| (*url, text.to_string())),
+            )
+        };
+        let first = ("/", "Services in Denver");
+        let other = ("/contact", "Denver metro appointments");
+        assert!(held(&[first, other]));
+        assert!(!held(&[first, first]));
+        assert!(!held(&[first, other, ("/locations", "Newark, NJ office")]));
+        assert!(!held(&[("/", "Call our main office")]));
+    }
 }

@@ -358,7 +358,10 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
             // Keep the full citation at extraction. A booking prompt or
             // emergency phone line cannot earn a second score for intake.
             .filter(|(_, quote)| {
-                rule.id != "call_first" || (!URGENT.is_match(quote) && !SCHEDULING.is_match(quote))
+                rule.id != "call_first"
+                    || (!URGENT.is_match(quote)
+                        && !SCHEDULING.is_match(quote)
+                        && !RAPID_RESPONSE.is_match(quote))
             })
             .filter(|(_, quote)| !awarded_excerpts.contains(&matcher::normalized(quote)))
             .collect::<Vec<_>>();
@@ -703,6 +706,13 @@ fn signal_matches<'a>(
             {
                 return None;
             }
+            if intake_rule(rule_id)
+                && rule_id != "intake_hiring"
+                && (item.source_kind == "careers_page"
+                    || NON_CUSTOMER_PAGE.is_match(&item.source_url))
+            {
+                return None;
+            }
             supporting_statement(rule_id, &needles, &item.excerpt, text).map(|quote| (item, quote))
         })
         .collect()
@@ -739,6 +749,14 @@ pub(crate) fn statements(mut line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+// A response-time promise is not a second, independent way to book.
+static RAPID_RESPONSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(?:(?:immediate|quick|rapid|fast|urgent) (?:service|repair|response|assistance|help|dispatch)|no matter (?:what|the) time|any time of (?:the )?day)\b").unwrap()
+});
+static NON_CUSTOMER_PAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)/(?:careers?|employment|job-application|join-our-team|testimonials?|customer-reviews?)(?:[/?#.]|$)").unwrap()
+});
+
 static SCHEDULING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
         r"(?i)\b(?:schedul(?:e|ing)|appoint(?:ment|ments)|book(?:ing)?|consultations?|reserve|select (?:a |your )?(?:date|time))\b"
@@ -771,6 +789,11 @@ pub(crate) fn supporting_statement<'a>(
     static ANECDOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:(?:i|we) (?:called|booked|scheduled|had|needed|recommend)|shout[ -]out to|my (?:call|appointment|mom|dad|husband|wife)|they (?:scheduled|booked|called|kept|show|showed|came|arrived)|scheduled (?:an|the) appointment for (?:me|us|the next day))\b").unwrap()
     });
+    static PERSONAL_OR_RECRUITING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(r"(?i)\b(?:i (?:was|knew|felt|found|wasn't)|my (?:ac|hvac|furnace|plumbing|system|unit|home)|thank(?:s| you)[^.!?]{0,32} for (?:your |the |such )?(?:after[ -]hours|emergency|great|excellent|fast|quick)|equal opportunity employer|employment application|apply for (?:this|a) (?:job|position)|upload (?:a |your )?(?:resume|cv))\b").unwrap()
+        },
+    );
     static PREVENTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:avoid|prevent|reduce|reducing|preventing|avoiding|minimize|fewer)\b(?:\s+\w+){0,5}\s+emergency\b").unwrap()
     });
@@ -794,14 +817,19 @@ pub(crate) fn supporting_statement<'a>(
     ).unwrap()
     });
     let operational = |s: &str| {
-        if NON_SERVICE.is_match(s) {
+        if NON_SERVICE.is_match(s) || (id != "intake_hiring" && PERSONAL_OR_RECRUITING.is_match(s))
+        {
             return false;
         }
         match id {
             "after_hours" => SERVICE.is_match(s),
             "call_first" => SERVICE.is_match(s),
             "appointment" => {
-                SCHEDULING.is_match(s) && !URGENT.is_match(s) && s.split_whitespace().count() >= 3
+                SCHEDULING.is_match(s)
+                    && !URGENT.is_match(s)
+                    && s.split_whitespace().count() >= 3
+                    && !(s.to_ascii_lowercase().starts_with("to ")
+                        && s.split_whitespace().count() <= 5)
             }
             "intake_hiring" => !s.to_lowercase().contains("fee"),
             _ => true,
@@ -1139,6 +1167,14 @@ mod tests {
             let decision = assess_for_search(&p, &brief);
             if decision.state == "qualified" && has_business_contact(&p) {
                 retained += 1;
+                if std::env::var_os("PROSPECTOR_AUDIT_ROUTES").is_some() {
+                    // Join the old verdicts by ID without logging a phone or email.
+                    let (primary, usable) = db::verification::routes(&p);
+                    eprintln!(
+                        "Replay {}",
+                        serde_json::json!({"id":id,"primary":primary,"routes":usable.keys().collect::<Vec<_>>()})
+                    );
+                }
                 if let Some(domain) = p.account.domain {
                     domains.insert(domain);
                 }
@@ -1220,6 +1256,28 @@ mod tests {
                 crate::signals::template("appointment").unwrap(),
                 "pack",
             ));
+    }
+
+    #[test]
+    fn explicit_branch_on_another_page_overrides_a_bare_homepage_line() {
+        let mut p = package();
+        p.account.location = Some("Newark, NJ, United States".into());
+        p.evidence[0].excerpt = "Office phone 212-555-0100".into();
+        assert!(has_business_contact(&p));
+        let mut branch = p.evidence[0].clone();
+        branch.id = "branch".into();
+        branch.source_url = "https://acme.example/locations".into();
+        branch.source_kind = "contact_record".into();
+        branch.excerpt = "Trenton, NJ 08608 Office 212-555-0100".into();
+        p.evidence.push(branch);
+        assert!(!has_business_contact(&p));
+        p.evidence[1].excerpt = "Trenton, NJ 08608 Office 212-555-0101".into();
+        assert!(has_business_contact(&p));
+        p.evidence[1].excerpt = "Newark, NJ 07102 Office 212-555-0100".into();
+        assert!(has_business_contact(&p));
+        p.evidence[1].excerpt = "Trenton, NJ 08608 Office 212-555-0100".into();
+        p.evidence[1].quality_flags.push("retired".into());
+        assert!(has_business_contact(&p));
     }
 
     #[test]
@@ -1767,6 +1825,12 @@ mod tests {
         brief.positive_signals = crate::signals::default_focus();
         for excerpt in [
             "Do you offer emergency plumbing services?",
+            "Our equal opportunity employer has a 24/7 online form for HVAC technicians.",
+            "Thank you so much for the after-hours service.",
+            "I was able to book an appointment for my furnace.",
+            "Call us for immediate service.",
+            "Call us for fast repair by a licensed technician.",
+            "to schedule service.",
             "We called and scheduled a appointment for an estimate.",
             "When you make an appointment, they show.",
             "They kept my mom’s system running and scheduled service.",
@@ -1794,6 +1858,15 @@ mod tests {
             let result = assess_for_search(&package, &brief);
             assert_eq!(result.assessment.signal_relevance, 0, "{excerpt}");
         }
+        let original_url = package.evidence[0].source_url.clone();
+        package.evidence[0].excerpt =
+            "Open for emergency plumbing service around the clock.".into();
+        for suffix in ["/contact/employment/", "/testimonials", "/careers/apply"] {
+            package.evidence[0].source_url = format!("{original_url}{suffix}");
+            let decision = assess_for_search(&package, &brief);
+            assert_eq!(decision.assessment.signal_relevance, 0, "{suffix}");
+        }
+        package.evidence[0].source_url = original_url;
         package.evidence[0].excerpt =
             "Do you offer emergency service? We provide emergency repairs every day.".into();
         let result = assess_for_search(&package, &brief);
