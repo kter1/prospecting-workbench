@@ -15,14 +15,17 @@ fn invalid(reason: &str) -> AppError {
 // Hold a SQLite lock for this instance, also on platforms without flock.
 // Closing the connection releases the lock after a graceful exit or crash.
 pub(super) fn activate(base: &Path) -> AppResult<(PathBuf, Connection)> {
-    fs::create_dir_all(base)?;
-    let lease = Connection::open(base.join("workspace-lock.sqlite3"))?;
+    private_storage::directory(base)?;
+    let lock = base.join("workspace-lock.sqlite3");
+    private_storage::database(&lock)?;
+    let lease = Connection::open(lock)?;
     lease.busy_timeout(std::time::Duration::ZERO)?;
     lease
         .execute_batch("BEGIN EXCLUSIVE")
         .map_err(|_| invalid("Close other copies of Prospector and try again."))?;
     let root = base.join(CURRENT);
     if root.try_exists()? {
+        private_storage::directory(&root)?;
         if !root.join(DIRECTORY).is_file() {
             return Err(invalid(
                 "The active workspace is missing its project directory.",
@@ -30,18 +33,24 @@ pub(super) fn activate(base: &Path) -> AppResult<(PathBuf, Connection)> {
         }
         // Opening a missing SQLite path silently creates an empty database.
         // Refuse that replacement when the catalog still refers to a project.
+        private_storage::existing_database(&root.join(DIRECTORY))?;
+        private_storage::directory(&root.join("projects"))?;
         for id in projects(&readonly(&root.join(DIRECTORY))?)? {
-            if !project_path(&root, &id)?.is_file() {
+            let path = project_path(&root, &id)?;
+            if !path.is_file() {
                 return Err(invalid(
                     "A project database is missing. Restore the workspace from backup.",
                 ));
             }
+            private_storage::directory(&root.join("projects").join(id))?;
+            private_storage::existing_database(&path)?;
         }
         return Ok((root, lease));
     }
     let staging = base.join(format!("upgrade-{}", Uuid::new_v4()));
     let available = available_space(base);
     fs::create_dir(&staging)?;
+    private_storage::directory(&staging)?;
     let mut previous = base.join("workspace-v4");
     if !previous.try_exists()? {
         previous = base.join("workspace-v3");
@@ -150,9 +159,10 @@ impl Source {
     fn copy(&self) -> AppResult<()> {
         let source = &self.database;
         if let Some(parent) = self.target.parent() {
-            fs::create_dir_all(parent)?;
+            private_storage::directory(parent)?;
         }
         // SQLite copies committed WAL content and handles page boundaries.
+        private_storage::database(&self.target)?;
         source.execute("VACUUM INTO ?1", [self.target.to_string_lossy()])?;
         let dest = readonly(&self.target)?;
         check(&dest)?;

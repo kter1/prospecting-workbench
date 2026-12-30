@@ -15,6 +15,7 @@ mod native_test;
 mod overture;
 mod photon;
 mod pilot;
+mod private_storage;
 mod projects;
 mod public_claims;
 mod qualification;
@@ -197,7 +198,7 @@ pub fn run() {
             #[cfg(not(feature = "native-e2e"))]
             let state = {
                 let app_data_dir = app.path().app_data_dir()?;
-                std::fs::create_dir_all(&app_data_dir)?;
+                private_storage::directory(&app_data_dir)?;
                 let client = build_client()?;
                 AppState {
                     database: Arc::new(Mutex::new(Connection::open_in_memory()?)),

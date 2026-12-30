@@ -139,6 +139,7 @@ fn cached_write(c: &Connection, sql: &str, args: impl rusqlite::Params) -> rusql
 }
 
 pub fn open(path: &Path) -> AppResult<Connection> {
+    crate::private_storage::database(path)?;
     let connection = Connection::open(path)?;
     connection.set_prepared_statement_cache_capacity(48);
     connection.busy_timeout(std::time::Duration::from_secs(5))?;

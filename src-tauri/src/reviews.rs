@@ -268,18 +268,12 @@ pub(crate) fn export_usable(
     let tx = c.unchecked_transaction()?;
     let row = export_row(&tx, &run_id, &account_id, &token)?;
     let dir = state.app_data_dir.join("exports");
-    std::fs::create_dir_all(&dir)?;
+    crate::private_storage::directory(&dir)?;
     let path = dir.join(format!("contact-{}.json", Uuid::new_v4()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&path)?;
-    file.write_all(&serde_json::to_vec_pretty(&row)?)?;
-    file.sync_all()?;
+    crate::private_storage::export(&path, |file| {
+        file.write_all(&serde_json::to_vec_pretty(&row)?)?;
+        Ok(())
+    })?;
     tx.commit()?;
     Ok(path.to_string_lossy().into_owned())
 }

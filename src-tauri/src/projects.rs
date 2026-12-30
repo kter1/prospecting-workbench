@@ -3,7 +3,7 @@
 use crate::{
     db,
     error::{AppError, AppResult},
-    AppState,
+    private_storage, AppState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -59,8 +59,10 @@ impl<'a, R: Runtime> CommandArg<'a, R> for Project {
 }
 
 fn catalog(root: &Path) -> AppResult<Connection> {
-    fs::create_dir_all(root)?;
-    let c = Connection::open(root.join("directory.sqlite3"))?;
+    private_storage::directory(root)?;
+    let path = root.join("directory.sqlite3");
+    private_storage::database(&path)?;
+    let c = Connection::open(path)?;
     c.execute_batch("PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT COLLATE NOCASE UNIQUE NOT NULL);
         INSERT OR IGNORE INTO projects VALUES ('default','My first project');
@@ -99,13 +101,15 @@ fn open_project(root: &Path, id: &str) -> AppResult<Connection> {
         return Err(AppError::Message("Invalid project id.".into()));
     }
     let folder = root.join("projects").join(id);
-    fs::create_dir_all(&folder)?;
+    private_storage::directory(&root.join("projects"))?;
+    private_storage::directory(&folder)?;
     let path = folder.join("prospecting.sqlite3");
     let legacy = root.join("prospecting.sqlite3");
     if id == "default" && !path.exists() && legacy.is_file() {
         let staging = folder.join(format!("migrate-{}.sqlite3", Uuid::new_v4()));
         let source =
             Connection::open_with_flags(&legacy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        private_storage::database(&staging)?;
         source.execute("VACUUM INTO ?1", [staging.to_string_lossy()])?;
         let copy = db::open(&staging)?;
         let integrity: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;

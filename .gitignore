@@ -17,3 +17,22 @@ coverage/
 artifacts/
 *.tsbuildinfo
 src-tauri/gen/
+
+# Local research, backup, packaging and signing material
+*.sqlite
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+*.jsonl
+*.csv
+*.incomplete
+*.log
+*.bundle
+*.app/
+*.dmg
+*.p8
+*.p12
+*.pem
+*.key
+prospecting-diagnostics-*.json
+contact-*.json

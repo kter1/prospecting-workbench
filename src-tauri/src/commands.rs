@@ -684,7 +684,7 @@ pub(crate) async fn export_data(state: Project) -> AppResult<String> {
         .parent()
         .ok_or_else(|| AppError::Message("Missing backup folder.".into()))?
         .join("Prospecting Workbench Backups");
-    std::fs::create_dir_all(&export_dir)?;
+    crate::private_storage::directory(&export_dir)?;
     let path = export_dir.join(format!(
         "prospects-{}-{}-{}.jsonl",
         state.project_id,
@@ -692,57 +692,84 @@ pub(crate) async fn export_data(state: Project) -> AppResult<String> {
         uuid::Uuid::new_v4()
     ));
     use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
     let tmp = path.with_extension("incomplete");
-    let mut file = std::io::BufWriter::new(opts.open(&tmp)?);
-    db::export_stream(&*state.connection()?, &mut file)?;
-    file.flush()?;
-    file.get_ref().sync_all()?;
-    std::fs::rename(&tmp, &path)?;
+    crate::private_storage::export(&tmp, |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        db::export_stream(&*state.connection()?, &mut writer)?;
+        writer.flush()?;
+        Ok(())
+    })?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(path.to_string_lossy().into_owned())
+}
+
+// Keep arbitrary job labels, source errors, URLs and model messages out of reports.
+fn diagnostics(
+    connection: &rusqlite::Connection,
+    health: &OllamaHealth,
+) -> AppResult<serde_json::Value> {
+    let account_count: i64 =
+        connection.query_row("SELECT count(*) FROM accounts", [], |row| row.get(0))?;
+    let evidence_count: i64 =
+        connection.query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))?;
+    let job_counts = ["pending", "running", "complete", "failed"]
+        .into_iter()
+        .map(|status| {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM jobs WHERE status=?1",
+                    params![status],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|count| (status, count))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
+    Ok(serde_json::json!({
+        "format": "prospecting-workbench-diagnostics", "generatedAt": db::now(),
+        "appVersion": env!("CARGO_PKG_VERSION"), "platform": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH, "accountCount": account_count,
+        "evidenceCount": evidence_count, "jobCounts": job_counts,
+        "ollama": {"reachable": health.reachable, "modelInstalled": health.model_installed}
+    }))
+}
+
+#[test]
+fn diagnostic_reports_exclude_free_text() {
+    let connection = db::open(std::path::Path::new(":memory:")).unwrap();
+    let marker = "private-contact@example.invalid";
+    let health = OllamaHealth {
+        reachable: true,
+        model_installed: false,
+        model_tag: marker.into(),
+        model_digest: Some(marker.into()),
+        message: marker.into(),
+    };
+    let report = diagnostics(&connection, &health).unwrap();
+    assert_eq!(report["ollama"]["reachable"], true);
+    assert_eq!(report["accountCount"], 0);
+    assert!(!report.to_string().contains(marker));
+    assert!(report.get("activeJobs").is_none());
+    assert!(report.get("sources").is_none());
 }
 
 #[tauri::command]
 pub(crate) async fn export_diagnostics(state: Project) -> AppResult<String> {
     let health = local_model::ollama_health(&state.local_client).await;
-    let payload = {
-        let connection = state.connection()?;
-        let account_count: i64 =
-            connection.query_row("SELECT count(*) FROM accounts", [], |row| row.get(0))?;
-        let evidence_count: i64 =
-            connection.query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))?;
-        let job_counts = ["pending", "running", "complete", "failed"]
-            .into_iter()
-            .map(|status| {
-                connection
-                    .query_row(
-                        "SELECT count(*) FROM jobs WHERE status=?1",
-                        params![status],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|count| (status, count))
-            })
-            .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
-        let active_jobs = db::list_jobs(&connection)?.into_iter().filter(|job| matches!(job.status.as_str(), "pending" | "running")).map(|job| serde_json::json!({"kind":job.kind,"status":job.status,"progressPercent":job.progress_percent,"progressStage":job.progress_stage})).collect::<Vec<_>>();
-        serde_json::json!({
-            "format":"prospecting-workbench-diagnostics","generatedAt":db::now(),"appVersion":env!("CARGO_PKG_VERSION"),
-            "platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"accountCount":account_count,"evidenceCount":evidence_count,
-            "jobCounts":job_counts,"activeJobs":active_jobs,"ollama":health,"sources":db::source_capabilities(&connection)?
-        })
-    };
+    let payload = diagnostics(&*state.connection()?, &health)?;
     let export_dir = state.app_data_dir.join("exports");
-    std::fs::create_dir_all(&export_dir)?;
+    crate::private_storage::directory(&export_dir)?;
     let path = export_dir.join(format!(
-        "prospecting-diagnostics-{}.json",
-        crate::dates::filename()
+        "prospecting-diagnostics-{}-{}.json",
+        crate::dates::filename(),
+        uuid::Uuid::new_v4()
     ));
-    std::fs::write(&path, serde_json::to_vec_pretty(&payload)?)?;
+    crate::private_storage::export(&path, |file| {
+        serde_json::to_writer_pretty(file, &payload)?;
+        Ok(())
+    })?;
     Ok(path.to_string_lossy().into_owned())
 }
 
