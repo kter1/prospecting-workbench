@@ -31,11 +31,10 @@ pub fn cached_discoveries(
         )
         .optional()?;
     row.map(|(json, fetched_at)| {
-        let fetched = chrono::DateTime::parse_from_rfc3339(&fetched_at)
+        let fetched = crate::dates::parse(&fetched_at)
             .map_err(|_| AppError::Message("Discovery cache timestamp is invalid.".into()))?;
-        let age = Utc::now()
-            .signed_duration_since(fetched.with_timezone(&Utc))
-            .num_hours()
+        let age = (time::OffsetDateTime::now_utc() - fetched)
+            .whole_hours()
             .max(0);
         Ok((serde_json::from_str(&json)?, age, fetched_at))
     })
@@ -96,11 +95,8 @@ pub fn cached_page(
     else {
         return Ok(None);
     };
-    let fresh = chrono::DateTime::parse_from_rfc3339(&fetched_at).is_ok_and(|fetched| {
-        Utc::now()
-            .signed_duration_since(fetched.with_timezone(&Utc))
-            .num_hours()
-            < PAGE_REUSE_HOURS
+    let fresh = crate::dates::parse(&fetched_at).is_ok_and(|fetched| {
+        (time::OffsetDateTime::now_utc() - fetched).whole_hours() < PAGE_REUSE_HOURS
     });
     let Ok(final_url) = url::Url::parse(&final_url) else {
         return Ok(None);
@@ -173,7 +169,9 @@ pub fn store_page(
 }
 
 pub(super) fn purge_page_cache(connection: &Connection) -> AppResult<()> {
-    let cutoff = (Utc::now() - chrono::Duration::days(PAGE_RETENTION_DAYS)).to_rfc3339();
+    let cutoff = crate::dates::stamp(
+        time::OffsetDateTime::now_utc() - time::Duration::days(PAGE_RETENTION_DAYS),
+    );
     connection.execute(
         "DELETE FROM page_cache WHERE fetched_at < ?1",
         params![cutoff],
@@ -187,7 +185,9 @@ pub fn set_source_backoff(
     seconds: i64,
     message: &str,
 ) -> AppResult<()> {
-    let not_before = (Utc::now() + Duration::seconds(seconds.clamp(1, 86_400))).to_rfc3339();
+    let not_before = crate::dates::stamp(
+        time::OffsetDateTime::now_utc() + Duration::seconds(seconds.clamp(1, 86_400)),
+    );
     connection.execute(
         "INSERT INTO source_backoff(source,not_before,last_error) VALUES(?1,?2,?3)
          ON CONFLICT(source) DO UPDATE SET not_before=excluded.not_before,last_error=excluded.last_error",

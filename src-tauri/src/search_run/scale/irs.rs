@@ -204,11 +204,10 @@ async fn download(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| {
                 s.parse::<u64>().ok().or_else(|| {
-                    let until = chrono::DateTime::parse_from_rfc2822(s).ok()?;
+                    let until = crate::dates::http(s).ok()?;
                     Some(
-                        until
-                            .signed_duration_since(chrono::Utc::now())
-                            .num_seconds()
+                        (until - time::OffsetDateTime::now_utc())
+                            .whole_seconds()
                             .max(1) as u64,
                     )
                 })

@@ -764,7 +764,7 @@ fn shares_qualified_contact(c: &Connection, run: &str, id: &str) -> AppResult<bo
            AND ea.source_kind<>'user_import' AND eb.source_kind<>'user_import'
            AND ea.retrieved_at>=?3 AND eb.retrieved_at>=?3",
     )?;
-    let cutoff = (Utc::now() - Duration::days(30)).to_rfc3339();
+    let cutoff = crate::dates::stamp(time::OffsetDateTime::now_utc() - Duration::days(30));
     let mut rows = q.query(params![run, id, cutoff])?;
     let brand = |name: &str| {
         let base = [" - ", " – ", " — "]

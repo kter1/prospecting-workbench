@@ -19,15 +19,13 @@
     "format": "biome check --write ."
   },
   "dependencies": {
-    "@tauri-apps/api": "2.11.1",
-    "@tauri-apps/plugin-notification": "2.3.3",
-    "@tauri-apps/plugin-opener": "2.5.4",
+    "@tauri-apps/api": "2.13.0",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
-    "@tauri-apps/cli": "2.11.4",
+    "@tauri-apps/cli": "2.13.1",
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "16.3.2",
     "@testing-library/user-event": "^14.6.8",

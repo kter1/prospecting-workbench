@@ -937,7 +937,7 @@ export function DiscoverView({
               <select value={source} onChange={(event) => setSource(event.target.value)}>
                 <option value="sec">SEC EDGAR</option>
                 <option value="usaspending">USAspending</option>
-                <option value="searxng">Local SearXNG</option>
+                <option value="searxng">Configured SearXNG</option>
               </select>
               <input
                 value={sourceQuery}

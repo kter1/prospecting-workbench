@@ -40,12 +40,12 @@ struct Cursor {
     source: String,
     geography: String,
     after: u64,
-    end: chrono::NaiveDate,
+    end: time::Date,
     first: Option<String>,
 }
 impl Cursor {
     fn open(source: &str, geo: &str, cursor: Option<&str>) -> AppResult<Self> {
-        let end = chrono::Utc::now().date_naive() - chrono::Duration::days(1);
+        let end = time::OffsetDateTime::now_utc().date() - time::Duration::days(1);
         let Some(raw) = cursor else {
             return Ok(Self {
                 source: source.into(),
@@ -61,7 +61,7 @@ impl Cursor {
             || v.after == 0
             || v.after > 9_999_999_999
             || v.end > end
-            || v.end < chrono::NaiveDate::from_ymd_opt(2009, 1, 1).unwrap()
+            || v.end < time::macros::date!(2009 - 01 - 01)
         {
             return Err(invalid(
                 "Federal source or area changed. Start a new search.",
@@ -80,9 +80,9 @@ async fn request(builder: RequestBuilder, batch: &mut Batch) -> AppResult<Value>
             .and_then(|h| h.to_str().ok())
             .and_then(|v| {
                 v.parse::<u64>().ok().or_else(|| {
-                    chrono::DateTime::parse_from_rfc2822(v).ok().map(|ts| {
-                        ts.signed_duration_since(chrono::Utc::now())
-                            .num_seconds()
+                    crate::dates::http(v).ok().map(|ts| {
+                        (ts - time::OffsetDateTime::now_utc())
+                            .whole_seconds()
                             .max(1) as u64
                     })
                 })
@@ -370,7 +370,7 @@ pub(super) async fn fetch(
         }
         ("usaspending", "federal_supplier") => {
             // Freeze the period throughout pagination, including after restart.
-            let start = (cursor.end - chrono::Duration::days(364)).to_string();
+            let start = (cursor.end - time::Duration::days(364)).to_string();
             let args = json!({"filters":{"time_period":[{"start_date":start,"end_date":cursor.end}],
                 "award_type_codes":["A","B","C","D"],"recipient_locations":[location]},
                 "category":"recipient","page":cursor.after+1,"limit":100,"spending_level":"transactions"});

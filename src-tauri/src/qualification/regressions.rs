@@ -138,7 +138,8 @@ async fn literary_invitation_cannot_transfer_across_people_or_outlive_a_policy()
         assert_ne!(decision(&p).state, "qualified", "{extra}");
     }
     p.evidence[i] = policy.clone();
-    p.evidence[i].retrieved_at = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+    p.evidence[i].retrieved_at =
+        crate::dates::stamp(time::OffsetDateTime::now_utc() - time::Duration::days(8));
     assert_ne!(decision(&p).state, "qualified");
     p.evidence[i] = policy;
     assert_eq!(decision(&p).state, "qualified");

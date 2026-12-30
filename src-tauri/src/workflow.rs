@@ -6,11 +6,11 @@ use crate::{
     projects::{self, Project, Workspace},
     qualification, signals, AppState,
 };
-use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, State};
+use time::Duration;
 use uuid::Uuid;
 
 pub(crate) mod queue;
@@ -119,7 +119,7 @@ fn save_note(c: &Connection, id: &str, notes: Notes) -> AppResult<()> {
         return Err(err("Invalid prospect decision or notes are too long."));
     }
     if let Some(date) = notes.follow_up.as_ref() {
-        if !contacted(c, id)? || chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+        if !contacted(c, id)? || crate::dates::iso(date).is_err() {
             return Err(err(
                 "Record contact first, then choose a valid follow-up date.",
             ));
@@ -220,7 +220,8 @@ fn schedule(c: &Connection, brief: &str, hours: i64, watch: bool) -> AppResult<(
     if !matches!(hours, 0 | 24 | 168) || !db::get_search_brief(c, brief)?.approved {
         return Err(err("Choose an approved search and a supported schedule."));
     }
-    let next = (hours != 0).then(|| (Utc::now() + Duration::hours(hours)).to_rfc3339());
+    let next = (hours != 0)
+        .then(|| crate::dates::stamp(time::OffsetDateTime::now_utc() + Duration::hours(hours)));
     c.execute("INSERT INTO search_schedules(brief_id,interval_hours,watch_enabled,next_run_at) VALUES(?1,?2,?3,?4)
      ON CONFLICT(brief_id) DO UPDATE SET next_run_at=CASE WHEN search_schedules.interval_hours=excluded.interval_hours THEN search_schedules.next_run_at ELSE excluded.next_run_at END,
        interval_hours=excluded.interval_hours,watch_enabled=excluded.watch_enabled",params![brief,hours,watch,next])?;
@@ -333,7 +334,9 @@ fn record_rows(
             }
         };
         let next = opening.or_else(|| {
-            (tier != "excluded").then(|| (Utc::now() + Duration::days(delay)).to_rfc3339())
+            (tier != "excluded").then(|| {
+                crate::dates::stamp(time::OffsetDateTime::now_utc() + Duration::days(delay))
+            })
         });
         tx.execute("INSERT INTO watch_entries(brief_id,account_id,run_id,tier,gap,next_check_at,attempts,last_attempt_at,next_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
         ON CONFLICT(brief_id,account_id) DO UPDATE SET run_id=excluded.run_id,tier=excluded.tier,gap=excluded.gap,next_check_at=excluded.next_check_at,attempts=excluded.attempts,last_attempt_at=excluded.last_attempt_at,next_source=excluded.next_source",
@@ -381,7 +384,7 @@ fn reassess_since(
     c: &Connection,
     run_id: &str,
     id: &str,
-    started: Option<chrono::DateTime<Utc>>,
+    started: Option<time::OffsetDateTime>,
 ) -> AppResult<()> {
     let brief_id: String = c.query_row(
         "SELECT brief_id FROM search_runs WHERE id=?1",
@@ -396,7 +399,7 @@ fn reassess_since(
     if let Some(start) = started.filter(|_| qualification::invitation_search(&brief)) {
         pkg.evidence.retain(|ev| {
             ev.source_kind.ends_with("_record")
-                || chrono::DateTime::parse_from_rfc3339(&ev.retrieved_at).is_ok_and(|t| t >= start)
+                || crate::dates::parse(&ev.retrieved_at).is_ok_and(|t| t >= start)
         });
     }
     let mut decision = qualification::assess_for_search(&pkg, &brief);
@@ -456,7 +459,10 @@ fn claim_search(c: &Connection) -> AppResult<Option<String>> {
     let run = db::create_search_run(&tx, &brief)?;
     tx.execute(
         "UPDATE search_schedules SET next_run_at=?1 WHERE brief_id=?2",
-        params![(Utc::now() + Duration::hours(hours)).to_rfc3339(), id],
+        params![
+            crate::dates::stamp(time::OffsetDateTime::now_utc() + Duration::hours(hours)),
+            id
+        ],
     )?;
     tx.commit()?;
     Ok(Some(run.id))
@@ -622,8 +628,8 @@ pub(crate) fn check_route(
             30
         };
         current.evidence.retain(|ev| {
-            chrono::DateTime::parse_from_rfc3339(&ev.retrieved_at)
-                .is_ok_and(|time| time >= Utc::now() - Duration::days(age))
+            crate::dates::parse(&ev.retrieved_at)
+                .is_ok_and(|time| time >= time::OffsetDateTime::now_utc() - Duration::days(age))
         });
         let decision = qualification::assess_for_search(&current, &brief);
         let saved_form = saved_query_form(pkg);

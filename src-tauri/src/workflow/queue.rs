@@ -125,9 +125,11 @@ fn provider_delay(message: &str) -> Option<i64> {
         .trim()
         .trim_end_matches('.');
     retry.parse().ok().or_else(|| {
-        chrono::DateTime::parse_from_rfc2822(retry)
-            .ok()
-            .map(|when| when.signed_duration_since(Utc::now()).num_seconds().max(1))
+        crate::dates::http(retry).ok().map(|when| {
+            (when - time::OffsetDateTime::now_utc())
+                .whole_seconds()
+                .max(1)
+        })
     })
 }
 
@@ -176,9 +178,9 @@ pub(crate) fn retry_at(attempts: i64, message: &str) -> Option<String> {
     let seconds = delay.max(provider_delay(message).unwrap_or(0));
     // An invalid or unrepresentable provider deadline must never cause an
     // immediate retry.
-    Utc::now()
-        .checked_add_signed(Duration::try_seconds(seconds)?)
-        .map(|t| t.to_rfc3339())
+    time::OffsetDateTime::now_utc()
+        .checked_add(Duration::seconds(seconds))
+        .map(crate::dates::stamp)
 }
 
 fn reopening(c: &Connection, run: &str, id: &str) -> AppResult<Option<String>> {
@@ -194,11 +196,8 @@ fn reopening(c: &Connection, run: &str, id: &str) -> AppResult<Option<String>> {
         .filter(|e| e.source_kind == "tv_policy" && qualification::official(&pkg, e))
         .filter_map(|e| {
             let date = OPEN.captures(&e.excerpt)?.get(1)?.as_str().replace(',', "");
-            let day = ["%Y-%m-%d", "%B %e %Y", "%b %e %Y"]
-                .iter()
-                .find_map(|fmt| chrono::NaiveDate::parse_from_str(&date, fmt).ok())?;
-            let when = day.and_hms_opt(0, 0, 0)?.and_utc();
-            (when > Utc::now()).then(|| when.to_rfc3339())
+            let when = crate::dates::reopening(&date)?.midnight().assume_utc();
+            (when > time::OffsetDateTime::now_utc()).then(|| crate::dates::stamp(when))
         })
         .min())
 }
@@ -257,7 +256,7 @@ pub(super) fn closed_window(
         .rejection_reasons
         .iter()
         .any(|s| s.contains("window is closed"))
-        .then(|| (Utc::now() + Duration::days(7)).to_rfc3339()))
+        .then(|| crate::dates::stamp(time::OffsetDateTime::now_utc() + Duration::days(7))))
 }
 
 pub(super) struct Watch {
@@ -310,7 +309,11 @@ pub(super) fn take_watch(c: &Connection) -> AppResult<Option<Watch>> {
         if projects::blocked_elsewhere(&tx, &id)? {
             tx.execute(
                 "UPDATE watch_entries SET next_check_at=?1 WHERE run_id=?2 AND account_id=?3",
-                params![(Utc::now() + Duration::hours(1)).to_rfc3339(), run, id],
+                params![
+                    crate::dates::stamp(time::OffsetDateTime::now_utc() + Duration::hours(1)),
+                    run,
+                    id
+                ],
             )?;
             continue;
         }
@@ -373,7 +376,7 @@ async fn next_check(states: &[AppState]) -> AppResult<()> {
             continue;
         };
         let _lease = crate::search_run::SearchJob(state, &w.job);
-        let started = Utc::now();
+        let started = time::OffsetDateTime::now_utc();
         // Watch tasks run outside the discovery future. Stop a slow fetch
         // promptly when its project or monitor is paused.
         let cancelled = async {

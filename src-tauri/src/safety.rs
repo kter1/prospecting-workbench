@@ -94,7 +94,7 @@ pub fn validate_url(url: &Url) -> AppResult<()> {
             "Local and private hosts are blocked.".into(),
         ));
     }
-    if let Ok(ip) = normalized.parse::<IpAddr>() {
+    if let Ok(ip) = normalized.trim_matches(['[', ']']).parse::<IpAddr>() {
         if !is_public_ip(ip) {
             return Err(AppError::Message(
                 "Private and non-routable addresses are blocked.".into(),
@@ -243,9 +243,9 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
                 .parse::<u64>()
                 .ok()
                 .or_else(|| {
-                    chrono::DateTime::parse_from_rfc2822(retry).ok().map(|ts| {
-                        ts.signed_duration_since(chrono::Utc::now())
-                            .num_seconds()
+                    crate::dates::http(retry).ok().map(|ts| {
+                        (ts - time::OffsetDateTime::now_utc())
+                            .whole_seconds()
                             .max(1) as u64
                     })
                 })

@@ -139,7 +139,7 @@ fn sources(package: &ProspectPackage) -> Vec<&Evidence> {
         .as_ref()
         .map_or(&[][..], |ctx| ctx.matched_features.as_slice());
     let tv = tv_context(package).is_some();
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+    let cutoff = time::OffsetDateTime::now_utc() - time::Duration::days(30);
     let mut rows = package
         .evidence
         .iter()
@@ -151,8 +151,7 @@ fn sources(package: &ProspectPackage) -> Vec<&Evidence> {
                 && !row.source_kind.ends_with("_record")
                 && row.source_kind != "user_import"
                 && !row.excerpt.trim().is_empty()
-                && chrono::DateTime::parse_from_rfc3339(&row.retrieved_at)
-                    .is_ok_and(|t| t >= cutoff)
+                && crate::dates::parse(&row.retrieved_at).is_ok_and(|t| t >= cutoff)
         })
         .collect::<Vec<_>>();
     rows.sort_by_key(|row| {
@@ -424,7 +423,8 @@ mod tests {
         let mut external = sample.clone();
         external.source_url = "https://thirdparty.example/list".into();
         let mut old = sample.clone();
-        old.retrieved_at = (chrono::Utc::now() - chrono::Duration::days(31)).to_rfc3339();
+        old.retrieved_at =
+            crate::dates::stamp(time::OffsetDateTime::now_utc() - time::Duration::days(31));
         let mut retired = sample.clone();
         retired.quality_flags.push("retired".into());
         let mut imported = sample.clone();

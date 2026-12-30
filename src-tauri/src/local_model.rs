@@ -1222,11 +1222,10 @@ fn tv_draft_context(
     restricted.signals.clear();
     restricted.draft = None;
     let required = ["tv_queries", "tv_format", "tv_route"];
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(7);
+    let cutoff = time::OffsetDateTime::now_utc() - time::Duration::days(7);
     restricted.evidence.retain(|row| {
         crate::qualification::official(package, row)
-            && chrono::DateTime::parse_from_rfc3339(&row.retrieved_at)
-                .is_ok_and(|seen| seen >= cutoff)
+            && crate::dates::parse(&row.retrieved_at).is_ok_and(|seen| seen >= cutoff)
             && context
                 .matched_features
                 .iter()

@@ -17,7 +17,7 @@ use std::{
 };
 use tauri::{
     ipc::{CommandArg, CommandItem, InvokeBody, InvokeError},
-    Runtime, State,
+    Manager, Runtime, State,
 };
 use uuid::Uuid;
 
@@ -53,7 +53,7 @@ impl<'a, R: Runtime> CommandArg<'a, R> for Project {
             _ => None,
         }
         .ok_or_else(|| InvokeError::from("Select a project first."))?;
-        let workspace = command.message.state_ref().get::<Workspace>();
+        let workspace = command.message.webview_ref().state::<Workspace>();
         workspace.get(id).map(Self).map_err(Into::into)
     }
 }

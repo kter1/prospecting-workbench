@@ -277,7 +277,7 @@ fn state_suffix(normalized: &str) -> (Option<&'static StateEntry>, &str) {
 fn metro_for(normalized: &str) -> Option<&'static MetroEntry> {
     let (explicit, _) = state_suffix(normalized);
     METROS.iter().find(|entry| {
-        explicit.map_or(true, |state| {
+        explicit.is_none_or(|state| {
             entry
                 .location
                 .ends_with(&format!(", {}, United States", state.display))

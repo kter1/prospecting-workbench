@@ -4,7 +4,6 @@ mod markets;
 mod washington;
 use super::{AppError, AppResult, DiscoveryResult};
 use crate::{db, matcher, regions, safety};
-use chrono::{NaiveDate, Utc};
 pub(crate) use markets::{registry_batch, registry_lanes};
 use reqwest::{Client, StatusCode};
 use serde_json::json;
@@ -14,6 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use time::Date;
 use tokio::sync::Mutex;
 pub(crate) use washington::{wa_batch, wa_supported};
 pub(crate) const WA_LABEL: &str = "Washington Labor & Industries";
@@ -132,7 +132,7 @@ struct Entry {
     address: Option<String>,
     zip: Option<String>,
     class: String,
-    expiration: Option<NaiveDate>,
+    expiration: Option<Date>,
     plumber: bool,
     hvac: bool,
 }
@@ -158,10 +158,15 @@ fn key(name: &str) -> String {
         .collect()
 }
 
-fn normalized_date(s: &str) -> Option<NaiveDate> {
+fn normalized_date(s: &str) -> Option<Date> {
     let date = s.split('T').next()?;
-    NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(date, "%m/%d/%Y"))
+    crate::dates::iso(date)
+        .or_else(|_| {
+            Date::parse(
+                date,
+                time::macros::format_description!("[month padding:none]/[day padding:none]/[year]"),
+            )
+        })
         .ok()
 }
 
@@ -191,7 +196,7 @@ fn parse(source: Source, body: &[u8]) -> AppResult<Index> {
     }
     let mut raw = csv::ByteRecord::new();
     let mut count = 0;
-    let today = Utc::now().date_naive();
+    let today = time::OffsetDateTime::now_utc().date();
     // Resolve column names once. CSLB files use display labels, state portals
     // use the machine names in each fixed projection.
     let schema = match source {
@@ -500,7 +505,7 @@ async fn load(source: Source, client: &Client) -> AppResult<(Index, u64, String)
             Ok((
                 parse(source, &body)?,
                 0,
-                chrono::DateTime::<Utc>::from(meta.modified()?).to_rfc3339(),
+                crate::dates::stamp(time::OffsetDateTime::from(meta.modified()?)),
             ))
         })
         .await
@@ -623,7 +628,9 @@ fn find(
         if (plumbing && !e.plumber) || (!plumbing && !e.hvac) {
             return false;
         }
-        if e.expiration.is_some_and(|d| d < Utc::now().date_naive()) {
+        if e.expiration
+            .is_some_and(|d| d < time::OffsetDateTime::now_utc().date())
+        {
             return false;
         }
         let same_phone = phone.is_some() && phone == e.phone;
@@ -760,7 +767,8 @@ fn washington_record(
             e.id == license
                 && e.operator_id.as_deref() == Some(ubi)
                 && ((trade == "plumber" && e.plumber) || (trade == "hvac" && e.hvac))
-                && e.expiration.map_or(true, |d| d >= Utc::now().date_naive())
+                && e.expiration
+                    .is_none_or(|d| d >= time::OffsetDateTime::now_utc().date())
         });
     let mut row = if let Some(e) = current {
         record(Source::Wa, e, trade)

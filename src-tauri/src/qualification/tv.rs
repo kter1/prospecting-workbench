@@ -3,7 +3,6 @@
 //! intentionally does not infer permission to send scripts or other material.
 use std::sync::LazyLock;
 
-use chrono::{Datelike, Utc};
 use regex::Regex;
 
 use super::{current, official, SearchQualification};
@@ -336,7 +335,7 @@ impl<'a> Policy<'a> {
             {
                 if WINDOW_YEAR.captures_iter(&text).any(|c| {
                     c[1].parse::<i32>()
-                        .is_ok_and(|year| year < Utc::now().year())
+                        .is_ok_and(|year| year < time::OffsetDateTime::now_utc().year())
                 }) {
                     self.restriction =
                         Some((row, "This call for submissions refers to a past year."));
@@ -732,7 +731,7 @@ mod tests {
         assert_eq!(assess_for_search(&package, &brief).state, "needs_review");
         package.evidence[1].excerpt = INVITATION.into();
         package.evidence[1].retrieved_at =
-            (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+            crate::dates::stamp(time::OffsetDateTime::now_utc() - time::Duration::days(8));
         assert_eq!(assess_for_search(&package, &brief).state, "needs_review");
         package.evidence[1].retrieved_at = crate::db::now();
         package.evidence[1].freshness = "stale".into();
@@ -877,7 +876,8 @@ mod tests {
             );
         }
         p.evidence[1] = policy.clone();
-        p.evidence[1].retrieved_at = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+        p.evidence[1].retrieved_at =
+            crate::dates::stamp(time::OffsetDateTime::now_utc() - time::Duration::days(8));
         assert_ne!(assess_for_search(&p, &b).state, "qualified");
         p.evidence[1] = policy;
         assert_eq!(assess_for_search(&p, &b).state, "qualified");

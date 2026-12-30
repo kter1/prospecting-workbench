@@ -77,8 +77,10 @@ pub(crate) fn observe(
         .map(str::to_owned)
         .unwrap_or_else(now);
     if registry_date.is_some()
-        && !chrono::DateTime::parse_from_rfc3339(&stamp)
-            .is_ok_and(|when| when <= Utc::now() && when > Utc::now() - chrono::Duration::days(30))
+        && !crate::dates::parse(&stamp).is_ok_and(|when| {
+            when <= time::OffsetDateTime::now_utc()
+                && when > time::OffsetDateTime::now_utc() - time::Duration::days(30)
+        })
     {
         return Ok(());
     }
@@ -98,7 +100,7 @@ pub(crate) fn observe(
     // Store a new source edition once. Reading the same in-memory index
     // again must never resurrect a withdrawn citation or change its date.
     let replay = registry_date.is_some() && prior.as_ref().is_some_and(|(date, _)| date == &stamp);
-    if !replay && prior.as_ref().map_or(true, |(_, old)| old != &data) {
+    if !replay && prior.as_ref().is_none_or(|(_, old)| old != &data) {
         cached_write(
             c,
             "INSERT OR IGNORE INTO business_observations VALUES(?1,?2,?3,?4,?5,?6)",
@@ -123,8 +125,8 @@ pub(crate) fn observe(
                 expiry.to_owned()
             }
         });
-    let timely = expiry.as_deref().map_or(true, |d| {
-        chrono::DateTime::parse_from_rfc3339(d).is_ok_and(|when| when > Utc::now())
+    let timely = expiry.as_deref().is_none_or(|d| {
+        crate::dates::parse(d).is_ok_and(|when| when > time::OffsetDateTime::now_utc())
     });
     // Do not stamp an observation with this account's identity simply
     // because a caller supplied its id. Corroboration must match the office.
@@ -213,10 +215,10 @@ pub(crate) fn observe(
     // reach this path and cannot renew or withdraw an earlier observation.
     if v["profileChecked"] != true
         && !v["phoneIndependent"].as_bool().unwrap_or_default()
-        && v["facts"].as_array().map_or(true, Vec::is_empty)
+        && v["facts"].as_array().is_none_or(Vec::is_empty)
         && !bad
         && !authority
-        && prior.as_ref().map_or(true, |(_, old)| old == &data)
+        && prior.as_ref().is_none_or(|(_, old)| old == &data)
     {
         return Ok(());
     }
@@ -828,7 +830,7 @@ mod tests {
         let mut c = open(&std::path::PathBuf::from(":memory:")).unwrap();
         let run = create_search_run(&c, &ranking_brief(4)).unwrap().id;
         let mut row = office(1);
-        let stamp = (Utc::now() - chrono::Duration::hours(5)).to_rfc3339();
+        let stamp = crate::dates::stamp(time::OffsetDateTime::now_utc() - time::Duration::hours(5));
         row.source = crate::overture::WA_LABEL.into();
         row.provenance = Some(json!({"operatorId":"label","registryCheckedAt":stamp,
            "active":true,"authoritative":true,"verifiedTrade":true}));

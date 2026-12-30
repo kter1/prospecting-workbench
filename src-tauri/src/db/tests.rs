@@ -724,7 +724,7 @@ fn cached_pages_are_reused_for_a_day_and_purged_with_their_account() {
     assert_eq!(cached.text, page.text);
     assert_eq!(cached.links, page.links);
 
-    let stale = (Utc::now() - Duration::hours(30)).to_rfc3339();
+    let stale = crate::dates::stamp(time::OffsetDateTime::now_utc() - Duration::hours(30));
     connection
         .execute("UPDATE page_cache SET fetched_at=?1", params![stale])
         .unwrap();

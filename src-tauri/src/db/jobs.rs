@@ -84,10 +84,8 @@ pub fn due_for_daily_scan(connection: &Connection) -> AppResult<bool> {
         )
         .optional()?;
     let due = last
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-        .map_or(true, |timestamp| {
-            timestamp < Utc::now() - Duration::hours(20)
-        });
+        .and_then(|value| crate::dates::parse(&value).ok())
+        .is_none_or(|timestamp| timestamp < time::OffsetDateTime::now_utc() - Duration::hours(20));
     Ok(due)
 }
 

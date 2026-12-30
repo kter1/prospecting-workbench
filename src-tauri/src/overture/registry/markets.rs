@@ -128,7 +128,7 @@ fn page(
         }
         for e in entries {
             if e.expiration
-                .is_some_and(|date| date < Utc::now().date_naive())
+                .is_some_and(|date| date < time::OffsetDateTime::now_utc().date())
             {
                 continue;
             }

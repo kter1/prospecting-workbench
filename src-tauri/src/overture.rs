@@ -136,7 +136,7 @@ impl Cursor {
 
     fn advance(&mut self, file: usize, position: usize, total: usize) {
         self.positions[file] = if position >= total { DONE } else { position };
-        self.file = if position >= total || position % FILE_QUANTUM == 0 {
+        self.file = if position >= total || position.is_multiple_of(FILE_QUANTUM) {
             (file + 1) % FILES.len()
         } else {
             file

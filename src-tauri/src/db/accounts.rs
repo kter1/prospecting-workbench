@@ -292,7 +292,7 @@ pub(super) fn match_account(
                 && prior_site
                     .as_deref()
                     .zip(website)
-                    .map_or(true, |(a, b)| site_identity(a) == site_identity(b))
+                    .is_none_or(|(a, b)| site_identity(a) == site_identity(b))
         {
             1
         } else {

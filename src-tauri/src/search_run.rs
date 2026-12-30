@@ -69,7 +69,7 @@ async fn check_candidate(
         } else {
             None
         };
-    let checked_since = chrono::Utc::now();
+    let checked_since = time::OffsetDateTime::now_utc();
     if !crate::workflow::lookup_allowed(&*state.connection()?, run_id, account_id)? {
         return hold_check(state, run_id, account_id);
     }
@@ -131,8 +131,7 @@ async fn check_candidate(
             // query address usable again after its policy page stopped responding.
             package.evidence.retain(|item| {
                 item.source_kind.ends_with("_record")
-                    || chrono::DateTime::parse_from_rfc3339(&item.retrieved_at)
-                        .is_ok_and(|at| at >= checked_since)
+                    || crate::dates::parse(&item.retrieved_at).is_ok_and(|at| at >= checked_since)
             });
         }
         Ok(package)

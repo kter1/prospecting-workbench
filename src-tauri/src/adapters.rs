@@ -158,6 +158,26 @@ pub fn is_loopback_endpoint(endpoint: &Url) -> bool {
     })
 }
 
+fn validate_search_endpoint(url: &Url) -> AppResult<()> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+        || (!is_loopback_endpoint(url) && url.scheme() != "https")
+    {
+        return Err(AppError::Message(
+            "Use a bare HTTPS origin without credentials. HTTP is allowed only on this computer."
+                .into(),
+        ));
+    }
+    if !is_loopback_endpoint(url) {
+        validate_url(url)?;
+    }
+    Ok(())
+}
+
 async fn discover_searxng(
     client: &Client,
     configured: Option<String>,
@@ -168,9 +188,7 @@ async fn discover_searxng(
         .ok_or_else(|| AppError::Message("Configure a SearXNG URL in Settings first.".into()))?;
     let mut endpoint = Url::parse(&configured)?;
     // A loopback SearXNG URL is an explicit, scoped exception. It is never accepted by the crawler.
-    if !is_loopback_endpoint(&endpoint) {
-        validate_url(&endpoint)?;
-    }
+    validate_search_endpoint(&endpoint)?;
     endpoint.set_path("/search");
     endpoint.set_query(None);
     endpoint
@@ -906,11 +924,7 @@ pub fn set_searxng_url(connection: &Connection, value: &str) -> AppResult<String
         return Ok(String::new());
     }
     let parsed = Url::parse(value)?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(AppError::Message(
-            "SearXNG must be an HTTP or HTTPS base URL.".into(),
-        ));
-    }
+    validate_search_endpoint(&parsed)?;
     connection.execute(
         "INSERT INTO settings(key,value) VALUES('searxng_url',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![value],
@@ -1524,6 +1538,26 @@ mod tests {
         let parsed = parse_usaspending(&flat);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].source_url, "https://www.usaspending.gov/search");
+    }
+
+    #[test]
+    fn search_services_require_a_credential_free_secure_origin_or_loopback() {
+        for origin in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "https://search.example",
+        ] {
+            validate_search_endpoint(&Url::parse(origin).unwrap()).unwrap();
+        }
+        for origin in [
+            "http://search.example",
+            "https://search.example/?key=test",
+            "http://user@localhost",
+            "https://[fc00::1]",
+            "file:///",
+        ] {
+            assert!(validate_search_endpoint(&Url::parse(origin).unwrap()).is_err());
+        }
     }
 
     #[test]

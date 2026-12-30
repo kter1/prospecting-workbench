@@ -3,12 +3,5 @@
   "identifier": "default",
   "description": "Desktop window permissions",
   "windows": ["main"],
-  "permissions": [
-    "core:default",
-    {
-      "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "http://*" }, { "url": "https://*" }]
-    },
-    "notification:default"
-  ]
+  "permissions": ["core:default"]
 }

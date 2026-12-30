@@ -119,7 +119,7 @@ fn page(
     let city = regions::requested_city(geography);
     let metro = regions::place(geography).and_then(|p| p.metro);
     let mut local = HashMap::new();
-    let today = Utc::now().date_naive();
+    let today = time::OffsetDateTime::now_utc().date();
     let mut eligible = Vec::new();
     for ((_, town), entries) in index {
         if city.as_ref().is_some_and(|want| want != town) {
@@ -340,7 +340,7 @@ Future Plumbing LLC,BZA157,PC,99 TEST ST,Seattle,WA,98101,,2099-09-01,L,02,,A,98
                     assert!(p["expiration"]
                         .as_str()
                         .and_then(normalized_date)
-                        .is_some_and(|e| e >= Utc::now().date_naive()));
+                        .is_some_and(|e| e >= time::OffsetDateTime::now_utc().date()));
                     assert!(seen.insert(p["operatorId"].as_str().unwrap().to_owned()));
                     if geo == "Spokane WA" {
                         assert!(r.location.unwrap().to_lowercase().starts_with("spokane,"));

@@ -19,10 +19,8 @@ fn retries_survive_interruptions_and_respect_provider_limits() {
         let next: String = c
             .query_row("SELECT next_check_at FROM watch_entries", [], |r| r.get(0))
             .unwrap();
-        let delay = chrono::DateTime::parse_from_rfc3339(&next)
-            .unwrap()
-            .signed_duration_since(Utc::now())
-            .num_seconds();
+        let delay =
+            (crate::dates::parse(&next).unwrap() - time::OffsetDateTime::now_utc()).whole_seconds();
         assert!((seconds - 2..=seconds).contains(&delay));
         assert!(take_watch(&c).unwrap().is_none());
     }
@@ -31,7 +29,8 @@ fn retries_survive_interruptions_and_respect_provider_limits() {
     assert!(take_watch(&c).unwrap().is_none());
     let next = retry_at(0, "Source rate-limited the request; retry after 7200.").unwrap();
     assert!(
-        chrono::DateTime::parse_from_rfc3339(&next).unwrap() > Utc::now() + Duration::minutes(119)
+        crate::dates::parse(&next).unwrap()
+            > time::OffsetDateTime::now_utc() + Duration::minutes(119)
     );
     assert!(!transient("Source returned HTTP 403 Forbidden."));
     assert!(!transient("Source returned HTTP 410 Gone."));
@@ -154,8 +153,8 @@ async fn two_due_projects_start_during_ten_thousand_queued_checks() {
         let schedule = read_inbox(&c).unwrap().schedules.remove(0);
         assert_eq!((schedule.retrying, schedule.due_checks), (1, 0));
         assert!(
-            chrono::DateTime::parse_from_rfc3339(&schedule.next_check_at.unwrap()).unwrap()
-                > Utc::now() + Duration::minutes(29)
+            crate::dates::parse(&schedule.next_check_at.unwrap()).unwrap()
+                > time::OffsetDateTime::now_utc() + Duration::minutes(29)
         );
         c.execute("UPDATE watch_entries SET next_check_at='2000-01-01'", [])
             .unwrap();
@@ -179,10 +178,13 @@ fn a_dated_reopening_is_only_a_reminder() {
     });
     b.positive_signals = signals::tv_rules();
     db::save_search_brief(&c, &b).unwrap();
-    let date = (Utc::now() + Duration::days(21)).date_naive();
+    let date = (time::OffsetDateTime::now_utc() + Duration::days(21)).date();
     let text = format!(
         "The query window is closed. Submissions reopen on {}.",
-        date.format("%B %e, %Y")
+        date.format(time::macros::format_description!(
+            "[month repr:long] [day padding:none], [year]"
+        ))
+        .unwrap()
     );
     db::upsert_evidence(
         &c,
@@ -195,12 +197,7 @@ fn a_dated_reopening_is_only_a_reminder() {
     )
     .unwrap();
     let when = reopening(&c, &run, &id).unwrap().unwrap();
-    assert_eq!(
-        chrono::DateTime::parse_from_rfc3339(&when)
-            .unwrap()
-            .date_naive(),
-        date
-    );
+    assert_eq!(crate::dates::parse(&when).unwrap().date(), date);
     reassess(&c, &run, &id).unwrap();
     let detail = detail(&c, &id, Some(&run)).unwrap();
     assert_eq!(detail.next_check_at, Some(when));

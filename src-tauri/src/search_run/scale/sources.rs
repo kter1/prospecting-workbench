@@ -509,11 +509,9 @@ fn ror_candidate(record: &Value, b: &SearchBrief, target: &str) -> Option<Discov
     // or current ownership is uncertain. Only corroborated rows count.
     let consistent_state = regions::place(state).is_some_and(|place| {
         place.state.eq_ignore_ascii_case(state)
-            && geo["country_subdivision_code"]
-                .as_str()
-                .map_or(true, |code| {
-                    regions::place(code).is_some_and(|coded| coded.state == place.state)
-                })
+            && geo["country_subdivision_code"].as_str().is_none_or(|code| {
+                regions::place(code).is_some_and(|coded| coded.state == place.state)
+            })
     });
     let verified = b.approved
         && b.segments.iter().any(|s| s.id == target)

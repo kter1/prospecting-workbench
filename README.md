@@ -95,7 +95,7 @@ ollama pull qwen3.5:9b
 
 Searching and qualifying work without it.
 
-To build from source you need macOS 13 or later, Node 22+ and Rust 1.80+:
+To build from source you need macOS 13 or later, Node 22+ and Rust 1.97+:
 
 ```sh
 corepack enable

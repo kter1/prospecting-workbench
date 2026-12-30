@@ -5,9 +5,9 @@
 
 use std::path::Path;
 
-use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use sha2::{Digest, Sha256};
+use time::Duration;
 use url::Url;
 use uuid::Uuid;
 
@@ -437,7 +437,7 @@ pub(super) fn migrate_prompt_first_data(connection: &Connection) -> AppResult<()
 }
 
 pub fn now() -> String {
-    Utc::now().to_rfc3339()
+    crate::dates::stamp(time::OffsetDateTime::now_utc())
 }
 
 pub fn normalize_domain(value: &str) -> Option<String> {

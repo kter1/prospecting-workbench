@@ -168,8 +168,8 @@ export function SettingsView({
       <section className="panel span-2">
         <h2>Optional local search</h2>
         <p>
-          SearXNG is never required. Add a base URL only if you operate your own instance; clearing
-          it disables the adapter.
+          SearXNG receives your search terms. Use your own local instance or a trusted HTTPS
+          server. Clear the address to disable it.
         </p>
         <div className="inline-form">
           <input

@@ -40,13 +40,13 @@ pub struct SearchQualification {
 }
 
 pub(crate) fn current(item: &crate::models::Evidence) -> bool {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     item.freshness == "fresh"
-        && chrono::DateTime::parse_from_rfc3339(&item.retrieved_at)
-            .is_ok_and(|when| when >= now - chrono::Duration::days(30) && when <= now)
+        && crate::dates::parse(&item.retrieved_at)
+            .is_ok_and(|when| when >= now - time::Duration::days(30) && when <= now)
         && item.quality_flags.iter().all(|flag| {
             if let Some(expiry) = flag.strip_prefix("expires=") {
-                return chrono::DateTime::parse_from_rfc3339(expiry).is_ok_and(|date| date > now);
+                return crate::dates::parse(expiry).is_ok_and(|date| date > now);
             }
             !matches!(
                 flag.as_str(),
@@ -210,13 +210,12 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
     // an earlier, superseded excerpt must not hide a newer page or block a
     // match, and a policy older than a week needs to be rechecked.
     let tv = signals::is_tv_search(brief);
-    let cutoff =
-        chrono::Utc::now() - chrono::Duration::days(if invitation_search(brief) { 7 } else { 30 });
+    let cutoff = time::OffsetDateTime::now_utc()
+        - time::Duration::days(if invitation_search(brief) { 7 } else { 30 });
     let eligible = |row: &crate::models::Evidence| {
         row.account_id == package.account.id
             && current(row)
-            && chrono::DateTime::parse_from_rfc3339(&row.retrieved_at)
-                .is_ok_and(|seen| seen >= cutoff)
+            && crate::dates::parse(&row.retrieved_at).is_ok_and(|seen| seen >= cutoff)
     };
     let mut filtered;
     let package = if package.evidence.iter().all(eligible) {
@@ -1500,7 +1499,8 @@ mod tests {
             .push("expires=2000-01-01T00:00:00Z".into());
         assert_ne!(assess_for_search(&p, &brief).state, "qualified");
         assert!(has_business_contact(&p));
-        p.evidence[1].retrieved_at = (chrono::Utc::now() - chrono::Duration::days(31)).to_rfc3339();
+        p.evidence[1].retrieved_at =
+            crate::dates::stamp(time::OffsetDateTime::now_utc() - time::Duration::days(31));
         assert!(!has_business_contact(&p));
     }
 

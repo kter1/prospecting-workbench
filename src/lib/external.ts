@@ -1,14 +1,8 @@
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { invoke } from "@tauri-apps/api/core";
 
-/**
- * Open a public URL in the user's browser, surfacing any refusal.
- *
- * Every call site used to be `void openUrl(...)`, which discards the promise.
- * When the opener capability rejected a URL the click did nothing at all and
- * reported nothing, which is indistinguishable from a dead button.
- */
+/** The desktop command accepts only validated public web links. */
 export function openExternal(url: string, onError: (message: string) => void) {
-  void openUrl(url).catch((reason) => {
-    onError(`Could not open ${url}. ${String(reason)}`);
+  void invoke("open_public_url", { url }).catch(() => {
+    onError("Could not open this link. Check that it is a public web address.");
   });
 }

@@ -4,7 +4,7 @@ Prospecting Workbench accepts changes that preserve its free, local-first, evide
 
 ## Setup
 
-1. Install Node.js 22+, pnpm 11+, Rust, and the Tauri prerequisites for macOS.
+1. Install Node.js 22+, pnpm 11+, Rust 1.97+, and the Tauri prerequisites for macOS.
 2. Run `pnpm install`.
 3. Run `pnpm check` before opening a change. It lints, runs both test suites and builds. `pnpm format` applies formatting.
 

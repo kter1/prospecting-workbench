@@ -258,7 +258,7 @@ async fn produce(
         let now = db::now();
         let Some(index) = queue
             .iter()
-            .position(|(_, task)| task.retry_at.as_ref().map_or(true, |date| date <= &now))
+            .position(|(_, task)| task.retry_at.as_ref().is_none_or(|date| date <= &now))
         else {
             let pending = state.connection()?.query_row(
                 "SELECT EXISTS(SELECT 1 FROM search_run_accounts

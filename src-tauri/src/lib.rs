@@ -1,6 +1,7 @@
 mod adapters;
 mod catalog;
 mod commands;
+mod dates;
 mod db;
 mod error;
 #[cfg(test)]
@@ -39,6 +40,14 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{AppError, AppResult};
 use crate::models::*;
+
+#[tauri::command]
+fn open_public_url(url: String) -> AppResult<()> {
+    let url = url::Url::parse(&url)?;
+    safety::validate_url(&url)?;
+    open::that_detached(url.as_str())?;
+    Ok(())
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -151,6 +160,7 @@ impl AppState {
 
 fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
+        .no_proxy()
         .user_agent(concat!(
             "ProspectingWorkbenchBot/",
             env!("CARGO_PKG_VERSION"),
@@ -172,7 +182,7 @@ pub(crate) fn build_client() -> reqwest::Result<Client> {
 
 /// The client for Ollama and a user-configured SearXNG, both on this machine.
 pub(crate) fn build_local_client() -> reqwest::Result<Client> {
-    client_builder().no_proxy().build()
+    client_builder().build()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -181,8 +191,6 @@ pub fn run() {
     #[cfg(feature = "native-e2e")]
     let builder = native_test::configure(builder);
     builder
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             #[cfg(feature = "native-e2e")]
             let state = native_test::state(app)?;
@@ -226,6 +234,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            open_public_url,
             #[cfg(feature = "native-e2e")]
             native_test::e2e_report,
             projects::list_projects,

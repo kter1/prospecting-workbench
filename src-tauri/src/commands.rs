@@ -688,7 +688,7 @@ pub(crate) async fn export_data(state: Project) -> AppResult<String> {
     let path = export_dir.join(format!(
         "prospects-{}-{}-{}.jsonl",
         state.project_id,
-        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        crate::dates::filename(),
         uuid::Uuid::new_v4()
     ));
     use std::io::Write;
@@ -740,7 +740,7 @@ pub(crate) async fn export_diagnostics(state: Project) -> AppResult<String> {
     std::fs::create_dir_all(&export_dir)?;
     let path = export_dir.join(format!(
         "prospecting-diagnostics-{}.json",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+        crate::dates::filename()
     ));
     std::fs::write(&path, serde_json::to_vec_pretty(&payload)?)?;
     Ok(path.to_string_lossy().into_owned())
