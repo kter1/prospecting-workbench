@@ -17,7 +17,103 @@
 //! deterministically. The model never scores a candidate.
 
 use crate::catalog;
-use crate::models::QualificationRule;
+use crate::models::{QualificationRule, SearchBrief};
+
+pub(crate) mod producer_sites;
+pub use producer_sites::lane as tv_policy_lane;
+
+/// This search is about permission to approach a producer, independent of
+/// whether the writer has, or is seeking, representation.
+pub const TV_SEGMENT: &str = "tv_production";
+
+pub fn is_tv_query(query: &str) -> bool {
+    let text = crate::matcher::Text::new(query);
+    let mentions = |terms: &[&str]| terms.iter().any(|term| text.mentions(term));
+    mentions(&[
+        "production company",
+        "production house",
+        "producer",
+        "studio",
+    ]) && mentions(&["tv", "television", "pilot", "series"])
+        && mentions(&[
+            "query",
+            "pitch",
+            "submission",
+            "submit",
+            "unsolicited",
+            "logline",
+        ])
+}
+
+pub fn is_tv_search(brief: &SearchBrief) -> bool {
+    (is_tv_query(&brief.query) || brief.positive_signals.iter().any(|r| r.id == "tv_queries"))
+        && brief.segments.iter().any(|item| item.id == TV_SEGMENT)
+}
+
+/// These terms direct the crawler to policy pages. Their presence alone
+/// never grants permission. The policy checks run in qualification/tv.rs.
+pub fn tv_rules() -> Vec<QualificationRule> {
+    [
+        (
+            "tv_queries",
+            "Open queries from writers",
+            &[
+                "queries",
+                "query letters",
+                "unsolicited",
+                "open call",
+                "accept pitches",
+            ][..],
+        ),
+        (
+            "tv_format",
+            "Television projects",
+            &[
+                "television",
+                "tv series",
+                "tv shows",
+                "tv pilots",
+                "episodic",
+            ],
+        ),
+        (
+            "tv_route",
+            "Official query email or form",
+            &[
+                "submission form",
+                "pitch form",
+                "query form",
+                "email queries",
+                "send queries",
+                "submissions",
+            ],
+        ),
+        (
+            "tv_restriction",
+            "Check for eligibility restrictions",
+            &[
+                "closed",
+                "agent only",
+                "referral",
+                "represented",
+                "deadline",
+                "invitation only",
+                "no unsolicited",
+            ],
+        ),
+    ]
+    .into_iter()
+    .map(|(id, label, terms)| QualificationRule {
+        id: id.into(),
+        label: label.into(),
+        component: "signal".into(),
+        keywords: terms.iter().map(|term| term.to_string()).collect(),
+        points: if id == "tv_restriction" { 0 } else { 1 },
+        hard_gate: id != "tv_restriction",
+        origin: "pack".into(),
+    })
+    .collect()
+}
 
 pub struct RuleTemplate {
     pub id: &'static str,
@@ -44,6 +140,8 @@ pub const RULE_TEMPLATES: &[RuleTemplate] = &[
     RuleTemplate { id: "hiring", label: "Relevant hiring activity", keywords: &["we are hiring", "open positions", "job openings"], points: 40, component: "signal" },
     RuleTemplate { id: "expansion", label: "Expansion activity", keywords: &["new location", "expanded", "now serving"], points: 45, component: "signal" },
     RuleTemplate { id: "recent_launch", label: "Recent product or service launch", keywords: &["launched", "introducing", "now offering"], points: 35, component: "signal" },
+    // ---- Client scheduling ----
+    RuleTemplate { id: "walk_in_intake", label: "Accepts walk-ins or checks same-day availability", keywords: &[r#""walk ins welcome""#, r#""walk ins are welcome""#, r#""walk ins accepted""#, r#""accept walk ins""#, r#""take walk ins""#, r#""walk in availability""#, r#""walk in basis""#], points: PACK_RULE_POINTS, component: "signal" },
     // ---- Workforce ----
     RuleTemplate { id: "hourly_hiring", label: "Hiring hourly or front-line staff", keywords: &["now hiring", "we are hiring", "open positions", "job openings", "hiring servers", "hiring cooks", "hiring drivers", "hiring technicians", "apply online", "immediate openings"], points: PACK_RULE_POINTS, component: "signal" },
     RuleTemplate { id: "shift_workforce", label: "Shift-based or hourly workforce", keywords: &["shifts", "hourly", "\"part time\"", "\"full time\"", "team members", "crew members", "weekly pay", "flexible scheduling", "tip pool"], points: PACK_RULE_POINTS, component: "signal" },
@@ -106,9 +204,29 @@ pub struct Pack {
     pub rules: &'static [&'static str],
 }
 
+const CLIENT_BOOKING: &[&str] = &[
+    "appointment scheduling",
+    "appointment scheduler",
+    "booking scheduling",
+    "booking scheduler",
+    "appointment booking",
+    "appointment software",
+    "schedule appointments",
+    "scheduling appointments",
+    "book appointments",
+    "booking appointments",
+    "booking software",
+    "booking system",
+    "online booking",
+    "client scheduling",
+    "patient scheduling",
+    "customer scheduling",
+];
+
 #[rustfmt::skip]
 pub const PACKS: &[Pack] = &[
     Pack { id: "voice", label: "phone and intake", triggers: &["voice", "phone", "call", "calls", "answering", "receptionist", "intake", "call center"], outcome: "Capture and route valuable inbound calls more consistently.", personas: &["Owner", "General Manager", "Operations", "Office Manager", "Intake", "Dispatch"], rules: &["after_hours", "call_first", "appointment", "intake_hiring", "multiple_locations"] },
+    Pack { id: "client_booking", label: "client appointment scheduling", triggers: CLIENT_BOOKING, outcome: "Coordinate scheduled appointments and walk-in demand.", personas: &["Owner", "General Manager", "Office Manager", "Front Desk"], rules: &["appointment", "walk_in_intake"] },
     Pack { id: "workforce", label: "payroll, scheduling and HR", triggers: &["payroll", "scheduling", "shift", "shifts", "workforce", "hr", "hris", "timekeeping", "time tracking", "time clock", "employee scheduling", "human resources"], outcome: "Pay, schedule and manage an hourly workforce with less manual effort.", personas: &["Owner", "General Manager", "Operations", "HR", "Office Manager", "Controller"], rules: &["hourly_hiring", "shift_workforce", "multiple_locations", "benefits_offered"] },
     Pack { id: "commerce", label: "point of sale, ordering and payments", triggers: &["pos", "point of sale", "payments", "payment processing", "online ordering", "ordering", "merchant services", "card processing", "kiosk", "loyalty"], outcome: "Take orders and payments across every channel with less friction.", personas: &["Owner", "General Manager", "Operations"], rules: &["online_ordering", "in_person_sales", "loyalty", "multiple_locations"] },
     Pack { id: "marketing", label: "marketing, SEO and reputation", triggers: &["marketing", "seo", "advertising", "ads", "reviews", "reputation", "social media", "lead generation", "branding", "google ads"], outcome: "Win more customers from search, reviews and advertising.", personas: &["Owner", "Marketing Manager", "General Manager"], rules: &["reviews_reliance", "online_booking", "promotions", "expansion"] },
@@ -126,13 +244,25 @@ pub const PACKS: &[Pack] = &[
 /// first, so the dominant theme of the request leads.
 pub fn match_packs(query: &str) -> Vec<&'static Pack> {
     let normalized = catalog::normalize(query);
+    // Scheduling by itself is ambiguous. An explicit booking product should
+    // not introduce HR rules unless the offer also names workforce needs.
+    let client_booking = CLIENT_BOOKING
+        .iter()
+        .any(|term| catalog::contains_word(&normalized, term));
     let mut scored = PACKS
         .iter()
         .filter_map(|pack| {
+            // The phone pack already tests client appointments.
+            if pack.id == "client_booking" && catalog::contains_word(&normalized, "receptionist") {
+                return None;
+            }
             let hits = pack
                 .triggers
                 .iter()
-                .filter(|trigger| catalog::contains_word(&normalized, trigger))
+                .filter(|&&trigger| {
+                    !(client_booking && pack.id == "workforce" && trigger == "scheduling")
+                        && catalog::contains_word(&normalized, trigger)
+                })
                 .count();
             (hits > 0).then_some((hits, pack))
         })
@@ -352,6 +482,58 @@ mod tests {
             "pos is not a substring match"
         );
         assert!(ids("I want representation as a screenwriter").contains(&"representation"));
+    }
+
+    #[test]
+    fn appointment_software_uses_two_separate_customer_workflows() {
+        for offer in [
+            "I sell appointment scheduling software to tattoo shops",
+            "Online booking software for salons",
+            "Patient scheduling for clinics",
+        ] {
+            let packs = match_packs(offer);
+            assert_eq!(packs.len(), 1);
+            assert_eq!(packs[0].rules, ["appointment", "walk_in_intake"]);
+        }
+        let supports = |id: &str, line: &str| {
+            let rule = rule_from_template(template(id).unwrap(), "pack");
+            crate::qualification::supporting_statement(
+                id,
+                &rule.keywords,
+                line,
+                &crate::matcher::Text::new(line),
+            )
+            .is_some()
+        };
+        assert!(supports("appointment", "Request an appointment"));
+        assert!(supports("walk_in_intake", "Call for walk-in availability."));
+        assert!(!supports(
+            "walk_in_intake",
+            "Book an appointment online today."
+        ));
+        assert!(!supports("walk_in_intake", "We do not accept walk-ins."));
+        assert!(!supports("appointment", "Walk-ins welcome daily."));
+    }
+
+    #[test]
+    fn staff_scheduling_and_phone_intake_keep_their_own_rules() {
+        for offer in [
+            "Employee scheduling software",
+            "Shift scheduling for restaurants",
+        ] {
+            let packs = match_packs(offer);
+            assert_eq!(packs.len(), 1);
+            assert_eq!(packs[0].id, "workforce");
+        }
+        for offer in [
+            "AI receptionist for plumbers",
+            "AI receptionist with appointment scheduling",
+        ] {
+            let packs = match_packs(offer);
+            assert_eq!(packs.len(), 1);
+            assert_eq!(packs[0].id, "voice");
+            assert!(!packs[0].rules.contains(&"walk_in_intake"));
+        }
     }
 
     #[test]

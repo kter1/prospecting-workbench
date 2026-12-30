@@ -43,7 +43,13 @@ export function DraftSetupDialog({
         </p>
         <div className="form-grid">
           <label className="span-2">
-            Offer
+            {readiness.tvQuery ? "Series premise for the written query" : "Offer"}
+            {readiness.tvQuery && (
+              <span className="muted">
+                Write a brief logline in your own words. It will appear in the message body. Check
+                the producer’s instructions and leave out files and links.
+              </span>
+            )}
             <textarea
               required
               value={play.offer}

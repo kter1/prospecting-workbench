@@ -84,10 +84,8 @@ pub fn due_for_daily_scan(connection: &Connection) -> AppResult<bool> {
         )
         .optional()?;
     let due = last
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-        .map_or(true, |timestamp| {
-            timestamp < Utc::now() - Duration::hours(20)
-        });
+        .and_then(|value| crate::dates::parse(&value).ok())
+        .is_none_or(|timestamp| timestamp < time::OffsetDateTime::now_utc() - Duration::hours(20));
     Ok(due)
 }
 
@@ -140,17 +138,9 @@ pub fn get_job(connection: &Connection, job_id: &str) -> AppResult<ResearchJob> 
         .ok_or_else(|| AppError::Message("Local job not found.".into()))
 }
 
-pub fn latest_search_state(connection: &Connection, account_id: &str) -> AppResult<Option<String>> {
-    connection.query_row(
-        "SELECT ra.state FROM search_run_accounts ra JOIN search_runs r ON r.id=ra.search_run_id WHERE ra.account_id=?1 ORDER BY r.started_at DESC LIMIT 1",
-        params![account_id],
-        |row| row.get(0),
-    ).optional().map_err(AppError::from)
-}
-
 pub fn recover_interrupted_jobs(connection: &Connection) -> AppResult<usize> {
     Ok(connection.execute(
-        "UPDATE jobs SET status='pending' WHERE status='running'",
+        "UPDATE jobs SET status=CASE WHEN kind IN ('quick_crawl','watch','deep_check') THEN 'failed' ELSE 'pending' END WHERE status='running' OR (status='pending' AND kind IN ('quick_crawl','watch','deep_check'))",
         [],
     )?)
 }

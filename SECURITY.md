@@ -2,13 +2,39 @@
 
 ## Data boundary
 
-Prospecting data is stored only in the local SQLite application database. There is no application server, account system, telemetry, cloud sync, or hosted inference. Exports are written to a local `exports` directory and may contain sensitive sales research; users must protect them accordingly.
+Projects and shared company evidence live in local SQLite files. Public research
+makes network requests. There is no hosted inference, telemetry or cloud sync.
+On Unix, startup restricts the active workspace, project folders and SQLite
+files, including existing journals, to the owner. The directory mode is 0700
+and the file mode is 0600. These permissions do not encrypt the data.
+
+Contact exports and diagnostics go to the app’s `exports` folder. Full project
+backups go to the separate `Prospecting Workbench Backups` folder beside the
+app data folder. New export files use the same owner-only permissions.
+Diagnostics include platform and version information, counts and local model
+availability. They exclude records, job text, addresses, model messages and URLs.
+Backups, contact files, legacy workspaces and private evaluation runs can
+retain identifying information after a project is cleared. Review and remove
+unneeded copies separately. Protect backups with encrypted storage.
+
+Live evaluation in CI discards evaluator output and publishes only validated
+numeric counts and durations after success. Keep all raw evaluation files
+out of issues, releases and shared folders.
 
 ## Web content boundary
 
 The crawler accepts only public HTTP/HTTPS content on standard ports. It blocks credentials in URLs, local/special hosts, private and non-routable IPs, unsafe redirects, active content, unsupported media, and responses over 2 MB. Redirect targets are revalidated. Robots exclusions and `Retry-After` are honored, and robots.txt is always read before the pages it governs. Raw markup is used only to fingerprint known technologies from attribute values and is then discarded. Sanitized page text (active and hidden content removed, at most 160 lines) is cached locally for 24 hours of reuse and purged after 7 days or with its account, so repeat searches and re-scoring need no new requests. Cached text is used only for deterministic matching and is never sent to the model.
 
-DNS rebinding is closed at the connection. The client that reaches public hosts takes its addresses from one resolver (`PublicOnlyResolver` in `safety.rs`), which refuses a lookup if any answer is private or non-routable, so the addresses that pass the check are the addresses connected to; there is no second resolution to disagree with the first. A test resolves a hostname to a local listener and asserts the listener never sees a connection. One limit remains: if an HTTP proxy is configured through environment variables, the proxy resolves destination hosts and this guard cannot see its answers.
+The public client uses a resolver that refuses a lookup if any address is
+private or non-routable. The crawler connects to the validated addresses.
+Both clients ignore environment proxies so a proxy cannot resolve destinations
+for them. Networks that require a proxy may block discovery.
+
+Optional SearXNG receives queries. The app checks the configured origin before
+saving and before use. Only loopback accepts HTTP. Remote instances require
+HTTPS. Embedded credentials, paths, query strings and fragments are rejected.
+Manually opened browser links pass the public URL checks on scheme, host,
+credentials and port. The user's browser handles its own DNS and redirects.
 
 Ollama and a configured loopback SearXNG are narrow, explicit exceptions, reached through a separate client that is never given a URL taken from fetched content. Its result URLs still pass the public-URL validator before import.
 

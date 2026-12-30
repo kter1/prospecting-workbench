@@ -79,6 +79,7 @@ fn parse_sec(payload: &Value, query: &str) -> Vec<DiscoveryResult> {
                 reason: format!("SEC registrant {ticker} · CIK {cik:010}"),
                 source_url,
                 source_external_id: Some(format!("{cik:010}")),
+                provenance: None,
                 business_phone: None,
                 location: None,
                 identity_confidence: Some("high".into()),
@@ -135,6 +136,7 @@ fn parse_usaspending(payload: &Value) -> Vec<DiscoveryResult> {
                 reason: "Matched a public federal-award recipient record.".into(),
                 source_url,
                 source_external_id: hash.map(str::to_owned),
+                provenance: None,
                 business_phone: None,
                 location: None,
                 identity_confidence: Some("high".into()),
@@ -156,6 +158,26 @@ pub fn is_loopback_endpoint(endpoint: &Url) -> bool {
     })
 }
 
+fn validate_search_endpoint(url: &Url) -> AppResult<()> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+        || (!is_loopback_endpoint(url) && url.scheme() != "https")
+    {
+        return Err(AppError::Message(
+            "Use a bare HTTPS origin without credentials. HTTP is allowed only on this computer."
+                .into(),
+        ));
+    }
+    if !is_loopback_endpoint(url) {
+        validate_url(url)?;
+    }
+    Ok(())
+}
+
 async fn discover_searxng(
     client: &Client,
     configured: Option<String>,
@@ -166,9 +188,7 @@ async fn discover_searxng(
         .ok_or_else(|| AppError::Message("Configure a SearXNG URL in Settings first.".into()))?;
     let mut endpoint = Url::parse(&configured)?;
     // A loopback SearXNG URL is an explicit, scoped exception. It is never accepted by the crawler.
-    if !is_loopback_endpoint(&endpoint) {
-        validate_url(&endpoint)?;
-    }
+    validate_search_endpoint(&endpoint)?;
     endpoint.set_path("/search");
     endpoint.set_query(None);
     endpoint
@@ -219,6 +239,7 @@ fn parse_searxng(payload: &Value) -> Vec<DiscoveryResult> {
                     .collect(),
                 source_url,
                 source_external_id: None,
+                provenance: None,
                 business_phone: None,
                 location: None,
                 identity_confidence: Some(if domain.is_some() { "medium" } else { "low" }.into()),
@@ -839,6 +860,11 @@ pub(crate) fn parse_overpass_elements(
                 ),
                 source_url: format!("https://www.openstreetmap.org/{element_type}/{id}"),
                 source_external_id: Some(format!("{element_type}/{id}")),
+                provenance: Some(serde_json::json!({
+                    "category": matched_category,
+                    "phoneIndependent":city.is_some() && state.is_some() && tags.get("source:phone").and_then(Value::as_str).is_some_and(|s|s=="survey"),
+                    "phoneOrigin":"OpenStreetMap survey"
+                })),
                 business_phone: phone,
                 location: Some(location),
                 identity_confidence: Some("medium".into()),
@@ -898,11 +924,7 @@ pub fn set_searxng_url(connection: &Connection, value: &str) -> AppResult<String
         return Ok(String::new());
     }
     let parsed = Url::parse(value)?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(AppError::Message(
-            "SearXNG must be an HTTP or HTTPS base URL.".into(),
-        ));
-    }
+    validate_search_endpoint(&parsed)?;
     connection.execute(
         "INSERT INTO settings(key,value) VALUES('searxng_url',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![value],
@@ -1102,6 +1124,7 @@ mod tests {
                     reason: String::new(),
                     source_url: format!("https://www.openstreetmap.org/node/{index}"),
                     source_external_id: None,
+                    provenance: None,
                     business_phone: None,
                     location: None,
                     identity_confidence: None,
@@ -1445,6 +1468,7 @@ mod tests {
             reason: String::new(),
             source_url: String::new(),
             source_external_id: None,
+            provenance: None,
             business_phone: None,
             location: Some("Philadelphia metro, Pennsylvania, United States".into()),
             identity_confidence: None,
@@ -1514,6 +1538,26 @@ mod tests {
         let parsed = parse_usaspending(&flat);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].source_url, "https://www.usaspending.gov/search");
+    }
+
+    #[test]
+    fn search_services_require_a_credential_free_secure_origin_or_loopback() {
+        for origin in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "https://search.example",
+        ] {
+            validate_search_endpoint(&Url::parse(origin).unwrap()).unwrap();
+        }
+        for origin in [
+            "http://search.example",
+            "https://search.example/?key=test",
+            "http://user@localhost",
+            "https://[fc00::1]",
+            "file:///",
+        ] {
+            assert!(validate_search_endpoint(&Url::parse(origin).unwrap()).is_err());
+        }
     }
 
     #[test]

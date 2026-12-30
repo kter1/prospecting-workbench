@@ -170,7 +170,7 @@ pub fn permanently_delete_accounts(
     }
     for run_id in affected_runs {
         transaction.execute(
-            "UPDATE search_runs SET candidate_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1),strong_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND result_tier='strong'),near_match_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND result_tier='near_match') WHERE id=?1",
+            "UPDATE search_runs SET candidate_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0),strong_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND result_tier='strong'),near_match_count=(SELECT count(*) FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND result_tier='near_match') WHERE id=?1",
             params![run_id],
         )?;
     }
@@ -195,7 +195,209 @@ pub fn import_accounts(
     list_accounts(connection)
 }
 
-pub(super) fn import_seed(transaction: &Transaction<'_>, seed: AccountSeed) -> AppResult<()> {
+/// Different offices, franchisees and tenants can share a site. A record ID
+/// scoped to its publisher is strong evidence. A domain, or a name without
+/// any website, is never sufficient by itself.
+pub(super) fn match_account(
+    connection: &Connection,
+    name: &str,
+    domain: Option<&str>,
+    website: Option<&str>,
+    location: Option<&str>,
+    identity: Option<(&str, Option<&str>, &str)>,
+    phone: Option<&str>,
+) -> AppResult<Option<String>> {
+    let (source, record, url) = identity.unwrap_or_default();
+    let record = record.filter(|id| !id.is_empty());
+    let counterpart = match source {
+        crate::overture::SOURCE => Some("OpenStreetMap"),
+        "OpenStreetMap" => Some(crate::overture::SOURCE),
+        _ => None,
+    };
+    // IN is a semijoin: a domain, ID and URL pointing at the same account
+    // produce a single candidate. Only distinct account IDs can tie.
+    let mut statement = connection.prepare_cached(
+        "SELECT a.id,a.name,a.domain,a.website_url,a.location,
+            EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id
+              AND s.source_name=?2 AND s.source_external_id=?3),
+            EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id AND
+              s.source_name=?2 AND s.source_record_url=?4 AND ?4<>''
+              AND (s.source_external_id IS NULL OR ?3 IS NULL OR s.source_external_id=?3)),
+            EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id
+              AND s.source_name=?2 AND s.source_external_id<>?3),
+            ?5 IS NOT NULL AND EXISTS(SELECT 1 FROM discovery_locations d WHERE d.account_id=a.id AND d.phone<>?5),
+            EXISTS(SELECT 1 FROM source_identities s WHERE s.account_id=a.id AND s.source_name=?6)
+         FROM accounts a WHERE a.id IN (
+            SELECT id FROM accounts WHERE domain=?1
+            UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_external_id=?3
+            UNION ALL SELECT account_id FROM source_identities WHERE source_name=?2 AND source_record_url=?4 AND ?4<>''
+            AND (?3 IS NULL OR source_external_id IS NULL))",
+    )?;
+    let mut rows = statement.query(params![domain, source, record, url, phone, counterpart])?;
+    let mut best = None;
+    let mut priority = 0;
+    while let Some(row) = rows.next()? {
+        let prior_name: String = row.get(1)?;
+        let prior_domain: Option<String> = row.get(2)?;
+        let prior_site: Option<String> = row.get(3)?;
+        let prior_location: Option<String> = row.get(4)?;
+        let same_record: bool = row.get(5)?;
+        let same_url: bool = row.get(6)?;
+        let other_record: bool = row.get(7)?;
+        let conflicts = |a: Option<&str>, b: Option<&str>| {
+            a.zip(b)
+                .is_some_and(|(a, b)| !a.trim().eq_ignore_ascii_case(b.trim()))
+        };
+        if conflicts(prior_domain.as_deref(), domain) || (!same_record && row.get::<_, bool>(8)?) {
+            continue;
+        }
+        // A provider's distinct places are distinct offices. Shared domains
+        // are reversible grouping hints, not a reason to collapse records.
+        let cross_map = row.get::<_, bool>(9)?;
+        let same_map_location = cross_map
+            && (!other_record || same_record)
+            && prior_location
+                .as_deref()
+                .zip(location)
+                .is_some_and(|(a, b)| {
+                    local_address(a).is_some_and(|city| Some(city) == local_address(b))
+                });
+        let same_operator = same_map_location
+            && domain == prior_domain.as_deref()
+            && domain.is_some_and(company_host)
+            && prior_site.as_deref().zip(website).is_some_and(|(a, b)| {
+                site_identity(a).is_some_and(|site| Some(site) == site_identity(b))
+            })
+            && business_name_key(&prior_name.replace('&', " and "))
+                == business_name_key(&name.replace('&', " and "));
+        if !same_operator
+            && (conflicts(prior_location.as_deref(), location) || (!same_record && other_record))
+        {
+            continue;
+        }
+        let score = if same_record {
+            3
+        } else if same_url && (record.is_some() || prior_name.eq_ignore_ascii_case(name)) {
+            2
+        } else if same_operator
+            || !cross_map
+                && (identity.is_none()
+                    || prior_location
+                        .as_deref()
+                        .and_then(local_address)
+                        .zip(location.and_then(local_address))
+                        .is_some_and(|(a, b)| a == b))
+                && domain.is_some_and(company_host)
+                && prior_name.eq_ignore_ascii_case(name)
+                && prior_site
+                    .as_deref()
+                    .zip(website)
+                    .is_none_or(|(a, b)| site_identity(a) == site_identity(b))
+        {
+            1
+        } else {
+            continue;
+        };
+        if score > priority {
+            best = Some(row.get(0)?);
+            priority = score;
+        } else if score == priority {
+            best = None; // Do not choose an arbitrary branch on a tie.
+        }
+    }
+    Ok(best)
+}
+
+// Only compare an explicit city and state. Metro aliases and a matching
+// state alone cannot establish that two branches are in the same city.
+pub(super) fn local_address(location: &str) -> Option<(String, &'static str)> {
+    let mut parts = location.rsplit(',').map(str::trim);
+    let mut state = parts.next()?;
+    if matches!(
+        state.to_ascii_lowercase().as_str(),
+        "united states" | "united states of america" | "usa" | "us"
+    ) {
+        state = parts.next()?;
+    }
+    let full = crate::regions::place(state)?.state;
+    if state.len() != 2 && !state.eq_ignore_ascii_case(full) {
+        return None;
+    }
+    let city = parts.next()?.to_lowercase();
+    if parts.next().is_some() || city.is_empty() {
+        return None;
+    }
+    if city.ends_with(" metro") {
+        return None;
+    }
+    let expanded = city
+        .strip_prefix("mt. ")
+        .or_else(|| city.strip_prefix("mt "))
+        .map_or_else(|| city.to_string(), |suffix| format!("mount {suffix}"));
+    Some((expanded, full))
+}
+
+pub(super) fn business_name_key(name: &str) -> String {
+    let mut words = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    while words.len() > 1
+        && matches!(
+            words.last().map(String::as_str),
+            Some(
+                "inc" | "incorporated" | "llc" | "corp" | "corporation" | "company" | "co" | "ltd"
+            )
+        )
+    {
+        words.pop();
+    }
+    words.concat()
+}
+
+pub(super) fn company_host(domain: &str) -> bool {
+    ![
+        "google.com",
+        "facebook.com",
+        "instagram.com",
+        "linkedin.com",
+        "yelp.com",
+        "business.site",
+        "wixsite.com",
+        "weebly.com",
+        "godaddysites.com",
+        "wordpress.com",
+        "blogspot.com",
+        "square.site",
+        "squarespace.com",
+        "github.io",
+        "linktr.ee",
+        "webflow.io",
+        "myshopify.com",
+    ]
+    .iter()
+    .any(|host| domain == *host || domain.strip_suffix(host).is_some_and(|p| p.ends_with('.')))
+}
+
+fn site_identity(value: &str) -> Option<String> {
+    let url = Url::parse(value).ok()?;
+    // Preserve route and tenant IDs, but ignore marketing attribution.
+    let query = url.query_pairs().filter(|(key, _)| {
+        !key.starts_with("utm_") && !matches!(key.as_ref(), "gclid" | "fbclid" | "msclkid")
+    });
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(query)
+        .finish();
+    Some(format!(
+        "{}{}?{}",
+        url.host_str()?.trim_start_matches("www."),
+        url.path().trim_end_matches('/'),
+        query
+    ))
+}
+
+pub(crate) fn import_seed(transaction: &Transaction<'_>, seed: AccountSeed) -> AppResult<String> {
     let candidate_domain = seed
         .domain
         .as_deref()
@@ -230,29 +432,37 @@ pub(super) fn import_seed(transaction: &Transaction<'_>, seed: AccountSeed) -> A
             "Each seed needs a company name plus a valid public domain or URL.".into(),
         ));
     }
-    let existing_id: Option<String> = if let Some(item) = domain.as_ref() {
-        transaction
-            .query_row(
-                "SELECT id FROM accounts WHERE domain=?1",
-                params![item],
-                |row| row.get(0),
-            )
-            .optional()
-    } else {
-        transaction
-            .query_row(
-                "SELECT id FROM accounts WHERE domain IS NULL AND name=?1 COLLATE NOCASE",
-                params![name],
-                |row| row.get(0),
-            )
-            .optional()
-    }?;
+    if website_url
+        .as_deref()
+        .is_some_and(|url| normalize_public_url(url).is_none())
+        || (domain.is_none() && !is_public_index)
+        || (is_public_index
+            && seed
+                .website_url
+                .as_deref()
+                .and_then(normalize_public_url)
+                .is_none())
+    {
+        return Err(AppError::Message(
+            "Each seed needs a valid public domain or URL.".into(),
+        ));
+    }
+    let record = seed.website_url.as_deref().filter(|_| is_public_index);
+    let existing_id = match_account(
+        transaction,
+        &name,
+        domain.as_deref(),
+        website_url.as_deref(),
+        None,
+        record.map(|url| ("user_record", None, url)),
+        None,
+    )?;
     let account_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let timestamp = now();
     transaction.execute(
         "INSERT INTO accounts(id,name,domain,website_url,status,created_at,updated_at,saved_at)
          VALUES(?1,?2,?3,?4,'new',?5,?5,?5)
-         ON CONFLICT(domain) DO UPDATE SET
+         ON CONFLICT(id) DO UPDATE SET
            name=CASE WHEN excluded.name='' THEN accounts.name ELSE excluded.name END,
            website_url=COALESCE(excluded.website_url,accounts.website_url),
            saved_at=COALESCE(accounts.saved_at,excluded.saved_at), updated_at=excluded.updated_at",
@@ -260,7 +470,11 @@ pub(super) fn import_seed(transaction: &Transaction<'_>, seed: AccountSeed) -> A
     )?;
 
     if is_public_index {
-        if let Some(source_url) = seed.website_url.as_deref() {
+        if let Some(source_url) = record {
+            transaction.execute(
+                "INSERT OR IGNORE INTO source_identities(id,account_id,source_name,source_record_url,identity_confidence,created_at)
+                 VALUES(?1,?2,'user_record',?3,'medium',?4)",
+                params![Uuid::new_v4().to_string(),account_id,source_url,timestamp])?;
             upsert_evidence(
                 transaction,
                 &account_id,
@@ -338,7 +552,7 @@ pub(super) fn import_seed(transaction: &Transaction<'_>, seed: AccountSeed) -> A
             params![Uuid::new_v4().to_string(), account_id, person_id, contact.1, contact.0, evidence_id],
         )?;
     }
-    Ok(())
+    Ok(account_id)
 }
 
 pub fn set_outcome(connection: &Connection, account_id: &str, outcome: &str) -> AppResult<()> {

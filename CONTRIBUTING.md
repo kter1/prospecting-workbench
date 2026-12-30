@@ -4,7 +4,7 @@ Prospecting Workbench accepts changes that preserve its free, local-first, evide
 
 ## Setup
 
-1. Install Node.js 22+, pnpm 11+, Rust, and the Tauri prerequisites for macOS.
+1. Install Node.js 22+, pnpm 11+, Rust 1.97+, and the Tauri prerequisites for macOS.
 2. Run `pnpm install`.
 3. Run `pnpm check` before opening a change. It lints, runs both test suites and builds. `pnpm format` applies formatting.
 
@@ -39,6 +39,20 @@ New adapters must fail independently, document rate limits, cap responses, and i
 
 - CI is green on `main`: lint, both test suites, the production build, the macOS job and the dependency audit.
 - The live evaluation has been run against the release commit and `docs/evaluation.md` updated with what it found, including what got worse.
-- `pnpm run eval:golden` reports 100% schema-valid output and zero unsupported prospect-specific claims; publish `artifacts/real-model-golden.txt` with the build. This needs Ollama, so it is run by hand.
+- `pnpm run eval:golden` reports 100% schema-valid output and zero unsupported prospect-specific claims; keep the raw transcript private and share only the counts. This needs Ollama, so it is run by hand.
 - The version is the same in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
-- Pushing the tag `vX.Y.Z` runs the release workflow, which builds the universal macOS app and publishes it with its checksums and SPDX SBOM.
+- Run `pnpm run generate:sbom` and `node scripts/generate-sbom.mjs --check`.
+  The SPDX inventory includes development and platform-specific packages from
+  both lockfiles. The application is the root Cargo package. The inventory
+  does not claim every dependency ships in the binary.
+- Use `bash scripts/build-macos.sh` locally or add `--universal` with both
+  Apple targets installed. Inspect the app with `python3 -B scripts/check_macos.py "path/to/Prospecting Workbench.app"`.
+  Manual and labelled builds verify the package without distributing it.
+- Restrict release tags to trusted maintainers. Configure GitHub Actions secrets
+  `APPLE_CERTIFICATE` (base64 Developer ID Application P12), `APPLE_CERTIFICATE_PASSWORD`,
+  `APPLE_SIGNING_IDENTITY` (full certificate name), `APPLE_ID`, `APPLE_PASSWORD`
+  (app-specific password) and `APPLE_TEAM_ID`. Keep signing material out of Git.
+- A version-matched `vX.Y.Z` tag signs and notarizes the universal bundle.
+  The workflow verifies the stapled ticket and Gatekeeper acceptance again
+  after extracting the ZIP. A separate job publishes the verified archive,
+  SPDX inventory and checksums. Missing credentials or failed checks stop publication.

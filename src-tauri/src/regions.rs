@@ -245,21 +245,65 @@ pub struct Place {
     pub state: &'static str,
 }
 
-/// Locate free text such as "Austin, TX" or "Philadelphia metro, Pennsylvania,
-/// United States" to a metro and state, using the same rules as `resolve`.
-/// `None` for text that names no state, including "United States" on its own.
-pub fn place(text: &str) -> Option<Place> {
-    let normalized = normalize(text);
-    if normalized.is_empty() {
-        return None;
-    }
-    if let Some(metro) = METROS.iter().find(|entry| {
-        contains_word(&normalized, &normalize(entry.label))
+/// A trailing state (including one before a country) takes precedence over
+/// alias collisions such as Portland, ME or Kansas City, KS. "Kansas City"
+/// alone is a metro, not an explicit request for the state of Kansas.
+fn state_suffix(normalized: &str) -> (Option<&'static StateEntry>, &str) {
+    let address = normalized
+        .trim_end_matches("united states of america")
+        .trim_end_matches("united states")
+        .trim_end_matches(" usa")
+        .trim();
+    let last = address.split_whitespace().next_back().unwrap_or_default();
+    let state = STATES
+        .iter()
+        .filter(|s| {
+            last == s.code
+                || address == s.name
+                || address
+                    .strip_suffix(s.name)
+                    .is_some_and(|city| city.ends_with(' '))
+        })
+        .max_by_key(|s| s.name.len());
+    let city = match state {
+        Some(s) => address
+            .trim_end_matches(if last == s.code { s.code } else { s.name })
+            .trim(),
+        None => address,
+    };
+    (state, city)
+}
+
+fn metro_for(normalized: &str) -> Option<&'static MetroEntry> {
+    let (explicit, _) = state_suffix(normalized);
+    METROS.iter().find(|entry| {
+        explicit.is_none_or(|state| {
+            entry
+                .location
+                .ends_with(&format!(", {}, United States", state.display))
+        }) && (contains_word(normalized, &normalize(entry.label))
             || entry
                 .aliases
                 .iter()
-                .any(|alias| contains_word(&normalized, alias))
-    }) {
+                .any(|alias| contains_word(normalized, alias)))
+    })
+}
+
+/// A city without a matching metro box needs separate city evidence when
+/// discovery uses the state as its search area.
+pub(crate) fn requested_city(text: &str) -> Option<String> {
+    let normalized = normalize(text);
+    let (state, city) = state_suffix(&normalized);
+    (state.is_some()
+        && !city.is_empty()
+        && metro_for(&normalized).is_none()
+        && !matches!(city, "state of" | "us" | "usa" | "united states"))
+    .then(|| city.to_owned())
+}
+
+pub fn place(text: &str) -> Option<Place> {
+    let normalized = normalize(text);
+    if let Some(metro) = metro_for(&normalized) {
         let state = STATES.iter().find(|entry| {
             metro
                 .location
@@ -270,19 +314,14 @@ pub fn place(text: &str) -> Option<Place> {
             state: state.display,
         });
     }
-    // "Cherry Hill, NJ, United States": the state code is the last token once
-    // the country is set aside. Without this a New Jersey dentist had no
-    // placeable state and was listed in a Pennsylvania search.
-    let without_country = normalized
-        .trim_end_matches("united states of america")
-        .trim_end_matches("united states")
-        .trim_end_matches(" usa")
-        .trim();
-    let last_token = without_country.split(' ').next_back().unwrap_or_default();
-    STATES
-        .iter()
-        .filter(|entry| contains_word(&normalized, entry.name) || last_token == entry.code)
-        .max_by_key(|entry| entry.name.len())
+    state_suffix(&normalized)
+        .0
+        .or_else(|| {
+            STATES
+                .iter()
+                .filter(|entry| contains_word(&normalized, entry.name))
+                .max_by_key(|entry| entry.name.len())
+        })
         .map(|entry| Place {
             metro: None,
             state: entry.display,
@@ -300,13 +339,7 @@ pub fn resolve(geography: &str, rotation: usize) -> Vec<BoundedRegion> {
         return nationwide(rotation);
     }
 
-    if let Some(entry) = METROS.iter().find(|entry| {
-        contains_word(&normalized, &normalize(entry.label))
-            || entry
-                .aliases
-                .iter()
-                .any(|alias| contains_word(&normalized, alias))
-    }) {
+    if let Some(entry) = metro_for(&normalized) {
         return vec![BoundedRegion {
             label: entry.label,
             location: entry.location,
@@ -314,15 +347,8 @@ pub fn resolve(geography: &str, rotation: usize) -> Vec<BoundedRegion> {
         }];
     }
 
-    // A two-letter code is only meaningful as a trailing token ("Austin, TX").
-    // Matching it anywhere would make "businesses in Ohio" resolve to Indiana
-    // and "sell to or near Boise" resolve to Oregon.
-    let last_token = normalized.split(' ').next_back().unwrap_or_default();
-    // Longest name wins so "West Virginia" does not resolve to Virginia.
-    if let Some(entry) = STATES
-        .iter()
-        .filter(|entry| contains_word(&normalized, entry.name) || last_token == entry.code)
-        .max_by_key(|entry| entry.name.len())
+    if let Some(entry) =
+        place(geography).and_then(|place| STATES.iter().find(|entry| entry.display == place.state))
     {
         // A whole state is a large box. Lead with the metros inside it when we
         // know any, so early results come from dense business areas, then fall
@@ -358,6 +384,10 @@ pub fn resolve(geography: &str, rotation: usize) -> Vec<BoundedRegion> {
     }
 
     Vec::new()
+}
+
+pub(crate) fn state_names() -> impl Iterator<Item = &'static str> {
+    STATES.iter().map(|s| s.display)
 }
 
 #[cfg(test)]
@@ -421,6 +451,42 @@ mod tests {
             Some("West Virginia")
         );
         assert_eq!(place("United States"), None);
+    }
+
+    #[test]
+    fn punctuation_does_not_expand_a_small_city_to_the_entire_state() {
+        for geo in [
+            "Durango CO",
+            "Durango, CO",
+            "Durango, Colorado",
+            "Durango CO, United States",
+        ] {
+            assert_eq!(requested_city(geo).as_deref(), Some("durango"));
+            assert_eq!(place(geo).unwrap().state, "Colorado");
+        }
+        assert_eq!(state_names().count(), 51);
+    }
+
+    #[test]
+    fn explicit_state_wins_over_a_conflicting_metro_name() {
+        for (geo, expected) in [
+            ("Portland, ME", "Maine"),
+            ("Portland, Maine", "Maine"),
+            ("Columbus, GA", "Georgia"),
+            ("Kansas City, KS, United States", "Kansas"),
+        ] {
+            assert_eq!(place(geo).unwrap().state, expected);
+            assert!(resolve(geo, 0)
+                .iter()
+                .all(|region| region.location.contains(expected)));
+            assert!(requested_city(geo).is_some());
+        }
+        assert_eq!(place("Portland, OR").unwrap().metro, Some("Portland metro"));
+        assert_eq!(place("Kansas City").unwrap().state, "Missouri");
+        assert_eq!(
+            place("Washington, DC").unwrap().state,
+            "District of Columbia"
+        );
     }
 
     #[test]

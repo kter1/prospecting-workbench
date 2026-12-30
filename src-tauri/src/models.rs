@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 pub const CONTRACT_VERSION: u8 = 3;
 pub const MODEL_TAG: &str = "qwen3.5:9b";
-pub const PROMPT_VERSION: &str = "prospect-package-v1";
-pub const SEARCH_PROMPT_VERSION: &str = "search-brief-v4";
+pub const PROMPT_VERSION: &str = "prospect-package-v2";
+pub const SEARCH_PROMPT_VERSION: &str = "search-brief-v5";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +100,8 @@ pub struct DiscoveryLane {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchBrief {
+    #[serde(default)]
+    pub related_segments: Vec<TargetSegment>,
     pub id: String,
     pub query: String,
     pub product_summary: String,
@@ -151,6 +153,10 @@ pub struct SourceIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRunAccount {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<serde_json::Value>,
+    #[serde(default)]
+    pub related: bool,
     pub account: Account,
     pub state: String,
     pub discovery_source: String,
@@ -190,6 +196,10 @@ pub struct SourceWarning {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<SearchPage>,
+    #[serde(default)]
+    pub coverage: Vec<Coverage>,
     pub id: String,
     pub query: String,
     pub brief_id: String,
@@ -230,6 +240,8 @@ pub struct SearchRun {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRunProgress {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<SearchRunAccount>,
     pub id: String,
     pub status: String,
     pub progress_completed: i64,
@@ -496,6 +508,7 @@ pub struct ResearchJob {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftReadiness {
+    pub tv_query: bool,
     pub ready: bool,
     pub missing_fields: Vec<String>,
     pub blockers: Vec<String>,
@@ -508,6 +521,8 @@ pub struct DraftReadiness {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftGenerationRequest {
+    #[serde(default)]
+    pub search_run_id: Option<String>,
     pub account_id: String,
     pub provider: String,
     pub kind: String,
@@ -517,6 +532,8 @@ pub struct DraftGenerationRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveryResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<serde_json::Value>,
     pub source: String,
     pub company_name: String,
     pub domain: Option<String>,
@@ -554,4 +571,54 @@ pub struct DraftPackageOutput {
     pub body: String,
     pub claim_evidence: Vec<ClaimEvidence>,
     pub call_brief: CallBrief,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchPageRequest {
+    pub limit: i64,
+    pub offset: i64,
+    pub audience: String,
+    pub filter: String,
+    pub focus: String,
+    pub view: String,
+    pub order: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchPage {
+    pub total: i64,
+    pub offset: i64,
+    pub limit: i64,
+    pub original: AudienceCounts,
+    pub related: AudienceCounts,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AudienceCounts {
+    pub confirmed: i64,
+    pub provisional: i64,
+    pub policies: i64,
+    pub locations: i64,
+    pub discovered: i64,
+    pub checked: i64,
+    pub qualified: i64,
+    pub shortlist: i64,
+    pub checking: i64,
+    pub watchlist: i64,
+    pub excluded: i64,
+    pub failed: i64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Coverage {
+    pub source: String,
+    pub area: String,
+    pub status: String,
+    pub records: i64,
+    pub bytes: u64,
+    pub detail: String,
 }

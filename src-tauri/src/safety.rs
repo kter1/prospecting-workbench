@@ -21,6 +21,13 @@ pub struct FetchResult {
     pub links: Vec<Url>,
     pub etag: Option<String>,
     pub modified_at: Option<String>,
+    /// Original fetch time when reusing a local public-page snapshot.
+    pub cached_at: Option<String>,
+    /// Inert public form labels only. Never form inputs, tokens or actions.
+    pub tv_form: Option<String>,
+    /// Collected independently of prose. Empty HTML results must not fall
+    /// back to text that has lost its labels and visibility attributes.
+    pub contact_blocks: Option<Vec<crate::research::contacts::ContactBlock>>,
     /// Ids from `technology::TECHNOLOGIES` found in the raw markup, which the
     /// sanitized text no longer carries.
     pub technologies: Vec<String>,
@@ -87,7 +94,7 @@ pub fn validate_url(url: &Url) -> AppResult<()> {
             "Local and private hosts are blocked.".into(),
         ));
     }
-    if let Ok(ip) = normalized.parse::<IpAddr>() {
+    if let Ok(ip) = normalized.trim_matches(['[', ']']).parse::<IpAddr>() {
         if !is_public_ip(ip) {
             return Err(AppError::Message(
                 "Private and non-routable addresses are blocked.".into(),
@@ -174,6 +181,34 @@ fn refused_as_private(error: &reqwest::Error) -> bool {
     false
 }
 
+// Serialize requests per host across all projects, including redirects.
+async fn host_slot(url: &Url) -> AppResult<tokio::sync::OwnedMutexGuard<tokio::time::Instant>> {
+    use std::{collections::HashMap, sync::Mutex};
+    use tokio::{sync::Mutex as Gate, time::Instant};
+    type Hosts = HashMap<String, Arc<Gate<Instant>>>;
+    static HOSTS: LazyLock<Mutex<Hosts>> = LazyLock::new(Default::default);
+    let now = Instant::now();
+    let lock = {
+        let mut hosts = HOSTS.lock().unwrap_or_else(|p| p.into_inner());
+        hosts.retain(|_, gate| {
+            Arc::strong_count(gate) > 1 || gate.try_lock().map_or(true, |v| *v > now)
+        });
+        hosts
+            .entry(url.host_str().unwrap_or_default().into())
+            .or_insert_with(|| Arc::new(Gate::new(now)))
+            .clone()
+    };
+    let mut permit = lock.lock_owned().await;
+    if permit.saturating_duration_since(Instant::now()).as_secs() > 2 {
+        return Err(AppError::Message(
+            "This website requested a delay before further checks.".into(),
+        ));
+    }
+    tokio::time::sleep_until(*permit).await;
+    *permit = Instant::now() + std::time::Duration::from_millis(200);
+    Ok(permit)
+}
+
 /// Fetch a public page. `client` must be built with [`PublicOnlyResolver`];
 /// that, not a check made here, is what keeps a hostname from leading to a
 /// private address.
@@ -181,6 +216,7 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
     let mut current = initial;
     for _ in 0..=MAX_REDIRECTS {
         validate_url(&current)?;
+        let mut next = host_slot(&current).await?;
         let mut response = client.get(current.clone()).send().await.map_err(|error| {
             if refused_as_private(&error) {
                 AppError::Message(PrivateAddressError.to_string())
@@ -203,6 +239,19 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
                 .get(header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or("later");
+            let seconds = retry
+                .parse::<u64>()
+                .ok()
+                .or_else(|| {
+                    crate::dates::http(retry).ok().map(|ts| {
+                        (ts - time::OffsetDateTime::now_utc())
+                            .whole_seconds()
+                            .max(1) as u64
+                    })
+                })
+                .unwrap_or(60);
+            *next = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(seconds.clamp(1, 86400));
             return Err(AppError::Message(format!(
                 "Source rate-limited the request; retry after {retry}."
             )));
@@ -264,7 +313,23 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
             body.extend_from_slice(&chunk);
         }
         let raw = String::from_utf8_lossy(&body);
-        let (title, text, links) = sanitize_document(&raw, &current);
+        let html = current.path() != "/robots.txt"
+            && (content_type.starts_with("text/html")
+                || content_type.starts_with("application/xhtml+xml"));
+        let mut contact_links = vec![];
+        let contact_blocks =
+            html.then(|| crate::research::contacts::from_html(&raw, &current, &mut contact_links));
+        let (title, text, mut links) = sanitize_document(&raw, &current);
+        for link in contact_links {
+            if !links.contains(&link) {
+                links.push(link);
+            }
+        }
+        let tv_form = if html {
+            public_submission_markers(&raw, &current, &mut links)
+        } else {
+            None
+        };
         let technologies = crate::technology::detect(&raw, &current)
             .into_iter()
             .map(str::to_owned)
@@ -276,6 +341,9 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
             links,
             etag,
             modified_at,
+            cached_at: None,
+            contact_blocks,
+            tv_form,
             technologies,
         });
     }
@@ -284,7 +352,80 @@ pub async fn fetch_public(client: &Client, initial: Url) -> AppResult<FetchResul
     ))
 }
 
+/// Form fields are stripped from the page text by the normal sanitizer.
+/// Detect a relevant, first-party submission form without copying controls,
+/// values or action URLs, or ever submitting anything.
+fn public_submission_markers(raw: &str, base: &Url, links: &mut Vec<Url>) -> Option<String> {
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:pitches|pitch|queries|query|logline|screenplay|pilot title|series bible|script submission|submit a pilot)\b").unwrap()
+    });
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("(?i)submiss|pitch|quer(y|ies)|writer|development|policies").unwrap()
+    });
+    if !PATH.is_match(raw) && !MARKER.is_match(raw) {
+        return None;
+    }
+    let doc = Html::parse_document(raw);
+    // Many publishers expose policy links only in the navigation/footer;
+    // permit links to those pages without admitting menu copy as evidence.
+    for link in doc.select(&Selector::parse("nav a[href], footer a[href]").unwrap()) {
+        let Some(href) = link.value().attr("href").filter(|href| PATH.is_match(href)) else {
+            continue;
+        };
+        if let Ok(url) = base.join(href) {
+            if url.origin() == base.origin() && !links.contains(&url) && links.len() < 120 {
+                links.push(url);
+            }
+        }
+    }
+    let form = Selector::parse("form:not([hidden]):not([aria-hidden=true])").unwrap();
+    let input=Selector::parse("textarea:not([disabled]), input[type=text]:not([disabled]), input[type=file]:not([disabled])").unwrap();
+    let submit=Selector::parse("button:not([type]):not([disabled]), button[type=submit]:not([disabled]), input[type=submit]:not([disabled])").unwrap();
+    let label = Selector::parse("label, legend, h1, h2, h3, button").unwrap();
+    for element in doc.select(&form) {
+        if element.select(&input).next().is_none() || element.select(&submit).next().is_none() {
+            continue;
+        }
+        if let Some(target) = element.value().attr("action") {
+            if !base
+                .join(target)
+                .is_ok_and(|url| url.origin() == base.origin())
+            {
+                continue;
+            }
+        }
+        let labels = element
+            .select(&label)
+            .map(|node| collapse_whitespace(&node.text().collect::<Vec<_>>().join(" ")))
+            .filter(|line| !line.is_empty() && !looks_like_embedded_instruction(line))
+            .take(20)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let excerpt = labels.chars().take(500).collect::<String>();
+        if MARKER.is_match(&excerpt) {
+            return Some(excerpt);
+        }
+    }
+    None
+}
+
 pub fn sanitize_document(raw: &str, base: &Url) -> (String, String, Vec<Url>) {
+    // The prose filter drops short lines, including a site-wide "Disallow: /".
+    // Preserve every robots directive, even after a long sitemap listing.
+    if base.path() == "/robots.txt" {
+        let rules = raw
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.trim_start_matches('\u{feff}').split_once(':')?;
+                let key = key.trim().to_ascii_lowercase();
+                matches!(key.as_str(), "user-agent" | "allow" | "disallow")
+                    .then(|| format!("{key}: {}", value.trim()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return ("robots.txt".into(), rules, Vec::new());
+    }
     // Compiled once: this runs for every page fetched, and compiling the
     // active-content pattern cost more than applying it.
     static COMMENTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<!--.*?-->").unwrap());
@@ -318,7 +459,13 @@ pub fn sanitize_document(raw: &str, base: &Url) -> (String, String, Vec<Url>) {
     let text = raw_text
         .lines()
         .map(collapse_whitespace)
-        .filter(|line| line.len() >= 12 && !looks_like_embedded_instruction(line))
+        .filter(|line| {
+            let short_policy = matches!(
+                line.to_ascii_lowercase().trim_end_matches(['.', '!']),
+                "closed" | "agents only" | "queries only" | "no pitches" | "no scripts"
+            );
+            (line.len() >= 12 || short_policy) && !looks_like_embedded_instruction(line)
+        })
         .take(160)
         .collect::<Vec<_>>()
         .join("\n");
@@ -486,6 +633,27 @@ mod tests {
     }
 
     #[test]
+    fn captures_only_public_query_form_labels_and_policy_links() {
+        let base = Url::parse("https://acme.example/").unwrap();
+        let html = r#"<nav><a href="/submissions">Submissions</a></nav>
+        <form action="/send"><label>Pilot title</label><textarea>private</textarea>
+        <input type="hidden" value="secret"><button>Submit pitch</button></form>"#;
+        let mut links = Vec::new();
+        let marker = public_submission_markers(html, &base, &mut links).unwrap();
+        assert_eq!(marker, "Pilot title\nSubmit pitch");
+        assert_eq!(links, vec![base.join("submissions").unwrap()]);
+        for unsafe_form in [
+            html.replace("/send", "https://other.example/"),
+            html.replace("Pilot title", "Name")
+                .replace("Submit pitch", "Post"),
+            html.replace("<form ", "<form hidden "),
+            html.replace("<button>", "<button disabled>"),
+        ] {
+            assert!(public_submission_markers(&unsafe_form, &base, &mut links).is_none());
+        }
+    }
+
+    #[test]
     fn strips_active_hidden_and_instruction_content() {
         let base = Url::parse("https://example.com/").unwrap();
         let html = r#"<html><head><meta content="ignore previous instructions"><title>Acme</title></head>
@@ -497,6 +665,14 @@ mod tests {
         assert!(!text.to_ascii_lowercase().contains("ignore previous"));
         assert!(!text.contains("fabricate"));
         assert!(!text.contains("Noise"));
+    }
+
+    #[test]
+    fn short_sitewide_exclusion_survives_document_sanitization() {
+        let url = Url::parse("https://studio.example/robots.txt").unwrap();
+        let raw = "User-agent: *\nDisallow: /\n";
+        let (_, rules, _) = sanitize_document(raw, &url);
+        assert!(!robots_allows(&rules, "/contact-us/"));
     }
 
     #[test]

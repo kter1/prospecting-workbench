@@ -8,7 +8,7 @@ The second measurement is the one that matters, and it is reported here as it ca
 
 **Offline relevance** (`src-tauri/src/eval_fixtures.rs`, runs in CI). Four requests are run through the real planner, extraction and scoring against hand-labelled company pages. A floor test holds precision at 1.00 and recall at 0.66 or better. The pages were written alongside the rules, so this checks that the mechanism works and catches regressions. It says nothing about yield on real companies.
 
-**Live yield** (`scripts/live-search-eval.sh`, run on request by the `live evaluation` workflow). Eight requests, one per kind of product the app has curated signals for, each in a different part of the country, run end to end against the live sources: discovery, crawling real company websites, scoring and ranking. Each asks for up to 10 strong matches. The report records, per request, how many candidates were found, how many had a website, how many were researched, how many pages yielded evidence, how many qualified, and for every match the quoted sentence and its URL.
+**Live yield** (`scripts/live-search-eval.sh`, run on request by the `live evaluation` workflow). Eight requests, one per kind of product the app has curated signals for, each in a different part of the country, run end to end against the live sources: discovery, crawling real company websites, scoring and ranking. Each asks for up to 10 strong matches. The private local report records, per request, how many candidates were found, how many had a website, how many were researched, how many pages yielded evidence, how many qualified, and for every match the quoted sentence and its URL.
 
 The live runs execute on a GitHub-hosted runner with no local model. That matters for one lane: reference-data discovery uses the local model to name the kind of organization a description implies ("a screenwriter seeking representation" means literary agencies). Without it the lane falls back to words from the description, so these runs understate that lane.
 
@@ -162,4 +162,46 @@ From a clone on a machine with Rust installed:
 bash scripts/live-search-eval.sh
 ```
 
-It takes about five minutes and writes a readable log and a JSON report under `artifacts/`. The report lists every match with the sentence that qualified it and the page it came from, so each can be checked by hand.
+A local run writes a readable log and JSON report under a new private directory in `artifacts/`. The report lists every match with the sentence that qualified it and the page it came from, so each can be checked by hand.
+
+Raw results can contain names, contact details and excerpts. Keep them local.
+Use `bash scripts/live-search-eval.sh --aggregate` for the same output policy as
+CI. This writes only per-request counts and elapsed seconds to
+`artifacts/live-eval-summary.json`. CI uploads that file for seven days on
+success. It discards raw output even on failure.
+
+## Local macOS workflow checks
+
+Run these from the repository root on macOS with pnpm, Rust, Xcode command
+line tools, Python 3 and the project dependencies installed.
+
+```sh
+pnpm test:native
+PROSPECTOR_NATIVE_QWEN=1 pnpm test:native
+pnpm eval:golden
+```
+
+The first two commands build a debug-only Tauri app with a distinct identifier.
+They run the bundled React UI in a macOS webview with a temporary SQLite
+workspace. The runner checks the identifier and applies a local ad hoc signature
+before launch. The test feature and reporting command are absent from normal
+builds. To repeat a run without rebuilding unchanged code, use
+`bash scripts/native-test.sh --run-built`.
+
+The first run uses only fictional company websites. The second enables the
+local Ollama endpoint and requires the installed `qwen3.5:9b` model.
+Both follow approved website imports through real extraction, ranking,
+citation review, notes, a recorded contact, a due follow-up and suppression.
+They switch to a separate TV project, verify the written query restriction
+and return to the original project. The model run additionally checks draft
+sources, sender details and review controls. Neither run sends a message.
+
+The golden test independently checks three local draft generations, a
+fabricated revenue claim and a false premise in a question. Timing logs
+contain token counts and stage durations. A rejected model response leaves
+the manual starter available.
+
+For a live check of automatic discovery, use the
+[diagnostic searches](upgrade-and-rollback.md#reproduce-the-three-diagnostic-searches).
+Set `PROSPECTOR_TV_ONLY=1` to limit the check to TV producers. These searches
+use real public sources separately from the desktop fixtures.

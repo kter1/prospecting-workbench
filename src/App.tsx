@@ -1,10 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import {
-  isPermissionGranted,
-  requestPermission,
-  sendNotification
-} from "@tauri-apps/plugin-notification";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { api, isDesktopRuntime } from "./api";
 import { Badge } from "./components/Badge";
 import type { ConfirmRequest } from "./components/ConfirmDialog";
@@ -24,11 +19,14 @@ import type {
   SearchRunProgress
 } from "./types";
 import { DiscoverView } from "./views/DiscoverView";
+import type { DiscoveryPosition } from "./views/DiscoveryResults";
 import { ProspectsView } from "./views/ProspectsView";
 import { SalesPlayEditor } from "./views/SalesPlayEditor";
 import { SettingsView } from "./views/SettingsView";
+import { ProjectPicker, TodayView } from "./views/TodayView";
+import { type Inbox, nativeWorkspace, projectId, workspace } from "./workspace";
 
-type View = "discover" | "prospects" | "setup";
+type View = "today" | "discover" | "prospects" | "setup";
 
 const DEFAULT_PLAY: SalesPlay = {
   id: "active",
@@ -56,26 +54,61 @@ function App() {
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [activeRun, setActiveRun] = useState<SearchRun>();
+  const lastProgress = useRef({ id: "", at: 0 });
   const [selectedRunId, setSelectedRunId] = useState<string>();
+  const [position, setPosition] = useState<DiscoveryPosition>();
   const [activeDraftJob, setActiveDraftJob] = useState<ResearchJob>();
   const [draftSetup, setDraftSetup] = useState<{
     readiness: DraftReadiness;
+    accountId: string;
+    searchRunId?: string;
     kind: "initial" | "follow_up";
   }>();
   const [undoTrash, setUndoTrash] = useState<{ ids: string[]; until: number }>();
   const [discoverRevision, setDiscoverRevision] = useState(0);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest>();
 
+  const [inbox, setInbox] = useState<Inbox>({ activity: [], due: [], schedules: [], passes: [] });
+  const firstVisit = useRef(true);
+  const selection = useRef("");
+  const requestNumber = useRef(0);
+  const selectionKey = JSON.stringify([selectedId, selectedRunId]);
+  selection.current = selectionKey;
+  const loadPackage = useCallback(async () => {
+    if (!selectedId || selection.current !== selectionKey) return;
+    const number = ++requestNumber.current;
+    try {
+      const pkg = await api.getProspectPackage(selectedId, selectedRunId);
+      if (
+        selection.current === selectionKey &&
+        number === requestNumber.current &&
+        pkg.account.id === selectedId
+      )
+        setSelected(pkg);
+    } catch (e) {
+      if (selection.current === selectionKey && number === requestNumber.current)
+        setError(String(e));
+    }
+  }, [selectedId, selectedRunId, selectionKey]);
+  const refreshInbox = useCallback(async () => {
+    if (!nativeWorkspace) return;
+    const data = await workspace.inbox();
+    setInbox(data);
+    if (firstVisit.current && (data.schedules.length || data.due.length || data.activity.length))
+      setView("today");
+    firstVisit.current = false;
+  }, []);
   const refresh = useCallback(async () => {
     try {
       const next = await api.bootstrap();
       setSnapshot(next);
       setError(undefined);
-      if (!selectedId && next.accounts[0]) setSelectedId(next.accounts[0].id);
+      setSelectedId((current) => current ?? next.accounts[0]?.id);
+      await refreshInbox();
     } catch (reason) {
       setError(String(reason));
     }
-  }, [selectedId]);
+  }, [refreshInbox]);
 
   useEffect(() => {
     void refresh();
@@ -84,36 +117,52 @@ function App() {
   useEffect(() => {
     if (!isDesktopRuntime) return;
     let unlisten: (() => void) | undefined;
-    // Progress carries counters only, so merge it into the run we already hold
-    // instead of replacing it. Reload the full run once, on completion.
-    void listen<SearchRunProgress>("search-run-progress", (event) => {
-      const progress = event.payload;
-      setActiveRun((current) =>
-        current && current.id !== progress.id ? current : { ...(current as SearchRun), ...progress }
-      );
-      if (progress.finished) {
+    let disposed = false;
+    void listen<SearchRunProgress>(`search-run-progress:${projectId}`, ({ payload }) => {
+      lastProgress.current = { id: payload.id, at: Date.now() };
+      setActiveRun((current) => {
+        if (!current || current.id !== payload.id || current.status !== "running") return current;
+        if (current.page || payload.candidateCount > 60) {
+          // Paged lists are read directly from SQLite. Never append individual
+          // progress records to a partial results page.
+          const { changed: _changed, ...counts } = payload;
+          return { ...current, ...counts };
+        }
+        const changed = new Map(payload.changed?.map((row) => [row.account.id, row]));
+        const accounts = current.accounts.map((row) => {
+          const next = changed.get(row.account.id);
+          changed.delete(row.account.id);
+          return next ?? row;
+        });
+        accounts.push(...changed.values());
+        accounts.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity));
+        return { ...current, ...payload, accounts };
+      });
+      if (payload.finished) {
         void api
-          .getSearchRun(progress.id)
-          .then(setActiveRun)
-          .catch(() => undefined);
+          .getSearchRun(payload.id)
+          .then((run) => setActiveRun((current) => (current?.id === run.id ? run : current)))
+          .catch((e) => setError(String(e)));
         void refresh();
       }
     }).then((stop) => {
-      unlisten = stop;
+      if (disposed) stop();
+      else unlisten = stop;
     });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [refresh]);
 
   useEffect(() => {
     if (!isDesktopRuntime) return;
     let unlisten: (() => void) | undefined;
-    void listen<ResearchJob>("draft-job-progress", (event) => {
+    void listen<ResearchJob>(`draft-job-progress:${projectId}`, (event) => {
       setActiveDraftJob((current) =>
         !current || current.id === event.payload.id ? event.payload : current
       );
       if (event.payload.status === "complete") {
-        if (event.payload.accountId === selectedId)
-          void api.getProspectPackage(selectedId!, selectedRunId).then(setSelected);
         void refresh();
         setNotice("Prospect package generated and verified locally.");
       } else if (event.payload.status === "failed") {
@@ -123,7 +172,7 @@ function App() {
       unlisten = stop;
     });
     return () => unlisten?.();
-  }, [refresh, selectedId, selectedRunId]);
+  }, [refresh]);
 
   useEffect(() => {
     if (!isDesktopRuntime || activeRun) return;
@@ -131,7 +180,7 @@ function App() {
     if (running) {
       void api
         .getSearchRun(running.id)
-        .then(setActiveRun)
+        .then((run) => setActiveRun((current) => current ?? run))
         .catch((reason) => setError(String(reason)));
     }
   }, [activeRun, snapshot?.searchRuns]);
@@ -149,38 +198,40 @@ function App() {
       .catch((reason) => setError(String(reason)));
   }, [activeDraftJob, snapshot?.pendingJobs]);
 
-  // Safety net only. The `search-run-progress` event drives the UI; this covers
-  // the case where an emit is dropped (every emit is best-effort in the
-  // backend). It refetches the whole run, so it must stay infrequent.
+  // Read an overview only after a gap in best-effort progress events.
+  // Never queue multiple overview reads behind a slow source import.
   useEffect(() => {
     if (!isDesktopRuntime || activeRun?.status !== "running") return;
+    let pending = false;
     const timer = window.setInterval(() => {
+      const { id, at } = lastProgress.current;
+      if (pending || (id === activeRun.id && Date.now() - at < 10_000)) return;
+      pending = true;
       void api
         .getSearchRun(activeRun.id)
         .then((run) => {
-          setActiveRun(run);
+          setActiveRun((current) =>
+            current?.id === run.id &&
+            current.status === "running" &&
+            (run.status !== "running" || current.researchedCount <= run.researchedCount)
+              ? run
+              : current
+          );
           if (run.status !== "running") void refresh();
         })
-        .catch((reason) => setError(String(reason)));
+        .catch((reason) => setError(String(reason)))
+        .finally(() => {
+          pending = false;
+        });
     }, 10_000);
     return () => window.clearInterval(timer);
   }, [activeRun?.id, activeRun?.status, refresh]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => void refresh(), 60 * 60 * 1000);
-    return () => window.clearInterval(timer);
-  }, [refresh]);
-
-  useEffect(() => {
-    if (!selectedId) {
-      setSelected(undefined);
-      return;
-    }
-    void api
-      .getProspectPackage(selectedId, selectedRunId)
-      .then(setSelected)
-      .catch((reason) => setError(String(reason)));
-  }, [selectedId, selectedRunId]);
+    setSelected(undefined);
+    setDraftSetup(undefined);
+    void loadPackage();
+  }, [loadPackage]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-run on the job's identity or status, not on every progress update
   useEffect(() => {
@@ -206,35 +257,54 @@ function App() {
       activeDraftJob?.status === "complete" &&
       activeDraftJob.accountId === selectedId
     ) {
-      void api.getProspectPackage(selectedId, selectedRunId).then(setSelected).then(refresh);
+      void loadPackage().then(refresh);
     }
   }, [
     activeDraftJob?.id,
     activeDraftJob?.status,
     activeDraftJob?.accountId,
     selectedId,
-    selectedRunId,
+    loadPackage,
     refresh
   ]);
 
+  // Watch checks can change an already completed search and an open prospect.
+  // Use the current selection when work finishes without restarting the scheduler.
+  const refreshAfterChecks = useEffectEvent(async () => {
+    await refresh();
+    if (view === "prospects" && selectedId) await loadPackage();
+    if (activeRun && activeRun.status !== "running") {
+      const updated = await api.getSearchRun(activeRun.id);
+      setActiveRun((current) =>
+        current?.id === updated.id && current.status !== "running" ? updated : current
+      );
+    }
+  });
+
   useEffect(() => {
-    if (!snapshot?.dueForDailyScan) return;
-    void api
-      .runDailyScan()
-      .then(async (count) => {
-        if (!count) return;
-        let granted = await isPermissionGranted();
-        if (!granted) granted = (await requestPermission()) === "granted";
-        if (granted) {
-          sendNotification({
-            title: "Prospecting Workbench",
-            body: `${count} account refreshes queued.`
-          });
-        }
-        await refresh();
-      })
-      .catch((reason) => setError(String(reason)));
-  }, [snapshot?.dueForDailyScan, refresh]);
+    if (!nativeWorkspace) return;
+    let stopped = false;
+    let running = false;
+    async function tick() {
+      if (stopped || running) return;
+      running = true;
+      try {
+        await workspace.runDue();
+        if (!stopped) await refreshAfterChecks();
+      } catch (e) {
+        if (!stopped) setError(String(e));
+      } finally {
+        running = false;
+      }
+    }
+    const start = window.setTimeout(tick, 750);
+    const timer = window.setInterval(tick, 15_000);
+    return () => {
+      stopped = true;
+      window.clearTimeout(start);
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const withBusy = async (label: string, action: () => Promise<void>) => {
     setBusy(label);
@@ -251,7 +321,8 @@ function App() {
 
   const loadSelected = async () => {
     if (!selectedId) return;
-    setSelected(await api.getProspectPackage(selectedId, selectedRunId));
+    await loadPackage();
+    await refreshInbox();
     const accounts = await api.listAccounts();
     setSnapshot((current) => (current ? { ...current, accounts } : current));
   };
@@ -260,8 +331,7 @@ function App() {
     const accounts = await api.applyLibraryAction(ids, action);
     setSnapshot((current) => (current ? { ...current, accounts } : current));
     if (activeRun) setActiveRun(await api.getSearchRun(activeRun.id));
-    if (selectedId && ids.includes(selectedId))
-      setSelected(await api.getProspectPackage(selectedId, selectedRunId));
+    if (selectedId && ids.includes(selectedId)) await loadPackage();
     if (action === "trash") {
       const until = Date.now() + 8_000;
       setUndoTrash({ ids, until });
@@ -273,21 +343,24 @@ function App() {
   };
 
   const requestDraft = async (kind: "initial" | "follow_up") => {
-    if (!selectedId) return;
+    if (!selectedId || selected?.account.id !== selectedId) return;
+    const searchRunId = selectedRunId ?? selected.discoveryContext?.searchRunId;
     await withBusy("draft-readiness", async () => {
-      const readiness = await api.getDraftReadiness(selectedId);
+      const readiness = await api.getDraftReadiness(selectedId, searchRunId);
+      if (selection.current !== selectionKey) return;
       if (readiness.blockers.length) throw new Error(readiness.blockers.join(" "));
       if (
         readiness.missingFields.length ||
         readiness.requiresReviewOverride ||
         readiness.requiresPlayApproval
       ) {
-        setDraftSetup({ readiness, kind });
+        setDraftSetup({ readiness, kind, accountId: selectedId, searchRunId });
         return;
       }
       setActiveDraftJob(
         await api.startDraftGeneration({
           accountId: selectedId,
+          searchRunId,
           provider: "ollama",
           kind,
           overrideReview: false
@@ -298,12 +371,14 @@ function App() {
   };
 
   const saveSetupAndGenerate = async (play: SalesPlay, overrideReview: boolean) => {
-    if (!selectedId || !draftSetup) return;
+    if (!selectedId || !draftSetup || draftSetup.accountId !== selectedId) return;
     await withBusy("draft-setup", async () => {
       const saved = await api.saveSalesPlay({ ...play, id: "active", approved: true });
       setSnapshot((current) => (current ? { ...current, salesPlay: saved } : current));
+      if (selection.current !== selectionKey) return;
       const request: DraftGenerationRequest = {
-        accountId: selectedId,
+        accountId: draftSetup.accountId,
+        searchRunId: draftSetup.searchRunId,
         provider: "ollama",
         kind: draftSetup.kind,
         overrideReview
@@ -324,9 +399,11 @@ function App() {
             <span>Workbench</span>
           </div>
         </div>
+        <ProjectPicker onError={setError} />
         <nav aria-label="Primary navigation">
           {(
             [
+              ["today", "Today", "◷"],
               ["discover", "Discover", "⌕"],
               ["prospects", "Prospects", "⌁"],
               ["setup", "Setup", "⚙"]
@@ -357,11 +434,15 @@ function App() {
           <div>
             <span className="eyebrow">{snapshot?.salesPlay?.name ?? "Local prospecting"}</span>
             <h1>
-              {view === "discover"
-                ? "Describe what you sell"
-                : view === "setup"
-                  ? "Offer, compliance, and sources"
-                  : "Evidence before outreach"}
+              {view === "today"
+                ? "Today"
+                : view === "discover"
+                  ? activeRun
+                    ? "Search results"
+                    : "Discover"
+                  : view === "setup"
+                    ? "Offer, compliance, and sources"
+                    : "Evidence before outreach"}
             </h1>
           </div>
           <div className="top-actions">
@@ -386,7 +467,7 @@ function App() {
           </div>
         </header>
 
-        {activeRun?.status === "running" && (
+        {view !== "discover" && activeRun?.status === "running" && (
           <GlobalSearchProgress
             run={activeRun}
             onOpen={() => setView("discover")}
@@ -401,7 +482,10 @@ function App() {
           <GlobalDraftProgress
             job={activeDraftJob}
             onOpen={() => {
-              if (activeDraftJob.accountId) setSelectedId(activeDraftJob.accountId);
+              if (activeDraftJob.accountId) {
+                setSelectedRunId(activeDraftJob.request?.searchRunId);
+                setSelectedId(activeDraftJob.accountId);
+              }
               setView("prospects");
             }}
           />
@@ -440,6 +524,29 @@ function App() {
           </div>
         )}
 
+        {view === "today" && (
+          <TodayView
+            data={inbox}
+            onOpen={(id, run) => {
+              setSelectedRunId(run);
+              setSelectedId(id);
+              setView("prospects");
+            }}
+            onRead={(id) =>
+              void withBusy("read", async () => {
+                await workspace.read(id);
+                await refreshInbox();
+              })
+            }
+            onDiscover={() => setView("discover")}
+            onSearch={(id) =>
+              void withBusy("open", async () => {
+                setActiveRun(await api.getSearchRun(id));
+                setView("discover");
+              })
+            }
+          />
+        )}
         {view === "setup" && (
           <>
             <SalesPlayEditor
@@ -486,13 +593,18 @@ function App() {
                   setNotice(`Privacy-safe diagnostics written to ${await api.exportDiagnostics()}`)
                 )
               }
-              onImport={(payload) =>
+              onImport={(payload, fromPath) =>
                 withBusy("import-data", async () => {
-                  await api.importData(payload);
+                  if (fromPath) await api.restoreBackupPath(payload);
+                  else await api.importData(payload);
                   setSelected(undefined);
                   setSelectedId(undefined);
+                  setSelectedRunId(undefined);
+                  setActiveRun(undefined);
                   await refresh();
-                  setNotice("Local export restored.");
+                  setNotice(
+                    "Project restored. Scheduling and watchlist checks are paused until you enable them."
+                  );
                 })
               }
               onClearProspects={() =>
@@ -500,6 +612,7 @@ function App() {
                   await api.clearProspects();
                   setSelected(undefined);
                   setSelectedId(undefined);
+                  setSelectedRunId(undefined);
                   setActiveRun(undefined);
                   await refresh();
                   setNotice(
@@ -512,9 +625,12 @@ function App() {
                   await api.deleteAllData();
                   setSelected(undefined);
                   setSelectedId(undefined);
+                  setSelectedRunId(undefined);
                   setActiveRun(undefined);
                   await refresh();
-                  setNotice("All local prospecting data deleted.");
+                  setNotice(
+                    "Project data deleted. External backups and the original database are unchanged."
+                  );
                 })
               }
             />
@@ -528,6 +644,43 @@ function App() {
             recentRuns={snapshot?.searchRuns ?? []}
             requestConfirm={setConfirmRequest}
             activeRun={activeRun}
+            returnToId={activeRun && selectedRunId === activeRun.id ? selectedId : undefined}
+            position={position}
+            onRemember={setPosition}
+            passes={inbox.passes}
+            schedule={inbox.schedules.find((s) => s.briefId === activeRun?.briefId)}
+            onSchedule={
+              nativeWorkspace && activeRun
+                ? (hours, watch) =>
+                    withBusy("schedule", async () => {
+                      await workspace.schedule(activeRun.briefId, hours, watch);
+                      await refreshInbox();
+                    })
+                : undefined
+            }
+            onPause={
+              nativeWorkspace && activeRun
+                ? () =>
+                    withBusy("pause", async () => setActiveRun(await api.pauseSearch(activeRun.id)))
+                : undefined
+            }
+            onResume={
+              nativeWorkspace && activeRun
+                ? () =>
+                    withBusy("resume", async () =>
+                      setActiveRun(await workspace.resume(activeRun.id))
+                    )
+                : undefined
+            }
+            onImportForSearch={
+              nativeWorkspace
+                ? (raw, brief) =>
+                    withBusy("import", async () => {
+                      setActiveRun(await workspace.import(brief, parseSeedInput(raw)));
+                      await refresh();
+                    })
+                : undefined
+            }
             busy={busy}
             onInterpret={(query, geography, resultLimit, productWebsite) =>
               api.interpretProspectingQuery(query, geography, resultLimit, productWebsite)
@@ -536,11 +689,7 @@ function App() {
               withBusy("search-run", async () => {
                 const run = await api.startSearchRun(brief, reuseFrom);
                 setActiveRun(run);
-                setNotice(
-                  reuseFrom
-                    ? "Re-scoring the earlier candidates with your edited signals."
-                    : "Discovery started. Evidence-backed candidates will appear progressively."
-                );
+                setNotice(undefined);
               })
             }
             onCancel={() =>
@@ -558,6 +707,8 @@ function App() {
               withBusy("clear-history", async () => {
                 await api.clearSearchHistory();
                 setActiveRun(undefined);
+                setSelectedRunId(undefined);
+                if (!selectedRunId) await loadPackage();
                 await refresh();
                 setNotice("Search history cleared. Saved prospects were kept.");
               })
@@ -577,6 +728,7 @@ function App() {
                 if (!seeds.length) throw new Error("Add at least one domain, URL, or CSV row.");
                 const accounts = await api.importAccounts(seeds);
                 setSnapshot((current) => (current ? { ...current, accounts } : current));
+                setSelectedRunId(undefined);
                 setSelectedId(accounts[0]?.id);
                 setNotice(`${seeds.length} seed${seeds.length === 1 ? "" : "s"} imported.`);
                 setView("prospects");
@@ -604,7 +756,21 @@ function App() {
         {view === "prospects" && (
           <ProspectsView
             accounts={snapshot?.accounts ?? []}
-            selected={selected}
+            selected={
+              selected?.account.id === selectedId &&
+              (!selectedRunId || selected?.discoveryContext?.searchRunId === selectedRunId)
+                ? selected
+                : undefined
+            }
+            runId={selectedRunId}
+            play={snapshot?.salesPlay}
+            onRefresh={async () => {
+              await loadSelected();
+              if (activeRun) {
+                const updated = await api.getSearchRun(activeRun.id);
+                setActiveRun((current) => (current?.id === updated.id ? updated : current));
+              }
+            }}
             selectedId={selectedId}
             busy={busy}
             draftJob={activeDraftJob}
@@ -623,6 +789,7 @@ function App() {
                 setSnapshot((current) => (current ? { ...current, accounts } : current));
                 if (selectedId && ids.includes(selectedId)) {
                   setSelectedId(undefined);
+                  setSelectedRunId(undefined);
                   setSelected(undefined);
                 }
               })
@@ -630,7 +797,7 @@ function App() {
             onResearch={() =>
               withBusy("research", async () => {
                 if (!selectedId) return;
-                setSelected(await api.researchAccount(selectedId));
+                await api.researchAccount(selectedId);
                 await loadSelected();
                 setNotice("Public evidence refreshed.");
               })
@@ -639,14 +806,14 @@ function App() {
             onOutcome={(outcome) =>
               withBusy("outcome", async () => {
                 if (!selectedId) return;
-                setSelected(await api.setOutcome(selectedId, outcome));
+                await api.setOutcome(selectedId, outcome);
                 await loadSelected();
               })
             }
             onSuppress={(suppressed) =>
               withBusy("suppress", async () => {
                 if (!selectedId) return;
-                setSelected(await api.setSuppression(selectedId, suppressed));
+                await api.setSuppression(selectedId, suppressed);
                 await loadSelected();
               })
             }

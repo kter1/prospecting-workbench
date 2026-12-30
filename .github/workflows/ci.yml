@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "codex/**"]
   pull_request:
   workflow_dispatch:
 
@@ -34,7 +34,7 @@ jobs:
           cache: pnpm
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.89.0
+          toolchain: 1.99.1
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -46,15 +46,21 @@ jobs:
       - run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
       - run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: python3 -B scripts/test-audit-discovery.py
+      - run: python3 -B scripts/test-live-summary.py
+      - run: python3 -B scripts/test-check-macos.py
+      - run: node --test scripts/test-sbom.mjs
       - run: pnpm run generate:sbom
+      - run: node scripts/generate-sbom.mjs --check
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: artifacts/sbom.spdx.json
 
-  # The platform the app ships on: the same tests, compiled for macOS.
+  # Run the full suite on Intel and check Apple Silicon from the same Mac.
+  # This keeps CI running when the hosted arm64 pool is at capacity.
   macos:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -68,13 +74,15 @@ jobs:
           cache: pnpm
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.89.0
+          toolchain: 1.99.1
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo check --locked --all-targets --target aarch64-apple-darwin --manifest-path src-tauri/Cargo.toml
 
   # Known vulnerabilities in dependencies. Separate, so a new advisory shows
   # up as its own failure instead of masking the checks above.
@@ -94,4 +102,4 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-audit
-      - run: cargo audit --file src-tauri/Cargo.lock
+      - run: cargo audit --file src-tauri/Cargo.lock --deny warnings

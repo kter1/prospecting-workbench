@@ -2,48 +2,43 @@
 
 use super::*;
 
-pub fn export_json(connection: &Connection) -> AppResult<serde_json::Value> {
-    let search_runs = list_search_runs(connection)?
-        .into_iter()
-        .map(|run| get_search_run(connection, &run.id))
-        .collect::<AppResult<Vec<_>>>()?;
-    Ok(serde_json::json!({
-        "format": "prospecting-workbench-export",
-        "contractVersion": CONTRACT_VERSION,
-        "exportedAt": now(),
-        "salesPlay": load_sales_play(connection)?,
-        "offerProfile": load_offer_profile(connection)?,
-        "searchBriefs": list_search_briefs(connection)?,
-        "searchRuns": search_runs,
-        "sourceIdentities": list_source_identities(connection)?,
-        "accounts": list_accounts(connection)?,
-        "packages": list_accounts(connection)?.into_iter().map(|account| get_package(connection, &account.id)).collect::<AppResult<Vec<_>>>()?,
-        "jobs": list_jobs(connection)?,
-    }))
-}
+use serde_json::Value;
+
+mod snapshot;
+#[cfg(test)]
+pub use snapshot::export_json;
+pub use snapshot::{export_stream, restore_stream};
+
+/// Bound whole-document webview imports. Native v5 streams are row-bounded.
+pub const BACKUP_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()> {
-    if payload.len() > 25 * 1024 * 1024 {
+    if payload.len() > BACKUP_MAX_BYTES {
         return Err(AppError::Message(
-            "Import exceeds the 25 MB safety limit.".into(),
+            "This backup exceeds the 256 MiB safety limit.".into(),
         ));
     }
-    let document: serde_json::Value = serde_json::from_str(payload)?;
-    let contract_version = document
-        .get("contractVersion")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    if document.get("format").and_then(serde_json::Value::as_str)
-        != Some("prospecting-workbench-export")
-        || !matches!(
-            document
-                .get("contractVersion")
-                .and_then(serde_json::Value::as_u64),
-            Some(1..=3)
-        )
+    if payload.starts_with(snapshot::HEADER)
+        || payload.starts_with(snapshot::V6)
+        || payload.starts_with(snapshot::PREVIOUS)
+    {
+        return restore_stream(connection, payload.as_bytes());
+    }
+    let document: Value = serde_json::from_str(payload)?;
+    let contract_version = document["contractVersion"].as_u64().unwrap_or(0);
+    if document["format"] != "prospecting-workbench-export" {
+        return Err(AppError::Message(
+            "This is not a Prospecting Workbench backup.".into(),
+        ));
+    }
+    if matches!(contract_version, 4 | 5 | 6 | snapshot::VERSION) {
+        return snapshot::restore(connection, &document);
+    }
+    if !(1..=u64::from(CONTRACT_VERSION)).contains(&contract_version)
+        || !document["packages"].is_array()
     {
         return Err(AppError::Message(
-            "This is not a compatible Prospecting Workbench export.".into(),
+            "Incomplete backup or unsupported backup version.".into(),
         ));
     }
     let sales_play: Option<SalesPlay> = document
@@ -88,7 +83,40 @@ pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()>
             .cloned()
             .unwrap_or_else(|| serde_json::json!([])),
     )?;
+    if let Some(accounts) = document["accounts"].as_array() {
+        let package_ids = packages
+            .iter()
+            .map(|package| package.account.id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        if accounts.len() != package_ids.len()
+            || accounts.iter().any(|account| {
+                !account["id"]
+                    .as_str()
+                    .is_some_and(|id| package_ids.contains(id))
+            })
+        {
+            return Err(AppError::Message(
+                "Backup accounts do not match the saved packages.".into(),
+            ));
+        }
+    }
     for package in &packages {
+        let owner = &package.account.id;
+        if package.people.iter().any(|item| &item.account_id != owner)
+            || package
+                .contacts
+                .iter()
+                .any(|item| &item.account_id != owner)
+            || package.signals.iter().any(|item| &item.account_id != owner)
+            || package
+                .evidence
+                .iter()
+                .any(|item| &item.account_id != owner)
+        {
+            return Err(AppError::Message(
+                "Evidence or contact belongs to another account.".into(),
+            ));
+        }
         let evidence_ids = package
             .evidence
             .iter()
@@ -143,8 +171,8 @@ pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()>
         }
         for evidence in package.evidence {
             transaction.execute(
-                "INSERT INTO evidence(id,account_id,source_url,source_kind,title,excerpt,retrieved_at,published_at,content_hash,confidence,freshness,quality_flags)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT INTO evidence(id,account_id,source_url,source_kind,title,excerpt,retrieved_at,published_at,content_hash,confidence,freshness,quality_flags,first_seen_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?7)",
                 params![evidence.id,evidence.account_id,evidence.source_url,evidence.source_kind,evidence.title,evidence.excerpt,evidence.retrieved_at,evidence.published_at,evidence.content_hash,evidence.confidence,evidence.freshness,serde_json::to_string(&evidence.quality_flags)?],
             )?;
         }
@@ -198,7 +226,7 @@ pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()>
     for job in jobs {
         transaction.execute(
             "INSERT INTO jobs(id,account_id,kind,status,attempts,last_error,scheduled_at,completed_at,progress_percent,progress_stage,request_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![job.id,job.account_id,job.kind,if job.status == "running" { "pending" } else { &job.status },job.attempts,job.last_error,job.scheduled_at,job.completed_at,job.progress_percent,job.progress_stage,job.request.map(|value| serde_json::to_string(&value)).transpose()?],
+            params![job.id,job.account_id,job.kind,job.status,job.attempts,job.last_error,job.scheduled_at,job.completed_at,job.progress_percent,job.progress_stage,job.request.map(|value| serde_json::to_string(&value)).transpose()?],
         )?;
     }
     for identity in source_identities {
@@ -238,8 +266,12 @@ pub fn restore_json(connection: &mut Connection, payload: &str) -> AppResult<()>
             )?;
         }
     }
+    backfill_assessment_ok(&transaction)?;
+    if contract_version == 1 {
+        migrate_prompt_first_data(&transaction)?;
+    }
+    snapshot::finish_restore(&transaction)?;
     transaction.commit()?;
-    migrate_prompt_first_data(connection)?;
     Ok(())
 }
 
@@ -264,7 +296,11 @@ pub fn clear_search_history(connection: &Connection) -> AppResult<()> {
 /// settings are preserved, this clears work, not configuration.
 pub fn clear_prospects(connection: &Connection) -> AppResult<()> {
     connection.execute_batch(
-        "DELETE FROM search_run_accounts;
+        "DELETE FROM activity;
+         DELETE FROM watch_entries;
+         DELETE FROM prospect_notes;
+         DELETE FROM draft_contexts;
+         DELETE FROM search_run_accounts;
          DELETE FROM search_runs;
          DELETE FROM search_briefs;
          DELETE FROM discovery_cache;
@@ -286,7 +322,8 @@ pub fn clear_prospects(connection: &Connection) -> AppResult<()> {
 
 pub fn delete_all(connection: &Connection) -> AppResult<()> {
     connection.execute_batch(
-        "DELETE FROM search_run_accounts; DELETE FROM search_runs; DELETE FROM search_briefs; DELETE FROM source_identities; DELETE FROM discovery_cache; DELETE FROM source_backoff; DELETE FROM offer_profile;
+        "DELETE FROM search_schedules; DELETE FROM activity; DELETE FROM watch_entries; DELETE FROM prospect_notes; DELETE FROM draft_contexts;
+         DELETE FROM search_run_accounts; DELETE FROM search_runs; DELETE FROM search_briefs; DELETE FROM source_identities; DELETE FROM discovery_cache; DELETE FROM source_backoff; DELETE FROM offer_profile;
          DELETE FROM outcomes; DELETE FROM suppressions; DELETE FROM jobs; DELETE FROM draft_artifacts; DELETE FROM packages;
          DELETE FROM contacts; DELETE FROM signals; DELETE FROM evidence; DELETE FROM people; DELETE FROM page_cache; DELETE FROM accounts;
          DELETE FROM sales_play; DELETE FROM settings;",

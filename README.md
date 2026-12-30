@@ -3,9 +3,39 @@
 [![ci](https://github.com/kter1/prospecting-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/kter1/prospecting-workbench/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/kter1/prospecting-workbench)](https://github.com/kter1/prospecting-workbench/releases/latest)
 
-A desktop app that finds companies likely to need what you sell, and shows the evidence for every claim it makes about them. You describe your product in a sentence. It finds U.S. businesses that match, reads their public websites, and tells you which ones show real signs of need, with the exact line from their site that says so.
+A free desktop prospecting app for founders and independent sellers. Describe
+who you want to reach, review the search criteria and check the published
+evidence behind each match. This development branch supports both selling a
+service and looking for organizations that explicitly welcome inquiries.
 
-It runs entirely on your own computer. There is no account, no subscription, no paid data vendor, and nothing is sent to a hosted service.
+The shortlist shows up to ten matches for review. Open all discoveries to
+see pending businesses, related markets and locations still being checked.
+Each usable contact needs a published source. A business without a website
+needs two independent sources for the same business phone and location.
+The [cross-market trial](docs/market-trial.md) missed the 95% accuracy
+target. Review the office, purpose and supporting quotes before using
+a contact, including one marked verified.
+
+Use **Wrong office** or **Wrong fit** in the evidence panel to hold a
+recommendation. Select two or more locations to preview **Same business**
+or **Separate operators**. The preview lists every affected office. The
+correction applies to this search in this project. Open **Excluded** to
+undo it. Undo uses current evidence and keeps contact blocks in place.
+**Export verified contact** saves permitted routes and citations locally.
+The full project backup includes private records and is unsuitable for outreach.
+
+For a TV pitch, start with [how producer policies are checked](docs/tv-discovery.md)
+and the [official source review](docs/tv-source-review.md). A verified query
+route only covers the type of inquiry the producer explicitly invites.
+
+**Before testing this branch**, read the [upgrade and rollback guide](docs/upgrade-and-rollback.md).
+The first launch migrates a copy of your original database. Older releases keep
+using the original. The screenshots and historical evaluations below cover the
+previous release.
+
+Search and verification use public services and company websites. The app stores
+project records locally. Optional local drafting uses Ollama. You can review and
+edit outreach without a model. You decide what to send.
 
 ![Describing an offer, reviewing the search plan, running the search, and opening a qualified prospect](docs/screenshots/demo.gif)
 
@@ -17,15 +47,19 @@ Sales teams buy contact databases and point an automated writing tool at them. T
 
 This project takes the opposite position: **the app may only state what it can cite, and must say so plainly when it finds nothing.**
 
-## How it works
+## Using the workspace
 
-1. **Describe.** "I sell payroll software to restaurants with hourly staff." The app turns that into a search plan: who to look for, where, and which signs of need to check for on their websites (for payroll: "now hiring servers", "weekly pay", several locations).
-2. **Review.** You see and edit the whole plan before anything touches the network. Every assumption the app made is listed.
-3. **Search.** It discovers candidates from free public sources, then reads each company's own website, within the limits the site sets for automated readers.
-4. **Qualify.** Each company is scored by fixed rules, not by a model. A company qualifies only on independent evidence: by default, two separate signs of need plus a way to contact the business. Each sign links to the sentence that supports it.
-5. **Draft.** If you ask, a model running on your machine drafts an email and call notes. A second pass deletes any sentence that does not cite stored evidence. The app never sends anything.
+1. **Choose a project.** Keep the TV pilot and the receptionist offer in separate projects. Previously verified public pages can be reused for a matching company and branch. A prior contact in another project triggers a warning. Do not contact applies across projects on the same domain.
+2. **Review a search.** Try “Find television production companies that accept open queries for TV shows” or “I sell an AI receptionist to plumbers” with a supported area. Review the target, public terms, required evidence and exclusions before starting. Keep scripts and attachments private.
+3. **Review the shortlist.** Inspect the quote, date and source behind a recommendation. Compare two companies. Checking shows work in progress. Watchlist separates qualified companies outside the shortlist from companies missing evidence. Use **Review wider shortlist** to preview how many more could qualify before approving a re-score. For TV, **Review policies** surfaces leads that still need verification. A query invitation does not authorize sending a pilot, one-pager or series bible. See the [live comparison and recovery instructions](docs/upgrade-and-rollback.md#shortlist-first-discovery).
+4. **Choose the next action.** Mark a prospect worth contacting or pass with a reason. Save private notes, prepare a message or call brief and review the destination. Record actual contact manually before scheduling a follow-up. Copying text never records contact.
+5. **Return to Today.** Review new matches, changes and due follow-ups. Recurring searches are optional. You can pause watchlist checks independently. The app must be open for checks to run. Restoring a backup pauses schedules until you opt in again.
 
-## Does it work?
+**Search at scale.** The shortlist limit controls display. The full pool stays searchable under Discovered, Checked and Qualified. Original and related markets have separate counts. Coverage shows data gaps and bytes read by source. A US pass may download several gigabytes. Pause to keep your place. Closing the app stops all work. Reopening it resumes searches that were still running.
+
+See [regional source coverage](docs/overture-evaluation.md) and the [desktop results and limits](docs/scale-trial.md). Discovery uses free sources without a purchased key. Companies without a site remain visible. Qualified matches beyond the shortlist can enter manual outreach review. A map number alone cannot establish a current company contact. Review repeated branch contacts and missing evidence before preparing a message.
+
+## Results on the previous releases
 
 It is measured two ways, and both are published in [docs/evaluation.md](docs/evaluation.md), including the runs that went badly.
 
@@ -39,7 +73,7 @@ It is measured two ways, and both are published in [docs/evaluation.md](docs/eva
 
 **Scores come from rules, not from the model.** A model asked for a number can be talked into any number. Fit is scored in code with fixed weights (35% fit to the target customer, 30% signs of need, 20% the right contact, 15% evidence quality), so the same company always gets the same score and anyone can audit why.
 
-**The model writes; it does not assert.** It only ever sees evidence the app already stored, and anything it writes that the evidence does not support is removed before you see it.
+**Review every draft.** The app checks generated claims against stored evidence. Manual edits still need your review.
 
 **Missing means missing.** No email address is guessed from a pattern. A company with no published contact stays a "near match" and says why.
 
@@ -51,7 +85,9 @@ It is measured two ways, and both are published in [docs/evaluation.md](docs/eva
 
 ## Try it
 
-Download the latest macOS build from [Releases](https://github.com/kter1/prospecting-workbench/releases/latest) and unzip it. The app is not signed with an Apple developer certificate, so the first time, right-click it and choose **Open**.
+Use a signed, notarized build from [Releases](https://github.com/kter1/prospecting-workbench/releases/latest)
+when available. Earlier builds may be unsigned. Keep macOS security checks enabled.
+You can build this branch locally using the instructions below.
 
 Drafting needs [Ollama](https://ollama.com/) with one model:
 
@@ -61,7 +97,7 @@ ollama pull qwen3.5:9b
 
 Searching and qualifying work without it.
 
-To build from source you need macOS 13 or later, Node 22+ and Rust 1.80+:
+To build from source you need macOS 13 or later, Node 22+ and Rust 1.97+:
 
 ```sh
 corepack enable
@@ -69,7 +105,10 @@ pnpm install
 pnpm tauri dev
 ```
 
-Keep the repository outside `~/Documents`, `~/Desktop` and `~/Downloads`; macOS restrictions on those folders break the build.
+For a local release build, use `bash scripts/build-macos.sh`. Only tagged builds that
+pass [the signing and package checks](CONTRIBUTING.md#release-checklist) are for distribution.
+Keep local builds, databases and raw exports private. See the [data boundary](SECURITY.md#data-boundary)
+for file permissions and retention.
 
 ## Limits and what comes next
 

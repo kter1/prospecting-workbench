@@ -16,13 +16,17 @@ export function SettingsView({
   capabilities: DashboardSnapshot["sourceCapabilities"];
   onExport: () => void;
   onDiagnostics: () => void;
-  onImport: (payload: string) => void;
+  onImport: (payload: string, fromPath?: boolean) => void;
   onClearProspects: () => void;
   onDelete: () => void;
   requestConfirm: (request: ConfirmRequest) => void;
 }) {
   const [health, setHealth] = useState<OllamaHealth>();
   const [searxngUrl, setSearxngUrl] = useState("");
+  const [backupPath, setBackupPath] = useState("");
+  const [restoreNotice, setRestoreNotice] = useState("");
+  const path = backupPath.trim();
+  const valid = /^(?:\/|[A-Za-z]:[\\/]).+\.jsonl$/i.test(path);
   const [sourceNotice, setSourceNotice] = useState("");
   useEffect(() => {
     void api
@@ -59,8 +63,9 @@ export function SettingsView({
       <section className="panel">
         <h2>Data controls</h2>
         <p>
-          All prospecting data lives in the local application directory. Raw HTML is discarded after
-          evidence extraction.
+          Projects stay on this computer. Backups and contact exports can include names, emails,
+          phone numbers and notes. Keep these readable files private. Deleting a project leaves
+          exports and earlier workspaces in place.
         </p>
         <div className="stack">
           <button type="button" className="button secondary" onClick={onExport}>
@@ -70,27 +75,67 @@ export function SettingsView({
             Export privacy-safe diagnostics
           </button>
           <label className="button ghost file-button">
-            Restore local export
+            Restore a JSON export
             <input
               type="file"
               accept="application/json,.json"
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 if (!file) return;
-                if (file.size > 25 * 1024 * 1024) {
-                  setSourceNotice("Import exceeds the 25 MB limit.");
+                event.target.value = "";
+                setRestoreNotice("");
+                if (file.size > 256 * 1024 * 1024) {
+                  setRestoreNotice(
+                    "JSON files can be up to 256 MiB. For a streamed JSONL export, use the file path below."
+                  );
                   return;
                 }
                 requestConfirm({
-                  title: "Replace all local data?",
-                  body: `Importing ${file.name} replaces every prospect, evidence row and search in this app. This cannot be undone.`,
+                  title: "Replace this project?",
+                  body: `Importing ${file.name} replaces every prospect, evidence row and search in this project. This cannot be undone.`,
                   confirmLabel: "Replace everything",
-                  onConfirm: () => void file.text().then(onImport)
+                  onConfirm: () =>
+                    void file
+                      .text()
+                      .then(onImport)
+                      .catch(() => setRestoreNotice("This export could not be read."))
                 });
-                event.target.value = "";
               }}
             />
           </label>
+          {restoreNotice && <p role="alert">{restoreNotice}</p>}
+          <details className="restore-path">
+            <summary>Restore a JSONL backup by path</summary>
+            <p>
+              For streamed exports, including files over 256 MiB. Restore in a new project to keep
+              your existing work.
+            </p>
+            <label>
+              Full path to the local backup
+              <input
+                placeholder="/Users/me/Backups/project.jsonl"
+                value={backupPath}
+                onChange={(event) => setBackupPath(event.target.value)}
+                spellCheck={false}
+              />
+            </label>
+            {path && !valid && <p>Enter an absolute path ending in .jsonl.</p>}
+            <button
+              type="button"
+              className="button secondary"
+              disabled={!valid}
+              onClick={() =>
+                requestConfirm({
+                  title: "Replace this project?",
+                  body: `Restoring ${path} replaces the records in this project. Export this project first if you need a copy. This cannot be undone.`,
+                  confirmLabel: "Replace everything",
+                  onConfirm: () => onImport(path, true)
+                })
+              }
+            >
+              Restore from path
+            </button>
+          </details>
           <button
             type="button"
             className="button ghost danger-text"
@@ -110,22 +155,22 @@ export function SettingsView({
             className="button ghost danger-text"
             onClick={() =>
               requestConfirm({
-                title: "Delete everything?",
-                body: "All prospects, evidence, searches, drafts, your offer profile and every setting will be erased. Export first if you want a copy. This cannot be undone.",
-                confirmLabel: "Delete all data",
+                title: "Delete this project’s data?",
+                body: "This project’s records and settings will be erased. Other projects, external backups and the original database are kept. Export first if you want a copy. This cannot be undone.",
+                confirmLabel: "Delete project data",
                 onConfirm: onDelete
               })
             }
           >
-            Delete all data
+            Delete project data
           </button>
         </div>
       </section>
       <section className="panel span-2">
         <h2>Optional local search</h2>
         <p>
-          SearXNG is never required. Add a base URL only if you operate your own instance; clearing
-          it disables the adapter.
+          SearXNG receives your search terms. Use your own local instance or a trusted HTTPS server.
+          Clear the address to disable it.
         </p>
         <div className="inline-form">
           <input

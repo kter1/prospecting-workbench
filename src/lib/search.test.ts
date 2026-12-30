@@ -105,6 +105,34 @@ describe("prompt-first search helpers", () => {
     expect(queries[1]).toContain("directory");
   });
 
+  it("uses only public policy terms and geography for TV producer searches", () => {
+    const pitch = "Private working title and unpublished logline";
+    const brief = buildBrowserPreviewBrief(pitch, "  Los Angeles, CA  ", 10);
+    const lane = brief.discoveryLanes[0];
+    const expected = [
+      '"production company" television "accepting queries" Los Angeles, CA',
+      '"TV series" producer "submission guidelines" Los Angeles, CA',
+      '"production company" television "query form" Los Angeles, CA'
+    ];
+    for (const identifier of [
+      { segments: [{ id: "tv_production", label: pitch }] },
+      {
+        positiveSignals: [{ ...blankRule([]), id: "tv_queries", label: pitch, keywords: [pitch] }]
+      },
+      { discoveryLanes: [{ ...lane, id: "tv-production" }] },
+      { discoveryLanes: [{ ...lane, id: "producer-policies" }] },
+      { discoveryLanes: [{ ...lane, source: "tv_policy_sites" }] }
+    ]) {
+      expect(guidedSearchQueries({ ...brief, ...identifier })).toEqual(expected);
+    }
+  });
+
+  it("keeps ordinary business discovery for unrelated TV services", () => {
+    const brief = buildBrowserPreviewBrief("TV repair shops", "Ohio", 10);
+    brief.segments = [{ id: "repair", label: "TV repairs" }];
+    expect(guidedSearchQueries(brief)[0]).toBe('"TV repairs" "about us" Ohio');
+  });
+
   it("keeps segment labels when the brief did match a category", () => {
     const queries = guidedSearchQueries({
       query: "voice intake for plumbers",

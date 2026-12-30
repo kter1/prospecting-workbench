@@ -95,6 +95,7 @@ export interface SearchBrief {
   productSummary: string;
   customerOutcome: string;
   segments: TargetSegment[];
+  relatedSegments?: TargetSegment[];
   geography: string;
   companySizes: string[];
   targetPersonas: string[];
@@ -125,7 +126,18 @@ export interface FitFeature {
 }
 
 export interface SearchRunAccount {
+  verification?: {
+    state: "pending" | "confirmed" | "provisional" | "excluded";
+    operatorId: string;
+    correction?: { id: string; action: string };
+    primaryContactId?: string;
+    reason: string;
+    locations: { id: string; name: string; location?: string }[];
+    updatedAt: string;
+    revision: number;
+  };
   account: Account;
+  related?: boolean;
   state:
     | "discovered"
     | "screening"
@@ -173,6 +185,57 @@ export interface SearchRun {
   /** How often each plan rule fired across the assessed candidates. */
   ruleHealth?: RuleHitRate[];
   accounts: SearchRunAccount[];
+  /** On paged runs, accounts contains only the requested slice. */
+  page?: SearchPage;
+  coverage?: SourceCoverage[];
+}
+
+export type Audience = "original" | "related";
+export type SearchStage =
+  | "all"
+  | "checked"
+  | "qualified"
+  | "shortlist"
+  | "checking"
+  | "watchlist"
+  | "excluded";
+export interface AudienceCounts {
+  confirmed?: number;
+  locations?: number;
+  policies?: number;
+  provisional?: number;
+  discovered: number;
+  checked: number;
+  qualified: number;
+  shortlist: number;
+  checking: number;
+  watchlist: number;
+  excluded: number;
+  failed: number;
+}
+export interface SearchPage {
+  total: number;
+  offset: number;
+  limit: number;
+  original: AudienceCounts;
+  related: AudienceCounts;
+}
+export interface PageRequest {
+  audience: Audience;
+  view: SearchStage;
+  filter: string;
+  focus: string;
+  order: string;
+  offset: number;
+  limit: number;
+}
+export interface SourceCoverage {
+  source: string;
+  area: string;
+  status: string;
+  records: number;
+  bytes: number;
+  detail: string;
 }
 
 export interface RuleHitRate {
@@ -183,7 +246,7 @@ export interface RuleHitRate {
   verdict: "ok" | "too_few" | "never_found" | "not_discriminating";
 }
 
-export type SearchRunStatus = "running" | "complete" | "failed" | "cancelled";
+export type SearchRunStatus = "running" | "paused" | "complete" | "failed" | "cancelled";
 
 /**
  * Payload of the `search-run-progress` event.
@@ -193,6 +256,7 @@ export type SearchRunStatus = "running" | "complete" | "failed" | "cancelled";
  * fetched separately.
  */
 export interface SearchRunProgress {
+  changed?: SearchRunAccount[];
   id: string;
   status: SearchRunStatus;
   progressCompleted: number;
@@ -280,7 +344,7 @@ export interface Evidence {
   contentHash: string;
   confidence: Confidence;
   freshness: "fresh" | "aging" | "stale" | "unknown";
-  qualityFlags: Array<"stale" | "contradictory" | "incomplete">;
+  qualityFlags: string[];
 }
 
 export interface Signal {
@@ -396,6 +460,7 @@ export interface ResearchJob {
 }
 
 export interface DraftGenerationRequest {
+  searchRunId?: string;
   accountId: string;
   provider: "ollama" | "fake";
   kind: "initial" | "follow_up";
@@ -403,6 +468,7 @@ export interface DraftGenerationRequest {
 }
 
 export interface DraftReadiness {
+  tvQuery: boolean;
   ready: boolean;
   missingFields: Array<"offer" | "senderName" | "senderCompany" | "postalAddress" | "optOutText">;
   blockers: string[];

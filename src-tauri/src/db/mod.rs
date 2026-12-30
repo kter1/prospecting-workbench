@@ -5,9 +5,9 @@
 
 use std::path::Path;
 
-use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use sha2::{Digest, Sha256};
+use time::Duration;
 use url::Url;
 use uuid::Uuid;
 
@@ -22,6 +22,7 @@ mod export;
 mod jobs;
 mod plays;
 mod search_runs;
+pub(crate) mod verification;
 
 pub use accounts::*;
 pub use cache::*;
@@ -77,7 +78,7 @@ pub struct SearchRunAccountUpdate<'a> {
 
 /// The schema version this build reads and writes, stored in SQLite's
 /// `user_version`. Raise it by adding a migration to [`MIGRATIONS`].
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 5;
 
 /// One step from the previous schema version to `version`.
 struct Migration {
@@ -91,19 +92,62 @@ struct Migration {
 
 /// Every schema change, in order. A database is brought forward one step at a
 /// time and its version recorded after each, so a step runs exactly once.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    transactional: false,
-    run: baseline,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        transactional: false,
+        run: baseline,
+    },
+    Migration {
+        version: 2,
+        transactional: true,
+        run: |connection| {
+            evidence::migrate_evidence_v2(connection)?;
+            connection.execute_batch(include_str!("../../migrations/004_projects.sql"))?;
+            Ok(())
+        },
+    },
+    Migration {
+        version: 3,
+        transactional: true,
+        run: |connection| {
+            connection.execute_batch(include_str!("../../migrations/005_discovery.sql"))?;
+            Ok(())
+        },
+    },
+    Migration {
+        version: 4,
+        transactional: true,
+        run: |connection| {
+            connection.execute_batch(include_str!("../../migrations/006_verification.sql"))?;
+            Ok(())
+        },
+    },
+    Migration {
+        version: 5,
+        transactional: true,
+        run: |connection| {
+            connection.execute_batch(include_str!("../../migrations/007_reviews.sql"))?;
+            Ok(())
+        },
+    },
+];
+
+// Reuse compiled statements across the thousands of writes in a batch.
+fn cached_write(c: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<usize> {
+    c.prepare_cached(sql)?.execute(args)
+}
 
 pub fn open(path: &Path) -> AppResult<Connection> {
+    crate::private_storage::database(path)?;
     let connection = Connection::open(path)?;
+    connection.set_prepared_statement_cache_capacity(48);
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
     // Per-connection settings. These were once set only by the first schema
     // script, which ran on every open; now that it runs once, they are set here.
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "cache_size", -16384)?;
     migrate(&connection)?;
     purge_page_cache(&connection)?;
     Ok(connection)
@@ -394,7 +438,7 @@ pub(super) fn migrate_prompt_first_data(connection: &Connection) -> AppResult<()
 }
 
 pub fn now() -> String {
-    Utc::now().to_rfc3339()
+    crate::dates::stamp(time::OffsetDateTime::now_utc())
 }
 
 pub fn normalize_domain(value: &str) -> Option<String> {
@@ -453,12 +497,26 @@ pub fn normalize_public_url(value: &str) -> Option<String> {
 }
 
 pub fn normalize_us_phone(value: &str) -> Option<String> {
-    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
-    match digits.len() {
-        10 => Some(format!("+1{digits}")),
-        11 if digits.starts_with('1') => Some(format!("+{digits}")),
-        _ => None,
+    // Keep the dialing extension in the stable contact value. Flattening
+    // it into the subscriber digits can silently select a different route.
+    static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^([+0-9 ().-]+?)(?:(?:;ext=|[, ]*(?:ext(?:ension)?\.?|x)[:. ]*)([0-9]{1,8}))?$",
+        )
+        .unwrap()
+    });
+    let line = LINE.captures(value.trim())?;
+    let digits: String = line[1].chars().filter(char::is_ascii_digit).collect();
+    let mut normalized = match digits.len() {
+        10 => format!("+1{digits}"),
+        11 if digits.starts_with('1') => format!("+{digits}"),
+        _ => return None,
+    };
+    if let Some(ext) = line.get(2) {
+        normalized.push_str(";ext=");
+        normalized.push_str(ext.as_str());
     }
+    Some(normalized)
 }
 
 pub fn score_label(score: i64) -> &'static str {
@@ -471,4 +529,4 @@ pub fn score_label(score: i64) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

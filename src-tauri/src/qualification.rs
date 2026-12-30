@@ -1,17 +1,34 @@
 use std::collections::HashSet;
 
-use crate::catalog;
 use crate::matcher::{self, Text};
 use crate::models::{
     CitedReason, FitAssessment, FitFeature, HardGate, ProspectPackage, SalesPlay, SearchBrief,
     TargetSegment,
 };
 use crate::regions;
+use crate::{catalog, db, signals};
+mod contacts;
+mod purpose;
+#[cfg(test)]
+mod regressions;
+#[cfg(test)]
+mod replay;
+mod size;
+mod tv;
+pub(crate) use contacts::{contact_evidence_ids, verified_site};
+pub(crate) use size::requested_sizes;
 
 /// Discovery records whose source query itself proved the organization type:
 /// an OpenStreetMap element returned by a category filter, or a Wikidata item
 /// returned as an instance of a resolved class.
-const TYPE_SCOPED_RECORDS: &[&str] = &["openstreetmap_record", "wikidata_record"];
+const TYPE_SCOPED_RECORDS: &[&str] = &[
+    "openstreetmap_record",
+    "wikidata_record",
+    "overture_places_record",
+    "ror_record",
+    "irs_record",
+    "irs_eo_bmf_record",
+];
 
 #[derive(Debug, Clone)]
 pub struct SearchQualification {
@@ -22,7 +39,192 @@ pub struct SearchQualification {
     pub rejection_reasons: Vec<String>,
 }
 
+pub(crate) fn current(item: &crate::models::Evidence) -> bool {
+    let now = time::OffsetDateTime::now_utc();
+    item.freshness == "fresh"
+        && crate::dates::parse(&item.retrieved_at)
+            .is_ok_and(|when| when >= now - time::Duration::days(30) && when <= now)
+        && item.quality_flags.iter().all(|flag| {
+            if let Some(expiry) = flag.strip_prefix("expires=") {
+                return crate::dates::parse(expiry).is_ok_and(|date| date > now);
+            }
+            !matches!(
+                flag.as_str(),
+                "stale" | "contradictory" | "retired" | "retracted" | "conflict" | "expired"
+            )
+        })
+}
+
+pub(crate) fn official(package: &ProspectPackage, row: &crate::models::Evidence) -> bool {
+    current(row)
+        && row.account_id == package.account.id
+        && package.account.domain.as_ref().is_some_and(|domain| {
+            db::normalize_domain(&row.source_url).as_ref() == Some(domain)
+                && db::normalize_public_url(&row.source_url).is_some()
+        })
+}
+
+fn published_contact(package: &ProspectPackage, contact: &crate::models::ContactPoint) -> bool {
+    !contact_evidence_ids(package, contact).is_empty()
+}
+
+pub fn has_business_contact(package: &ProspectPackage) -> bool {
+    package
+        .contacts
+        .iter()
+        .any(|contact| published_contact(package, contact))
+}
+
+/// Public directories can retain a previous owner's domain. Require a
+/// corroborating name on the actual site before using its sales signals.
+/// Generated discovery titles, keyword extracts and contacts cannot attest it.
+fn place_site_matches(package: &ProspectPackage) -> bool {
+    // A specialist source identifies its official host separately. In
+    // particular a TV policy may be published on a page titled "Guidelines".
+    if !package.evidence.iter().any(|item| {
+        matches!(
+            item.source_kind.as_str(),
+            "overture_places_record" | "openstreetmap_record"
+        )
+    }) {
+        return true;
+    }
+    if package.account.domain.is_none() {
+        return true;
+    }
+    let name = matcher::normalized(&package.account.name);
+    let pages = package
+        .evidence
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.source_kind.as_str(),
+                "company_page" | "contact_page" | "leadership_page"
+            ) && official(package, item)
+        })
+        .map(|item| {
+            // A missing HTML title falls back to the host in the sanitizer.
+            // That fallback cannot independently corroborate the business.
+            if url::Url::parse(&item.source_url)
+                .is_ok_and(|url| url.host_str() == Some(item.title.as_str()))
+            {
+                item.excerpt.clone()
+            } else {
+                format!("{} {}", item.title, item.excerpt)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pages = matcher::normalized(&pages);
+    // A national suffix must not turn a brand word into a city token.
+    let location = matcher::normalized(package.account.location.as_deref().unwrap_or(""));
+    let location = location.strip_suffix(" united states").unwrap_or(&location);
+    let area = location.split_whitespace().collect::<HashSet<_>>();
+    let mut distinctive = HashSet::new();
+    let mut local_only = false;
+    for word in name.split_whitespace() {
+        if area.contains(word) && word.len() >= 3 {
+            local_only = true;
+            continue;
+        }
+        if word.len() < 3
+            || word.chars().all(|c| c.is_ascii_digit())
+            || matches!(
+                word,
+                "the"
+                    | "and"
+                    | "inc"
+                    | "corp"
+                    | "llc"
+                    | "ltd"
+                    | "company"
+                    | "services"
+                    | "service"
+                    | "solutions"
+                    | "group"
+                    | "restaurant"
+                    | "agency"
+                    | "partners"
+                    | "institute"
+                    | "research"
+                    | "international"
+                    | "heating"
+                    | "conditioning"
+                    | "cooling"
+                    | "air"
+                    | "hvac"
+                    | "plumbing"
+                    | "plumber"
+                    | "plumbers"
+                    | "drain"
+                    | "sewer"
+                    | "repair"
+                    | "contractors"
+                    | "home"
+                    | "mechanical"
+                    | "electric"
+                    | "electrical"
+            )
+        {
+            continue;
+        }
+        distinctive.insert(word);
+    }
+    // Short brands and names made up entirely of trade words need a full match.
+    if distinctive.is_empty() {
+        return !local_only
+            && !name.is_empty()
+            && format!(" {pages} ").contains(&format!(" {name} "));
+    }
+    let page_words = pages.split_whitespace().collect::<HashSet<_>>();
+    page_words.intersection(&distinctive).count() >= distinctive.len().min(2)
+}
+
+// Different labels on the same underlying intake claim are not independent.
+fn claim_key(rule: &str, quote: &str) -> String {
+    let text = Text::new(quote);
+    if intake_rule(rule) {
+        if rule == "intake_hiring" {
+            return "hiring".into();
+        }
+        if URGENT.is_match(quote) || text.mentions("urgent") || text.mentions("24/7") {
+            return "emergency availability".into();
+        }
+        if SCHEDULING.is_match(quote) {
+            return "scheduling".into();
+        }
+    }
+    matcher::normalized(quote)
+}
+
+pub(crate) fn invitation_search(brief: &SearchBrief) -> bool {
+    signals::is_tv_search(brief)
+        || brief
+            .positive_signals
+            .iter()
+            .any(|rule| rule.id == "accepting_submissions")
+}
+
 pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> SearchQualification {
+    // Only currently supported evidence may affect a decision. In particular
+    // an earlier, superseded excerpt must not hide a newer page or block a
+    // match, and a policy older than a week needs to be rechecked.
+    let tv = signals::is_tv_search(brief);
+    let cutoff = time::OffsetDateTime::now_utc()
+        - time::Duration::days(if invitation_search(brief) { 7 } else { 30 });
+    let eligible = |row: &crate::models::Evidence| {
+        row.account_id == package.account.id
+            && current(row)
+            && crate::dates::parse(&row.retrieved_at).is_ok_and(|seen| seen >= cutoff)
+    };
+    let mut filtered;
+    let package = if package.evidence.iter().all(eligible) {
+        package
+    } else {
+        filtered = package.clone();
+        filtered.evidence.retain(eligible);
+        &filtered
+    };
     let texts = evidence_texts(package);
     let corpus = Text::new(
         &package
@@ -49,13 +251,19 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         .evidence
         .iter()
         .filter(|item| {
-            item.source_kind.contains("record")
+            (item.source_kind.contains("record")
+                && !matches!(
+                    item.source_kind.as_str(),
+                    "contact_record" | "verified_fit_record"
+                ))
                 || item.source_kind == "company_page"
                 || item.source_kind == "user_import"
         })
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
-    let identity_pass = package.account.domain.is_some() || !identity_ids.is_empty();
+    let site_issue = contacts::site_issue(package);
+    let corroborated = place_site_matches(package) && site_issue.is_none();
+    let identity_pass = corroborated && (verified_site(package) || !identity_ids.is_empty());
     let geography_pass = geography_matches(package, &brief.geography, &corpus);
     let recorded_elsewhere = recorded_in_another_state(package, &brief.geography);
     let excluded = brief
@@ -66,7 +274,11 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         HardGate {
             label: "Stable public identity".into(),
             status: if identity_pass { "pass" } else { "unknown" }.into(),
-            reason: if identity_pass {
+            reason: if let Some(reason) = site_issue {
+                reason.into()
+            } else if !corroborated {
+                "The listed website does not confirm the public business name. Verify the company before using its website evidence.".into()
+            } else if identity_pass {
                 "A company domain or attributable public business record anchors this identity."
                     .into()
             } else {
@@ -103,9 +315,18 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         },
     ];
 
+    if tv {
+        return tv::assess(package, brief, hard_gates);
+    }
+
     let mut features = Vec::new();
-    for segment in &brief.segments {
-        let (label, evidence_ids) = if segment.id == catalog::GENERAL_BUSINESS {
+    if invitation_search(brief) {
+        purpose::literary_gate(package, brief, &mut hard_gates, &mut features);
+    }
+    for segment in brief.segments.iter().chain(&brief.related_segments) {
+        let (label, evidence_ids) = if segment.id == catalog::GENERAL_BUSINESS
+            && segment.label == catalog::GENERAL_BUSINESS_LABEL
+        {
             // "General private businesses" names no type a page could state.
             // Only a discovery source that searched by type can establish it.
             (
@@ -125,7 +346,14 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
                     .evidence
                     .iter()
                     .zip(&texts)
-                    .filter(|(_, text)| needles.iter().any(|needle| text.mentions(needle)))
+                    .filter(|(item, text)| {
+                        if segment.id == catalog::GENERAL_BUSINESS
+                            && item.source_kind == "overture_places_record"
+                        {
+                            return false;
+                        }
+                        needles.iter().any(|needle| text.mentions(needle))
+                    })
                     .map(|(item, _)| item.id.clone())
                     .collect::<Vec<_>>(),
             )
@@ -136,7 +364,11 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
                 label,
                 component: "icp".into(),
                 value: "present".into(),
-                points_awarded: 70,
+                points_awarded: if features.iter().any(|f| f.component == "icp") {
+                    0
+                } else {
+                    70
+                },
                 evidence_ids,
                 confidence: "high".into(),
             });
@@ -153,12 +385,59 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
             confidence: "medium".into(),
         });
     }
+    size::assess(package, brief, &mut hard_gates, &mut features);
+    let invited_email = features
+        .iter()
+        .any(|f| f.rule_id == "literary_route" && f.component == "policy");
+    let has_route = has_business_contact(package) || invited_email;
+    hard_gates.push(HardGate {
+        label: "Published business contact".into(),
+        status: if has_route { "pass" } else { "unknown" }.into(),
+        reason: if has_route {
+            "A published email address or business phone is backed by current evidence."
+        } else if package.account.domain.is_none() && package.account.website_url.is_none() {
+            "Two independent current sources must agree on the same business phone, operator and location."
+        } else {
+            "No current business email or phone was confirmed on the company website."
+        }
+        .into(),
+    });
     // One sentence is one piece of evidence. Keyed on the excerpt text rather
     // than the row id, because the same line can be stored under two rows.
     let mut awarded_excerpts = HashSet::new();
+    let mut awarded_keywords = HashSet::new();
+    let mut awarded_claims = HashSet::new();
     for rule in &brief.positive_signals {
-        let matched = signal_matches(package, &texts, &rule.keywords);
-        if matched.is_empty() && rule.hard_gate {
+        let matched = signal_matches(package, &texts, &rule.id, &rule.keywords);
+        let mut available = matched
+            .into_iter()
+            // Keep the full citation at extraction. A booking prompt or
+            // emergency phone line cannot earn a second score for intake.
+            .filter(|(_, quote)| {
+                rule.id != "call_first"
+                    || (!URGENT.is_match(quote)
+                        && !SCHEDULING.is_match(quote)
+                        && !RAPID_RESPONSE.is_match(quote))
+            })
+            .filter(|(_, quote)| !awarded_excerpts.contains(&matcher::normalized(quote)))
+            .filter(|(_, quote)| !awarded_claims.contains(&claim_key(&rule.id, quote)))
+            .collect::<Vec<_>>();
+        available.sort_by_key(|(item, _)| {
+            !(item.source_kind == "rule_excerpt" && item.title == rule.label)
+        });
+        // Repeating a rule under a different label does not create an
+        // independent signal even when the same keyword appears twice.
+        let mut keywords = rule
+            .keywords
+            .iter()
+            .map(|k| matcher::normalized(k))
+            .collect::<Vec<_>>();
+        keywords.sort();
+        keywords.dedup();
+        if awarded_keywords.contains(&keywords) {
+            available.clear();
+        }
+        if available.is_empty() && rule.hard_gate {
             hard_gates.push(HardGate {
                 label: format!("Required signal: {}", rule.label),
                 // Absent evidence is not counter-evidence, so this is unknown
@@ -174,32 +453,34 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         // extracted for this very rule. Consuming every matching sentence
         // starved later rules: a line that mentions "literary department"
         // and "submissions" must still be available to the submissions rule.
-        let mut available = matched
-            .into_iter()
-            .filter(|item| !awarded_excerpts.contains(&matcher::normalized(&item.excerpt)))
-            .collect::<Vec<_>>();
-        available
-            .sort_by_key(|item| !(item.source_kind == "rule_excerpt" && item.title == rule.label));
-        if let Some(first) = available.first() {
-            awarded_excerpts.insert(matcher::normalized(&first.excerpt));
-        }
-        let evidence_ids = available
-            .into_iter()
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        if !evidence_ids.is_empty() {
+        if let Some((first, quote)) = available.first() {
+            awarded_excerpts.insert(matcher::normalized(quote));
+            awarded_claims.insert(claim_key(&rule.id, quote));
+            awarded_keywords.insert(keywords);
             features.push(FitFeature {
                 rule_id: rule.id.clone(),
                 label: rule.label.clone(),
                 component: rule.component.clone(),
                 value: "present".into(),
                 points_awarded: rule.points.clamp(0, 100),
-                evidence_ids,
+                evidence_ids: vec![first.id.clone()],
                 confidence: "high".into(),
             });
         }
     }
 
+    if brief.positive_signals.iter().any(|r| intake_rule(&r.id)) {
+        static EXISTING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\b(?:our (?:existing |current )?(?:answering service|call cent(?:er|re)|virtual receptionist)|we (?:have|use) (?:an? )?(?:answering service|call cent(?:er|re)|virtual receptionist))\b").unwrap()
+        });
+        if let Some(row) = package
+            .evidence
+            .iter()
+            .find(|row| official(package, row) && EXISTING.is_match(&row.excerpt))
+        {
+            features.push(FitFeature{rule_id:"existing_intake".into(),label:"An existing answering service may already cover calls. Which requests, if any, still need coverage?".into(),component:"context".into(),value:"contrary".into(),points_awarded:0,evidence_ids:vec![row.id.clone()],confidence:"medium".into()});
+        }
+    }
     let icp_fit = features
         .iter()
         .filter(|item| item.component == "icp")
@@ -213,7 +494,22 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         .sum::<i64>()
         .clamp(0, 100);
     let persona_fit = persona_score(package, &brief.target_personas);
-    let evidence_contactability = evidence_score(package, identity_pass);
+    let evidence_contactability = evidence_score(package, identity_pass, invited_email);
+    let signals = features
+        .iter()
+        .filter(|feature| {
+            feature.component == "signal"
+                && feature.points_awarded > 0
+                && !feature.evidence_ids.is_empty()
+        })
+        .map(|feature| feature.rule_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    hard_gates.push(HardGate {
+        label: "Two independent signals".into(),
+        status: if signals >= 2 { "pass" } else { "unknown" }.into(),
+        reason: format!("Found {signals} distinct product signals with separate supporting quotes. At least two are required."),
+    });
     let failed = hard_gates.iter().any(|gate| gate.status == "fail");
     let unknown = hard_gates.iter().any(|gate| gate.status == "unknown");
     let total = if failed {
@@ -226,9 +522,7 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
             evidence_contactability,
         )
     };
-    let direct_signal = features
-        .iter()
-        .any(|feature| feature.component == "signal" && !feature.evidence_ids.is_empty());
+    let direct_signal = signals > 0;
     let evidence_confidence = evidence_confidence(package, identity_pass);
     let mut rejection_reasons = Vec::new();
     if failed {
@@ -271,6 +565,15 @@ pub fn assess_for_search(package: &ProspectPackage, brief: &SearchBrief) -> Sear
         "needs_review"
     }
     .to_string();
+    if state != "qualified" {
+        features.retain(|f| f.rule_id != "literary_route");
+        if let Some(gate) = hard_gates
+            .iter_mut()
+            .find(|g| g.label == "Literary query permission" && g.status == "pass")
+        {
+            gate.reason = "Hold the route until eligibility is rechecked.".into();
+        }
+    }
     let reasons = features
         .iter()
         .filter(|feature| !feature.evidence_ids.is_empty())
@@ -329,7 +632,7 @@ pub fn assess_for_play(package: &ProspectPackage, play: &SalesPlay) -> FitAssess
     };
     let signal_relevance = (package.signals.len() as i64 * 25).clamp(0, 100);
     let persona_fit = persona_score(package, &play.target_personas);
-    let evidence_contactability = evidence_score(package, package.account.domain.is_some());
+    let evidence_contactability = evidence_score(package, package.account.domain.is_some(), false);
     let failed = hard_gates.iter().any(|gate| gate.status == "fail");
     FitAssessment {
         hard_gates,
@@ -379,7 +682,7 @@ fn is_line_level(source_kind: &str) -> bool {
 /// "After-hours service evidence" matched "after hours" even when the quoted
 /// line said "we do not offer emergency service".
 fn has_synthetic_title(source_kind: &str) -> bool {
-    ["workflow_", "rule_", "persona_", "technology_"]
+    ["workflow_", "rule_", "persona_", "technology_", "verified_"]
         .iter()
         .any(|prefix| source_kind.starts_with(prefix))
 }
@@ -404,6 +707,17 @@ fn evidence_texts(package: &ProspectPackage) -> Vec<Text> {
 /// is how "Law firms" used to match any page saying "firms".
 fn segment_needles(segment: &TargetSegment) -> Vec<String> {
     let mut needles = vec![segment.label.clone()];
+    if segment.id == signals::TV_SEGMENT {
+        needles.extend(
+            [
+                "TV production company",
+                "television production company",
+                "TV studio",
+                "television studio",
+            ]
+            .map(str::to_owned),
+        );
+    }
     if let Some(category) = segment
         .discovery_category
         .as_deref()
@@ -420,8 +734,9 @@ fn segment_needles(segment: &TargetSegment) -> Vec<String> {
 fn signal_matches<'a>(
     package: &'a ProspectPackage,
     texts: &[Text],
+    rule_id: &str,
     keywords: &[String],
-) -> Vec<&'a crate::models::Evidence> {
+) -> Vec<(&'a crate::models::Evidence, &'a str)> {
     let needles = keywords
         .iter()
         .map(|value| value.trim().to_ascii_lowercase())
@@ -442,8 +757,12 @@ fn signal_matches<'a>(
         .evidence
         .iter()
         .zip(texts)
-        .filter(|(item, text)| {
+        .filter_map(|(item, text)| {
             let trusted_kind = !item.source_kind.ends_with("_record")
+                && !matches!(
+                    item.source_kind.as_str(),
+                    "tv_policy" | "tv_form" | "size_excerpt"
+                )
                 && item.source_kind != "user_import"
                 && item.source_kind != "persona_excerpt"
                 && (!PAGE_LEVEL_KINDS.contains(&item.source_kind.as_str())
@@ -452,30 +771,184 @@ fn signal_matches<'a>(
             // `incomplete` flag fires on any excerpt under 48 characters, which
             // silently discarded short but perfectly valid workflow evidence
             // such as "24/7 emergency service".
-            let usable = item.freshness != "stale"
-                && !item
-                    .quality_flags
-                    .iter()
-                    .any(|flag| flag == "contradictory");
-            trusted_kind && usable && needles.iter().any(|needle| matches_keyword(text, needle))
+            // A title and a body excerpt are separate statements. Combining
+            // "Emergency plumbing" and "Same day service" fabricated a match.
+            let quote;
+            let text = if has_synthetic_title(&item.source_kind) {
+                text
+            } else {
+                quote = Text::new(&item.excerpt);
+                &quote
+            };
+            if !(trusted_kind && official(package, item))
+                && !contacts::matches_fit(package, item, rule_id)
+            {
+                return None;
+            }
+            if intake_rule(rule_id)
+                && rule_id != "intake_hiring"
+                && (item.source_kind == "careers_page"
+                    || NON_CUSTOMER_PAGE.is_match(&item.source_url))
+            {
+                return None;
+            }
+            supporting_statement(rule_id, &needles, &item.excerpt, text).map(|quote| (item, quote))
         })
-        .map(|(item, _)| item)
         .collect()
 }
 
 #[cfg(test)]
 fn matching_signal_evidence_ids(package: &ProspectPackage, keywords: &[String]) -> Vec<String> {
-    signal_matches(package, &evidence_texts(package), keywords)
+    signal_matches(package, &evidence_texts(package), "", keywords)
         .into_iter()
-        .map(|item| item.id.clone())
+        .map(|(item, _)| item.id.clone())
         .collect()
+}
+
+pub(crate) fn intake_rule(id: &str) -> bool {
+    matches!(
+        id,
+        "after_hours" | "call_first" | "appointment" | "intake_hiring"
+    )
+}
+
+/// Keep a quote inside a sentence. Splitting only at whitespace after
+/// punctuation preserves domains, decimals and phone numbers in the source.
+pub(crate) fn statements(mut line: &str) -> impl Iterator<Item = &str> {
+    static END: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[.!?]\s+").unwrap());
+    std::iter::from_fn(move || {
+        if line.is_empty() {
+            return None;
+        }
+        let end = END.find(line).map_or(line.len(), |m| m.end());
+        let (statement, rest) = line.split_at(end);
+        line = rest;
+        Some(statement.trim())
+    })
+}
+
+// A response-time promise is not a second, independent way to book.
+static RAPID_RESPONSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(?:(?:immediate|quick|rapid|fast|urgent) (?:service|repair|response|assistance|help|dispatch)|no matter (?:what|the) time|any time of (?:the )?day)\b").unwrap()
+});
+static NON_CUSTOMER_PAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)/(?:careers?|employment|job-application|join-our-team|testimonials?|customer-reviews?)(?:[/?#.]|$)").unwrap()
+});
+
+static SCHEDULING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:schedul(?:e|ing)|appoint(?:ment|ments)|book(?:ing)?|consultations?|reserve|select (?:a |your )?(?:date|time))\b"
+    ).unwrap()
+});
+static URGENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:24[ /-]7|24[ -]hours?|after[ -]hours|emergency|at night|around the clock)\b",
+    )
+    .unwrap()
+});
+
+/// Apply the same checks to newly fetched text and historical excerpts.
+/// An FAQ question, customer anecdote or prevention tip does not establish
+/// the business's service hours, intake channel or scheduling process.
+pub(crate) fn supporting_statement<'a>(
+    id: &str,
+    keywords: &[String],
+    line: &'a str,
+    text: &Text,
+) -> Option<&'a str> {
+    let matches = |text: &Text| {
+        keywords
+            .iter()
+            .any(|keyword| matches_keyword(text, keyword))
+    };
+    if !intake_rule(id) {
+        return matches(text).then_some(line);
+    }
+    static ANECDOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:(?:i|we) (?:called|booked|scheduled|had|needed|recommend)|shout[ -]out to|my (?:call|appointment|mom|dad|husband|wife)|they (?:scheduled|booked|called|kept|show|showed|came|arrived)|scheduled (?:an|the) appointment for (?:me|us|the next day))\b").unwrap()
+    });
+    static PERSONAL_OR_RECRUITING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(r"(?i)\b(?:i (?:was|knew|felt|found|wasn't)|my (?:ac|hvac|furnace|plumbing|system|unit|home)|thank(?:s| you)[^.!?]{0,32} for (?:your |the |such )?(?:after[ -]hours|emergency|great|excellent|fast|quick)|equal opportunity employer|employment application|apply for (?:this|a) (?:job|position)|upload (?:a |your )?(?:resume|cv))\b").unwrap()
+        },
+    );
+    static PREVENTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:avoid|prevent|reduce|reducing|preventing|avoiding|minimize|fewer)\b(?:\s+\w+){0,5}\s+emergency\b").unwrap()
+    });
+    static RESPONSE_WINDOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:(?:within|in|allow|up to|at least|before|less than)\s+(?:\w+\s+){0,2}24[ -]hours?|24[ -]hours?(?:['’])?\s+(?:advance |prior )?(?:notice|response|cancellations?|before|in advance))\b").unwrap()
+    });
+    static GENERIC_CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:please )?(?:give us a call|call(?: us)?)(?: now| today)?(?: and(?: enjoy\b.*)?)?[\s:!.\d()+-]*$",
+        )
+        .unwrap()
+    });
+    static NON_SERVICE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)\b(?:opt[ -]?out|unsubscribe|marketing consent|technical storage|privacy policy|cookies?|legitimate purpose|utility company|local utility|gas company|call 911|following day|next business day|for additional questions)\b"
+    ).unwrap()
+    });
+    static SERVICE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)\b(?:emergenc(?:y|ies)|dispatch\w*|repairs?|plumb\w*|technicians?|dental|veterinary|assistance|service[s]?|support|answer\w*|respond\w*|on[ -]call|hotline|delivery|urgent care|contractors?|heating|cooling|maintenance|response|appointments?|estimates?|consultations?|book|scheduling)\b"
+    ).unwrap()
+    });
+    static UNSUPPORTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:highest priority|you should|tips (?:for|to)|what to do|how to|frequently asked questions|(?:he|she) (?:called|scheduled|booked|arrived|answered)|after i |when i |they beat|couldn.t be happier|five stars|review by|customer testimonial|the technician was|to fill out (?:the )?application|salary requirements|you(?: are|.re) working with)\b").unwrap()
+    });
+    static HIRING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:hiring|vacancy|position open|job opening|join our team|we(?: are|.re) (?:looking|seeking)|now accepting applications)\b").unwrap()
+    });
+    let operational = |s: &str| {
+        if NON_SERVICE.is_match(s)
+            || UNSUPPORTED.is_match(s)
+            || (id != "intake_hiring" && PERSONAL_OR_RECRUITING.is_match(s))
+        {
+            return false;
+        }
+        match id {
+            "after_hours" => SERVICE.is_match(s),
+            "call_first" => SERVICE.is_match(s),
+            "appointment" => {
+                SCHEDULING.is_match(s)
+                    && !URGENT.is_match(s)
+                    && s.split_whitespace().count() >= 3
+                    && !(s.to_ascii_lowercase().starts_with("to ")
+                        && s.split_whitespace().count() <= 5)
+            }
+            "intake_hiring" => HIRING.is_match(s) && !s.to_lowercase().contains("fee"),
+            _ => true,
+        }
+    };
+    // A previous version stored entire paragraphs. Never join words
+    // across sentence boundaries to recover a missing signal on re-score.
+    statements(line).find(|&sentence| {
+        if sentence.ends_with('?') {
+            return false;
+        }
+        let part;
+        let candidate = if sentence == line {
+            text
+        } else {
+            part = Text::new(sentence);
+            &part
+        };
+        matches(candidate)
+            && operational(sentence)
+            && !ANECDOTE.is_match(sentence)
+            && (id != "call_first" || !GENERIC_CALL.is_match(sentence))
+            && (id != "after_hours"
+                || !(PREVENTION.is_match(sentence) || RESPONSE_WINDOW.is_match(sentence)))
+    })
 }
 
 /// Keyword variants that mean the same thing in ordinary business copy.
 ///
 /// The matcher already handles plurals, verb forms and a few words in between;
 /// this table covers genuine synonyms. A site saying "open 24 hours a day" or
-/// "call today" otherwise matches nothing, scores zero signal relevance and
+/// "call today to book" otherwise matches nothing, scores zero signal relevance and
 /// cannot qualify.
 fn keyword_variants(needle: &str) -> Vec<String> {
     let mut variants = vec![needle.to_string()];
@@ -493,13 +966,15 @@ fn keyword_variants(needle: &str) -> Vec<String> {
             "emergency service",
             "emergency services",
             "emergency repair",
-            "emergency call",
-            "same day service",
+            "emergency calls welcome",
+            "available for emergency calls",
         ],
         "call now" | "call us" => &[
             "call now",
             "call us",
-            "call today",
+            "call today to book",
+            "call today to schedule",
+            "call today for service",
             "give us a call",
             "call our office",
         ],
@@ -507,14 +982,20 @@ fn keyword_variants(needle: &str) -> Vec<String> {
             "phone consultation",
             "speak with",
             "talk to a",
-            "free consultation",
+            "free phone consultation",
         ],
         "schedule an appointment" | "appointment" => &[
             "schedule an appointment",
             "book an appointment",
             "request an appointment",
             "make an appointment",
-            "appointments",
+            "book appointment",
+            "schedule appointment",
+            "\"appointments available\"",
+            "\"weekend appointments\"",
+            "\"book online\"",
+            "\"schedule service\"",
+            "\"schedule a visit\"",
         ],
         "request service" => &["request service", "service request", "request a quote"],
         "dispatcher" => &["dispatcher", "dispatchers", "dispatch"],
@@ -608,6 +1089,10 @@ fn geography_matches(package: &ProspectPackage, geography: &str, corpus: &Text) 
         };
     };
     if let Some(found) = location.and_then(regions::place) {
+        if let Some(city) = regions::requested_city(requested) {
+            return found.state == wanted.state
+                && location.is_some_and(|value| Text::new(value).mentions(&format!("\"{city}\"")));
+        }
         return match (wanted.metro, found.metro) {
             (Some(metro), Some(found_metro)) => found_metro == metro,
             // A suburb the metro table does not name (Gilbert, AZ in a Phoenix
@@ -615,6 +1100,9 @@ fn geography_matches(package: &ProspectPackage, geography: &str, corpus: &Text) 
             // much as its address can say; a different state is a mismatch.
             _ => found.state == wanted.state,
         };
+    }
+    if let Some(city) = regions::requested_city(requested) {
+        return corpus.mentions(&format!("\"{city}\"")) && corpus.mentions(wanted.state);
     }
     match wanted.metro {
         Some(metro) => corpus.mentions(metro.trim_end_matches(" metro")),
@@ -677,19 +1165,20 @@ fn persona_score(package: &ProspectPackage, personas: &[String]) -> i64 {
     }
 }
 
-fn evidence_score(package: &ProspectPackage, identity_pass: bool) -> i64 {
+fn evidence_score(package: &ProspectPackage, identity_pass: bool, invited_email: bool) -> i64 {
     let identity = if identity_pass { 35 } else { 0 };
     let evidence = (package.evidence.len() as i64 * 12).clamp(0, 25);
-    let contact = if package
-        .contacts
-        .iter()
-        .any(|item| item.kind.contains("email"))
+    let contact = if invited_email
+        || package
+            .contacts
+            .iter()
+            .any(|item| item.kind.contains("email") && published_contact(package, item))
     {
         40
     } else if package
         .contacts
         .iter()
-        .any(|item| item.kind == "company_main")
+        .any(|item| !item.kind.contains("email") && published_contact(package, item))
     {
         25
     } else {
@@ -735,7 +1224,63 @@ mod tests {
     use super::*;
     use crate::models::{Account, ContactPoint, Evidence, ProspectPackage, TargetSegment};
 
-    fn package() -> ProspectPackage {
+    /// Reapply the current rules to the original qualified cohort without
+    /// making requests or modifying its frozen evidence. Counts alone cannot
+    /// establish distinct companies or independently verify their citations.
+    #[test]
+    #[ignore = "requires PROSPECTOR_AUDIT_DB pointing to a private, single-search snapshot"]
+    fn replay_frozen_qualification() {
+        use rusqlite::{Connection, OpenFlags};
+        let path = std::env::var_os("PROSPECTOR_AUDIT_DB").unwrap();
+        let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (run, brief_id): (String, String) = c
+            .query_row(
+                "SELECT id,brief_id FROM search_runs WHERE (SELECT count(*) FROM search_runs)=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let brief = db::get_search_brief(&c, &brief_id).unwrap();
+        let mut q = c.prepare("SELECT account_id FROM search_run_accounts WHERE search_run_id=?1 AND related=0 AND state='qualified'").unwrap();
+        let mut total = 0;
+        let mut retained = 0;
+        let mut domains = HashSet::new();
+        for row in q.query_map([&run], |r| r.get::<_, String>(0)).unwrap() {
+            let id = row.unwrap();
+            if !db::is_search_eligible(&c, &run, &id).unwrap() {
+                continue;
+            }
+            total += 1;
+            let p = db::get_package(&c, &id).unwrap();
+            let decision = assess_for_search(&p, &brief);
+            if decision.state == "qualified" && has_business_contact(&p) {
+                retained += 1;
+                if std::env::var_os("PROSPECTOR_AUDIT_ROUTES").is_some() {
+                    // Join the old verdicts by ID without logging a phone or email.
+                    let (primary, usable) = db::verification::routes(&p);
+                    eprintln!(
+                        "Replay {}",
+                        serde_json::json!({"id":id,"primary":primary,"routes":usable.keys().collect::<Vec<_>>()})
+                    );
+                }
+                if let Some(domain) = p.account.domain {
+                    domains.insert(domain);
+                }
+            } else {
+                eprintln!("Held for review {id}");
+            }
+        }
+        assert!(total > 0, "no eligible original companies in snapshot");
+        eprintln!(
+            "Previously eligible {total}, retained {retained}, distinct retained domains {}",
+            domains.len()
+        );
+        if std::env::var_os("PROSPECTOR_AUDIT_ROUTES").is_some() {
+            super::replay::audit(&c, &run, total);
+        }
+    }
+
+    pub(super) fn package() -> ProspectPackage {
         ProspectPackage {
             account: Account {
                 id: "a".into(),
@@ -770,8 +1315,8 @@ mod tests {
                 source_url: "https://acme.example".into(),
                 source_kind: "company_page".into(),
                 title: "Emergency plumbing".into(),
-                excerpt: "Acme provides 24 hour emergency plumbing. Call now for service.".into(),
-                retrieved_at: "now".into(),
+                excerpt: "Acme provides 24 hour emergency plumbing. Call now for service. Office: 212-555-0100.".into(),
+                retrieved_at: crate::db::now(),
                 published_at: None,
                 content_hash: "h".into(),
                 confidence: "high".into(),
@@ -788,9 +1333,48 @@ mod tests {
         }
     }
 
+    fn add_second_signal(package: &mut ProspectPackage, brief: &mut SearchBrief) {
+        let mut second = package.evidence[0].clone();
+        second.id = "schedule".into();
+        second.source_kind = "company_page".into();
+        second.title = "Appointments".into();
+        second.excerpt = "Schedule an appointment at a time that works for your business.".into();
+        second.source_url = "https://acme.example/appointments".into();
+        package.evidence.push(second);
+        brief
+            .positive_signals
+            .push(crate::signals::rule_from_template(
+                crate::signals::template("appointment").unwrap(),
+                "pack",
+            ));
+    }
+
+    #[test]
+    fn explicit_branch_on_another_page_overrides_a_bare_homepage_line() {
+        let mut p = package();
+        p.account.location = Some("Newark, NJ, United States".into());
+        p.evidence[0].excerpt = "Office phone 212-555-0100".into();
+        assert!(has_business_contact(&p));
+        let mut branch = p.evidence[0].clone();
+        branch.id = "branch".into();
+        branch.source_url = "https://acme.example/locations".into();
+        branch.source_kind = "contact_record".into();
+        branch.excerpt = "Trenton, NJ 08608 Office 212-555-0100".into();
+        p.evidence.push(branch);
+        assert!(!has_business_contact(&p));
+        p.evidence[1].excerpt = "Trenton, NJ 08608 Office 212-555-0101".into();
+        assert!(has_business_contact(&p));
+        p.evidence[1].excerpt = "Newark, NJ 07102 Office 212-555-0100".into();
+        assert!(has_business_contact(&p));
+        p.evidence[1].excerpt = "Trenton, NJ 08608 Office 212-555-0100".into();
+        p.evidence[1].quality_flags.push("retired".into());
+        assert!(has_business_contact(&p));
+    }
+
     #[test]
     fn scoring_is_deterministic_and_requires_direct_signal() {
         let brief = SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "voice intake for plumbers".into(),
             product_summary: "Voice intake".into(),
@@ -825,13 +1409,179 @@ mod tests {
             prompt_version: crate::models::SEARCH_PROMPT_VERSION.into(),
             created_at: "now".into(),
         };
-        let result = assess_for_search(&package(), &brief);
+        let mut package = package();
+        assert_eq!(assess_for_search(&package, &brief).state, "needs_review");
+        let mut brief = brief;
+        add_second_signal(&mut package, &mut brief);
+        let result = assess_for_search(&package, &brief);
         assert_eq!(result.state, "qualified");
         assert!(result.assessment.total >= 45);
         assert!(result
             .features
             .iter()
             .any(|item| item.rule_id == "after_hours"));
+    }
+
+    pub(super) fn independent_publications() -> (ProspectPackage, SearchBrief) {
+        let mut p = package();
+        p.account.domain = None;
+        p.account.website_url = None;
+        p.account.location = Some("Denver, CO, United States".into());
+        p.contacts[0].evidence_id = "board".into();
+        let base = p.evidence.remove(0);
+        for (id, kind, fact, excerpt) in [
+            (
+                "board",
+                "verified_phone_record",
+                "phone=+12125550100",
+                "Acme Plumbing office +1 212-555-0100",
+            ),
+            (
+                "chamber",
+                "verified_phone_record",
+                "phone=(212) 555-0100",
+                "Acme Plumbing business phone (212) 555-0100",
+            ),
+            (
+                "association",
+                "verified_fit_record",
+                "rule=after_hours",
+                "24 hour emergency plumbing service and dispatch.",
+            ),
+            (
+                "appointments",
+                "verified_fit_record",
+                "rule=appointment",
+                "Schedule an appointment at a time that works for your business.",
+            ),
+        ] {
+            p.evidence.push(Evidence {
+                id: id.into(),
+                source_url: format!("https://{id}.example/records/53"),
+                source_kind: kind.into(),
+                excerpt: excerpt.into(),
+                title: "Acme Plumbing".into(),
+                quality_flags: vec![
+                    format!("origin={id}"),
+                    "operator=co:53".into(),
+                    "location=denver:1".into(),
+                    fact.into(),
+                ],
+                ..base.clone()
+            });
+        }
+        let mut brief = brief_with(
+            vec![TargetSegment {
+                id: "plumbing".into(),
+                label: "Plumbing".into(),
+                discovery_category: Some("plumber".into()),
+            }],
+            &[],
+            "United States",
+        );
+        brief.positive_signals = crate::signals::default_focus();
+        (p, brief)
+    }
+
+    #[test]
+    fn external_phone_and_distinct_fit_work_without_a_site_and_revoke_on_expiry() {
+        let (mut p, brief) = independent_publications();
+        let decision = assess_for_search(&p, &brief);
+        assert_eq!(decision.state, "qualified", "{decision:?}");
+        assert_eq!(decision.assessment.total, 71);
+        assert_eq!(decision.assessment.persona_fit, 0);
+        assert_eq!(
+            contact_evidence_ids(&p, &p.contacts[0]),
+            vec!["board", "chamber"]
+        );
+        p.evidence[2]
+            .quality_flags
+            .push("expires=2000-01-01T00:00:00Z".into());
+        assert_ne!(assess_for_search(&p, &brief).state, "qualified");
+        assert!(has_business_contact(&p));
+        p.evidence[1].retrieved_at =
+            crate::dates::stamp(time::OffsetDateTime::now_utc() - time::Duration::days(31));
+        assert!(!has_business_contact(&p));
+    }
+
+    #[test]
+    fn mirrored_unscoped_disputed_or_stale_phones_are_held() {
+        let (p, brief) = independent_publications();
+        for (index, value) in [
+            (0, "origin=BOARD"),
+            (0, "origin=unknown"),
+            (0, "origin="),
+            (1, "operator=co:54"),
+            (2, "location=denver:2"),
+            (3, "phone=+12125550102"),
+        ] {
+            let mut candidate = p.clone();
+            candidate.evidence[1].quality_flags[index] = value.into();
+            assert!(!has_business_contact(&candidate), "{value}");
+            assert_ne!(assess_for_search(&candidate, &brief).state, "qualified");
+        }
+        let mut no_fallback = p.clone();
+        no_fallback.account.website_url = Some("https://outage.example/".into());
+        assert!(!has_business_contact(&no_fallback));
+        for flag in ["retired", "contradictory", "retracted", "expires=bogus"] {
+            let mut candidate = p.clone();
+            candidate.evidence[1].quality_flags.push(flag.into());
+            assert!(!has_business_contact(&candidate));
+        }
+        let mut third = p.clone();
+        let mut conflict = p.evidence[0].clone();
+        conflict.id = "correction".into();
+        conflict.quality_flags[3] = "phone=+12125550122".into();
+        third.evidence.push(conflict);
+        assert!(!has_business_contact(&third));
+        third.evidence[4].freshness = "stale".into();
+        assert!(has_business_contact(&third));
+    }
+
+    #[test]
+    fn records_and_repeated_facts_do_not_grant_proof_of_fit() {
+        let (mut p, brief) = independent_publications();
+        p.evidence[2].source_kind = "openstreetmap_record".into();
+        assert_ne!(assess_for_search(&p, &brief).state, "qualified");
+        p.evidence[2].source_kind = "verified_fit_record".into();
+        p.evidence[2].quality_flags[3] = "rule=appointment".into();
+        assert_ne!(assess_for_search(&p, &brief).state, "qualified");
+        p.evidence[2].quality_flags[3] = "rule=after_hours".into();
+        p.evidence[2].excerpt = p.evidence[3].excerpt.clone();
+        assert_ne!(assess_for_search(&p, &brief).state, "qualified");
+    }
+
+    #[test]
+    fn a_matching_host_cannot_rescue_a_wrong_operator_or_off_domain_email() {
+        let mut p = package();
+        let mut map = p.evidence[0].clone();
+        map.id = "map".into();
+        map.source_kind = "overture_places_record".into();
+        p.evidence.push(map);
+        p.evidence[0].excerpt = "Unrelated business has taken over the site.".into();
+        assert!(!verified_site(&p));
+        assert!(!has_business_contact(&p));
+        p.evidence[0].title = "Acme Plumbing".into();
+        assert!(verified_site(&p));
+        p.contacts[0].kind = "role_email".into();
+        p.contacts[0].value = "hello@fakeacme.example".into();
+        assert!(!has_business_contact(&p));
+    }
+
+    #[test]
+    fn map_phone_requires_a_current_company_citation() {
+        let mut p = package();
+        let mut map = p.evidence[0].clone();
+        map.id = "map".into();
+        map.source_kind = "openstreetmap_record".into();
+        map.source_url = "https://www.openstreetmap.org/node/1".into();
+        p.contacts[0].evidence_id = map.id.clone();
+        p.evidence.push(map);
+        assert!(!has_business_contact(&p));
+        p.contacts[0].evidence_id = p.evidence[0].id.clone();
+        assert!(has_business_contact(&p));
+        p.evidence[0].freshness = "stale".into();
+        assert!(!has_business_contact(&p));
     }
 
     #[test]
@@ -854,7 +1604,7 @@ mod tests {
                 source_kind: "openstreetmap_record".into(),
                 title: "OpenStreetMap discovery record".into(),
                 excerpt: "Acme Plumbing: Mapped plumber in the bounded Philadelphia metro sample; location established by the bounded search area, not a published address.".into(),
-                retrieved_at: "now".into(),
+                retrieved_at: crate::db::now(),
                 published_at: None,
                 content_hash: "h2".into(),
                 confidence: "medium".into(),
@@ -864,6 +1614,7 @@ mod tests {
         );
 
         let brief = SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "voice intake for plumbers".into(),
             product_summary: "Voice intake".into(),
@@ -899,6 +1650,8 @@ mod tests {
             created_at: "now".into(),
         };
 
+        let mut brief = brief;
+        add_second_signal(&mut package, &mut brief);
         let result = assess_for_search(&package, &brief);
         let geography_gate = result
             .assessment
@@ -958,6 +1711,7 @@ mod tests {
             "Acme provides 24 hour emergency plumbing service to local customers.".into();
 
         let brief = SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "voice intake for plumbers".into(),
             product_summary: "Voice intake".into(),
@@ -994,8 +1748,13 @@ mod tests {
         assert_ne!(result.state, "qualified");
     }
 
-    fn brief_with(segments: Vec<TargetSegment>, personas: &[&str], geography: &str) -> SearchBrief {
+    pub(super) fn brief_with(
+        segments: Vec<TargetSegment>,
+        personas: &[&str],
+        geography: &str,
+    ) -> SearchBrief {
         SearchBrief {
+            related_segments: vec![],
             id: "b".into(),
             query: "q".into(),
             product_summary: "p".into(),
@@ -1129,6 +1888,113 @@ mod tests {
     }
 
     #[test]
+    fn place_website_needs_identity_corroboration_beyond_trade_terms() {
+        let mut p = package();
+        p.account.name = "Polar Heating And Air Conditioning".into();
+        let mut record = p.evidence[0].clone();
+        record.source_kind = "overture_places_record".into();
+        record.id = "overture".into();
+        record.title = p.account.name.clone();
+        p.evidence.push(record);
+        p.evidence[0].title = "Acme Heating and Air Conditioning".into();
+        let mut brief = brief_with(vec![], &[], "United States");
+        brief.positive_signals = crate::signals::default_focus();
+        for kind in ["overture_places_record", "openstreetmap_record"] {
+            p.evidence[1].source_kind = kind.into();
+            let result = assess_for_search(&p, &brief);
+            assert_ne!(result.state, "qualified");
+            assert!(result
+                .rejection_reasons
+                .iter()
+                .any(|reason| reason.contains("business name")));
+        }
+        p.evidence[0].title = "Contact Polar HVAC".into();
+        assert!(place_site_matches(&p));
+        p.evidence[0].freshness = "stale".into();
+        assert!(!place_site_matches(&p));
+    }
+
+    #[test]
+    fn intake_rescore_rejects_questions_prevention_tips_and_customer_stories() {
+        let mut package = package();
+        let mut brief = brief_with(vec![], &[], "United States");
+        brief.positive_signals = crate::signals::default_focus();
+        for excerpt in [
+            "Do you offer emergency plumbing services?",
+            "Our equal opportunity employer has a 24/7 online form for HVAC technicians.",
+            "Thank you so much for the after-hours service.",
+            "I was able to book an appointment for my furnace.",
+            "Call us for immediate service.",
+            "Call us for fast repair by a licensed technician.",
+            "to schedule service.",
+            "We called and scheduled a appointment for an estimate.",
+            "When you make an appointment, they show.",
+            "They kept my mom’s system running and scheduled service.",
+            "Shout out to my plumber for 24/7 service.",
+            "I hope to respond within 24 hours.",
+            "Emergency Services Provided Within 24 Hours",
+            "Please provide notice (at least 24 hours) for cancellations.",
+            "24 hours notice is required.",
+            "Call Us Now:",
+            "Call us at",
+            "Open 24 Hours",
+            "You may call us to opt out of appointment reminders.",
+            "Request service now!",
+            "A dispatch fee applies to each visit.",
+            "After-hours service scheduled for the following day.",
+            "The technical storage is strictly necessary for the legitimate purpose of a service request.",
+            "Give us a call today!",
+            "Call us now and enjoy our fantastic offers.",
+            "A seasonal tune-up is a smart way to reduce emergency repairs.",
+            "I called the plumber yesterday. They scheduled an appointment for the next day.",
+            "Our technician will explain what to expect during your appointment.",
+            "We handle a range of issues in an emergency. Repair instructions follow.",
+        ] {
+            package.evidence[0].excerpt = excerpt.into();
+            let result = assess_for_search(&package, &brief);
+            assert_eq!(result.assessment.signal_relevance, 0, "{excerpt}");
+        }
+        let original_url = package.evidence[0].source_url.clone();
+        package.evidence[0].excerpt =
+            "Open for emergency plumbing service around the clock.".into();
+        for suffix in ["/contact/employment/", "/testimonials", "/careers/apply"] {
+            package.evidence[0].source_url = format!("{original_url}{suffix}");
+            let decision = assess_for_search(&package, &brief);
+            assert_eq!(decision.assessment.signal_relevance, 0, "{suffix}");
+        }
+        package.evidence[0].source_url = original_url;
+        package.evidence[0].excerpt =
+            "Do you offer emergency service? We provide emergency repairs every day.".into();
+        let result = assess_for_search(&package, &brief);
+        assert!(result.features.iter().any(|f| f.rule_id == "after_hours"));
+        assert_ne!(result.state, "qualified");
+    }
+
+    #[test]
+    fn historical_paragraph_and_new_sentence_cannot_double_count_the_same_claim() {
+        let mut package = package();
+        let mut brief = brief_with(vec![], &[], "United States");
+        brief.positive_signals = crate::signals::default_focus();
+        let old = &mut package.evidence[0];
+        old.source_kind = "rule_excerpt".into();
+        old.excerpt = "Welcome to Acme. Call us for 24/7 service.".into();
+        let mut new = old.clone();
+        new.id = "current".into();
+        new.excerpt = "Call us for 24/7 service.".into();
+        package.evidence.push(new);
+        let result = assess_for_search(&package, &brief);
+        assert_eq!(
+            result
+                .features
+                .iter()
+                .filter(|f| f.component == "signal")
+                .count(),
+            1
+        );
+        assert_ne!(result.state, "qualified");
+    }
+
+    #[test]
     fn one_sentence_cannot_satisfy_two_rules() {
         let mut package = package();
         package.evidence.push(package.evidence[0].clone());
@@ -1174,7 +2040,9 @@ mod tests {
                 hard_gate: false,
                 origin: "pack".into(),
             });
-        assert_eq!(assess_for_search(&package(), &brief).state, "qualified");
+        let mut package = package();
+        add_second_signal(&mut package, &mut brief);
+        assert_eq!(assess_for_search(&package, &brief).state, "qualified");
         brief
             .positive_signals
             .push(crate::models::QualificationRule {
@@ -1186,7 +2054,7 @@ mod tests {
                 hard_gate: true,
                 origin: "pack".into(),
             });
-        let result = assess_for_search(&package(), &brief);
+        let result = assess_for_search(&package, &brief);
         assert_eq!(result.state, "needs_review");
         assert!(result
             .rejection_reasons
@@ -1225,6 +2093,12 @@ mod tests {
         package.account.location = Some("United States".into());
         package.evidence[0].excerpt = "Plumbing.".into();
         assert_eq!(gate(&package, "Austin, TX, United States"), "unknown");
+        package.account.location = Some("Portland, OR, United States".into());
+        assert_eq!(gate(&package, "Portland, ME"), "fail");
+        package.account.location = Some("Augusta, ME, United States".into());
+        assert_eq!(gate(&package, "Portland, ME"), "unknown");
+        package.account.location = Some("Portland, ME, United States".into());
+        assert_eq!(gate(&package, "Portland, ME"), "pass");
     }
 
     /// Addresses as the map source writes them, from the live evaluation: a
@@ -1275,6 +2149,9 @@ mod tests {
         };
         let mut package = package();
         for (rule, excerpt) in [
+            ("call_first", "These are the seven warnings that mean 'call today,' and the first steps to take."),
+            ("after_hours", "From a routine pumping to an emergency call in Roxborough Park."),
+            ("after_hours", "Same day service during normal business hours."),
             ("compliance_obligations", "Close GDPR Cookie Settings Privacy Overview"),
             (
                 "admin_hiring",

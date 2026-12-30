@@ -75,6 +75,9 @@ pub fn package_for(site: &Site, brief: &SearchBrief) -> ProspectPackage {
             links: vec![],
             etag: None,
             modified_at: None,
+            cached_at: None,
+            tv_form: None,
+            contact_blocks: None,
             technologies: vec![],
         };
         facts.extend(extract_facts(
@@ -91,7 +94,7 @@ pub fn package_for(site: &Site, brief: &SearchBrief) -> ProspectPackage {
         source_kind: site.record.0.into(),
         title: "Discovery record".into(),
         excerpt: format!("{}: {}", site.name, site.record.1),
-        retrieved_at: "now".into(),
+        retrieved_at: crate::db::now(),
         published_at: None,
         content_hash: "record".into(),
         confidence: "medium".into(),
@@ -119,7 +122,7 @@ pub fn package_for(site: &Site, brief: &SearchBrief) -> ProspectPackage {
             source_kind: fact.source_kind,
             title: fact.title,
             excerpt: fact.excerpt,
-            retrieved_at: "now".into(),
+            retrieved_at: crate::db::now(),
             published_at: None,
             content_hash: format!("h{index}"),
             confidence: fact.confidence,
@@ -351,10 +354,18 @@ pub const CASES: &[Case] = &[
                 ],
             },
             Site {
-                name: "Westside Talent Partners",
+                name: "Willow Literary Agency",
                 location: "Los Angeles, United States",
                 record: WIKIDATA_AGENCY,
                 relevant: true,
+                pages: &[("/submissions", "Willow Literary Agency", "We represent screenwriters and television writers.\nWe are accepting query letters for original pilot scripts. Send queries to queries@willowliteraryagency.example.")],
+            },
+            Site {
+                name: "Westside Talent Partners",
+                location: "Los Angeles, United States",
+                record: WIKIDATA_AGENCY,
+                // A general inbox cannot authorize a pilot query.
+                relevant: false,
                 pages: &[
                     ("/", "Westside Talent Partners", "A boutique agency representing writers, directors and showrunners.\nOur literary department reviews screenplay submissions year round.\nContact info@westsidetalentpartners.example"),
                 ],
@@ -497,5 +508,71 @@ mod tests {
         )];
         let two = assess_for_search(&package_for(&site, &brief), &brief);
         assert_eq!(two.state, "qualified", "{:?}", two.features);
+    }
+
+    #[tokio::test]
+    async fn score_cannot_replace_contact_or_a_second_signal() {
+        let case = &CASES[0];
+        let brief = brief_for(case).await;
+        for (pages, missing) in [
+            (&[("/", "Calibration Cafe", "Now hiring line cooks for the morning crew.\nFlexible scheduling and weekly pay for every team member.\nWe provide health insurance and paid time off to all staff.")][..], "Published business contact"),
+            (&[("/", "Calibration Cafe", "Now hiring line cooks for the morning crew.\nEmail hello@calibrationcafe.example"), ("/team", "Team", "Meet our General Manager, who founded this restaurant in 2007.")][..], "Two independent signals"),
+        ] {
+            let site = Site {
+                name: "Calibration Cafe", location: case.sites[0].location,
+                record: case.sites[0].record, relevant: false, pages
+            };
+            let q = assess_for_search(&package_for(&site, &brief), &brief);
+            assert!(q.assessment.total >= brief.qualification_threshold);
+            assert_eq!(q.state, "needs_review");
+            assert!(q.assessment.hard_gates.iter().any(|gate| gate.label == missing && gate.status == "unknown"));
+        }
+    }
+
+    #[tokio::test]
+    async fn receptionist_matches_service_workflows_and_keeps_size_evidence_separate() {
+        let mut brief = crate::local_model::interpret_search_brief(
+            "I sell an AI receptionist to small plumbing and HVAC businesses",
+            None,
+            "Pennsylvania",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            brief
+                .segments
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["plumber", "hvac"]
+        );
+        assert!(brief.company_sizes.is_empty());
+        assert!(brief.assumptions.iter().any(|s| s.contains("preference")));
+        let mut package = package_for(&CASES[3].sites[0], &brief);
+        let unspecified = assess_for_search(&package, &brief);
+        assert_eq!(unspecified.state, "qualified");
+        assert!(unspecified
+            .features
+            .iter()
+            .any(|f| f.rule_id == "company_size" && f.value == "unknown"));
+        brief.company_sizes = vec!["1-50".into()];
+        assert_eq!(assess_for_search(&package, &brief).state, "needs_review");
+        let mut size = package.evidence[1].clone();
+        size.id = "staff".into();
+        size.source_kind = "size_excerpt".into();
+        size.excerpt = "We have 24 employees in our workshop.".into();
+        package.evidence.push(size);
+        let small = assess_for_search(&package, &brief);
+        assert_eq!(small.state, "qualified");
+        assert!(small
+            .features
+            .iter()
+            .any(|f| f.rule_id == "company_size" && f.evidence_ids == ["staff"]));
+        package.evidence.last_mut().unwrap().excerpt = "We help clients with 24 employees.".into();
+        assert_eq!(assess_for_search(&package, &brief).state, "needs_review");
+        package.evidence.last_mut().unwrap().excerpt = "We employ 250 employees.".into();
+        assert_eq!(assess_for_search(&package, &brief).state, "rejected");
     }
 }

@@ -81,7 +81,7 @@ pub const CATEGORIES: &[Category] = &[
     Category { id: "security", label: "Security services", synonyms: &["security company", "guard services", "alarm monitoring"], filters: &["[\"office\"=\"security\"]"], sector: "professional", signals: TRADE_SIGNALS },
     Category { id: "telecommunication", label: "Telecom providers", synonyms: &["telecom", "telecommunications", "internet provider"], filters: &["[\"office\"=\"telecommunication\"]"], sector: "professional", signals: OFFICE_SIGNALS },
     Category { id: "coworking", label: "Coworking spaces", synonyms: &["coworking space", "shared office"], filters: &["[\"office\"=\"coworking\"]"], sector: "professional", signals: VENUE_SIGNALS },
-    Category { id: "newspaper", label: "Local publishers", synonyms: &["publisher", "newspapers", "media company"], filters: &["[\"office\"=\"newspaper\"]"], sector: "professional", signals: OFFICE_SIGNALS },
+    Category { id: "newspaper", label: "Newspapers", synonyms: &["newspapers", "newspaper publishers"], filters: &["[\"office\"=\"newspaper\"]"], sector: "professional", signals: OFFICE_SIGNALS },
 
     // ---- Healthcare ----
     Category { id: "dentist", label: "Dental practices", synonyms: &["dentists", "dental", "orthodontist", "orthodontics"], filters: &["[\"amenity\"=\"dentist\"]", "[\"healthcare\"=\"dentist\"]"], sector: "healthcare", signals: APPOINTMENT_SIGNALS },
@@ -106,6 +106,7 @@ pub const CATEGORIES: &[Category] = &[
     Category { id: "truck_repair", label: "Truck and fleet repair", synonyms: &["fleet maintenance", "truck service", "diesel repair"], filters: &["[\"shop\"=\"truck_repair\"]"], sector: "automotive", signals: TRADE_SIGNALS },
     Category { id: "car_rental", label: "Vehicle rental", synonyms: &["car rental", "equipment rental", "rental company"], filters: &["[\"amenity\"=\"car_rental\"]"], sector: "automotive", signals: VENUE_SIGNALS },
     Category { id: "driving_school", label: "Driving schools", synonyms: &["driving instruction", "drivers education"], filters: &["[\"amenity\"=\"driving_school\"]"], sector: "automotive", signals: APPOINTMENT_SIGNALS },
+    Category { id: "bicycle", label: "Bicycle shops and repair", synonyms: &["bicycles", "bike shops", "bicycle shops", "bike repair", "bicycle repair", "cycle shops"], filters: &["[\"shop\"=\"bicycle\"]","[\"craft\"=\"bicycle_repair\"]"], sector: "retail", signals: RETAIL_SIGNALS },
     Category { id: "motorcycle", label: "Motorcycle dealers and repair", synonyms: &["motorcycles", "powersports"], filters: &["[\"shop\"=\"motorcycle\"]"], sector: "automotive", signals: RETAIL_SIGNALS },
 
     // ---- Food, drink, and hospitality ----
@@ -150,10 +151,6 @@ pub const CATEGORIES: &[Category] = &[
 /// filter, which is what forces the brief onto the guided lane.
 pub const GENERAL_BUSINESS: &str = "general_business";
 pub const GENERAL_BUSINESS_LABEL: &str = "General private businesses";
-
-/// Most specific matches first, capped so a broad prompt cannot fan out into
-/// dozens of Overpass lanes.
-pub const MAX_MATCHED_CATEGORIES: usize = 4;
 
 /// Drop a single trailing plural "s" so "medical practices" matches the
 /// "medical practice" synonym without duplicating every entry in both numbers.
@@ -224,11 +221,7 @@ pub fn match_query(query: &str) -> Vec<&'static Category> {
         })
         .collect::<Vec<_>>();
     scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.id.cmp(right.1.id)));
-    scored
-        .into_iter()
-        .map(|(_, category)| category)
-        .take(MAX_MATCHED_CATEGORIES)
-        .collect()
+    scored.into_iter().map(|(_, category)| category).collect()
 }
 
 #[cfg(test)]
@@ -389,11 +382,11 @@ mod tests {
     }
 
     #[test]
-    fn matches_are_capped() {
+    fn all_explicit_categories_survive() {
         let broad = match_query(
             "plumbing electrical hvac roofing carpentry painting landscaping pest control",
         );
-        assert_eq!(broad.len(), MAX_MATCHED_CATEGORIES);
+        assert!(broad.len() > 4);
     }
 
     #[test]

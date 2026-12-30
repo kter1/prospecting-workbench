@@ -1,14 +1,28 @@
 import { useEffect, useState } from "react";
+import { isDesktopRuntime } from "../api";
 import { Badge } from "../components/Badge";
 import type { ConfirmRequest } from "../components/ConfirmDialog";
 import { openExternal } from "../lib/external";
 import { formatDate } from "../lib/format";
 import { safePublicWebsite } from "../lib/search";
-import type { Account, LibraryAction, OutcomeKind, ProspectPackage, ResearchJob } from "../types";
+import type {
+  Account,
+  LibraryAction,
+  OutcomeKind,
+  ProspectPackage,
+  ResearchJob,
+  SalesPlay
+} from "../types";
+import { Quotes } from "./DiscoveryEvidence";
+import { outreachState, ProspectOutreach } from "./ProspectOutreach";
+import { ProspectReview, useProspectReview } from "./ProspectReview";
 
 export function ProspectsView({
   accounts,
-  selected,
+  selected: requested,
+  runId,
+  play,
+  onRefresh,
   selectedId,
   busy,
   draftJob,
@@ -24,6 +38,9 @@ export function ProspectsView({
 }: {
   accounts: Account[];
   selected?: ProspectPackage;
+  runId?: string;
+  play?: SalesPlay;
+  onRefresh?: () => Promise<void>;
   selectedId?: string;
   busy?: string;
   draftJob?: ResearchJob;
@@ -37,14 +54,39 @@ export function ProspectsView({
   onOutcome: (outcome: OutcomeKind) => void;
   onSuppress: (suppressed: boolean) => void;
 }) {
+  // Parent selection can change before the requested package arrives.
+  // Keep every action bound to the account and search the user sees.
+  const candidate =
+    requested &&
+    requested.account.id === selectedId &&
+    (runId || accounts.some((account) => account.id === selectedId)) &&
+    (!runId || requested.discoveryContext?.searchRunId === runId)
+      ? requested
+      : undefined;
+  const contextId = runId ?? candidate?.discoveryContext?.searchRunId;
+  const { detail, review, error, reload } = useProspectReview(candidate, contextId, play);
+  const selected = detail?.package ?? candidate;
+  // A live search can return a new account before the dashboard refreshes.
+  const library =
+    selected && !accounts.some((account) => account.id === selected.account.id)
+      ? [selected.account, ...accounts]
+      : accounts;
+  const eligibility = selected ? outreachState(selected, detail) : undefined;
+  const ready = Boolean(isDesktopRuntime && detail && !eligibility?.blocked);
   const [filter, setFilter] = useState<"saved" | "favorites" | "all" | "trash">("saved");
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [query, setQuery] = useState("");
+  const [manualPage, setManualPage] = useState<number>();
+  function showPage(index?: number) {
+    setManualPage(index);
+    setChecked(new Set());
+  }
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-run when the selected account or its library state changes, not on every reload
   useEffect(() => {
     if (selected?.account.trashedAt) setFilter("trash");
     else if (selected && !selected.account.savedAt) setFilter("all");
   }, [selected?.account.id, selected?.account.savedAt, selected?.account.trashedAt]);
-  const visible = accounts.filter((account) =>
+  const filtered = library.filter((account) =>
     filter === "trash"
       ? Boolean(account.trashedAt)
       : !account.trashedAt &&
@@ -52,13 +94,36 @@ export function ProspectsView({
           ? filter === "all" || Boolean(account.favoritedAt)
           : Boolean(account.savedAt))
   );
+  // Don't mount the entire project when opening one prospect from a large run.
+  // Follow that company until the seller explicitly changes pages.
+  const pageSize = 25;
+  const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const matches = terms.length
+    ? filtered.filter((account) => {
+        const text = [account.name, account.domain, account.websiteUrl, account.location]
+          .join(" ")
+          .toLowerCase();
+        return terms.every((word) => text.includes(word));
+      })
+    : filtered;
+  const selectedIndex = matches.findIndex((account) => account.id === selectedId);
+  const lastPage = Math.ceil(matches.length / pageSize) - 1;
+  const page = Math.max(0, Math.min(lastPage, manualPage ?? Math.floor(selectedIndex / pageSize)));
+  const start = page * pageSize;
+  const visible = matches.slice(start, start + pageSize);
+  const visibleIds = visible.map((account) => account.id);
+  const selectedIds = visibleIds.filter((id) => checked.has(id));
+  const apply = (action: LibraryAction) => {
+    onLibraryAction(selectedIds, action);
+    setChecked(new Set());
+  };
   const assessment = selected?.discoveryContext?.assessment ?? selected?.assessment;
   const generating = Boolean(
     draftJob &&
       draftJob.accountId === selectedId &&
       ["pending", "running"].includes(draftJob.status)
   );
-  if (!accounts.length) return <EmptyState />;
+  if (!library.length && !runId) return <EmptyState />;
   return (
     <div className="prospect-layout">
       <section className="account-list panel">
@@ -69,7 +134,8 @@ export function ProspectsView({
               className={filter === value ? "active" : ""}
               onClick={() => {
                 setFilter(value);
-                setChecked(new Set());
+                setQuery("");
+                showPage();
               }}
               key={value}
             >
@@ -77,28 +143,65 @@ export function ProspectsView({
             </button>
           ))}
         </div>
+        {(filtered.length > pageSize || !!query) && (
+          <input
+            className="library-search"
+            type="search"
+            aria-label="Filter prospects"
+            placeholder="Name, website or location"
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              showPage(0);
+            }}
+          />
+        )}
+        {lastPage > 0 && (
+          <div className="library-pages">
+            <button
+              type="button"
+              aria-label="Previous prospects"
+              disabled={!page}
+              onClick={() => showPage(page - 1)}
+            >
+              ←
+            </button>
+            <span>
+              {start + 1}–{start + visible.length} of {matches.length.toLocaleString("en-US")}
+            </span>
+            <button
+              type="button"
+              aria-label="Next prospects"
+              disabled={page === lastPage}
+              onClick={() => showPage(page + 1)}
+            >
+              →
+            </button>
+          </div>
+        )}
         <div className="list-heading">
           <button
             type="button"
             className="select-all"
             onClick={() =>
-              setChecked(
-                checked.size === visible.length
-                  ? new Set()
-                  : new Set(visible.map((account) => account.id))
-              )
+              setChecked(selectedIds.length === visible.length ? new Set() : new Set(visibleIds))
             }
           >
-            {checked.size === visible.length && visible.length ? "Clear all" : "Select all visible"}
+            {selectedIds.length === visible.length && visible.length
+              ? "Clear all"
+              : "Select all visible"}
           </button>
-          <span>{visible.length} accounts</span>
+          <span>
+            {visible.length}{" "}
+            {lastPage > 0 ? "on this page" : visible.length === 1 ? "account" : "accounts"}
+          </span>
         </div>
-        {checked.size > 0 && (
+        {selectedIds.length > 0 && (
           <div className="bulk-toolbar compact">
-            <strong>{checked.size} selected</strong>
+            <strong>{selectedIds.length} selected</strong>
             {filter === "trash" ? (
               <>
-                <button type="button" onClick={() => onLibraryAction([...checked], "restore")}>
+                <button type="button" onClick={() => apply("restore")}>
                   Restore
                 </button>
                 <button
@@ -107,9 +210,9 @@ export function ProspectsView({
                   onClick={() =>
                     requestConfirm({
                       title: "Delete permanently?",
-                      body: `${checked.size} trashed prospect${checked.size === 1 ? "" : "s"} and all related evidence will be removed. This cannot be undone.`,
+                      body: `${selectedIds.length} trashed prospect${selectedIds.length === 1 ? "" : "s"} and all related evidence will be removed. This cannot be undone.`,
                       confirmLabel: "Delete permanently",
-                      onConfirm: () => onPermanentDelete([...checked])
+                      onConfirm: () => onPermanentDelete(selectedIds)
                     })
                   }
                 >
@@ -118,23 +221,19 @@ export function ProspectsView({
               </>
             ) : (
               <>
-                <button type="button" onClick={() => onLibraryAction([...checked], "save")}>
+                <button type="button" onClick={() => apply("save")}>
                   Save
                 </button>
-                <button type="button" onClick={() => onLibraryAction([...checked], "unsave")}>
+                <button type="button" onClick={() => apply("unsave")}>
                   Unsave
                 </button>
-                <button type="button" onClick={() => onLibraryAction([...checked], "favorite")}>
+                <button type="button" onClick={() => apply("favorite")}>
                   Favorite
                 </button>
-                <button type="button" onClick={() => onLibraryAction([...checked], "unfavorite")}>
+                <button type="button" onClick={() => apply("unfavorite")}>
                   Unfavorite
                 </button>
-                <button
-                  type="button"
-                  className="danger-text"
-                  onClick={() => onLibraryAction([...checked], "trash")}
-                >
+                <button type="button" className="danger-text" onClick={() => apply("trash")}>
                   Trash
                 </button>
               </>
@@ -161,7 +260,12 @@ export function ProspectsView({
             >
               {checked.has(account.id) ? "✓" : account.name.slice(0, 2).toUpperCase()}
             </button>
-            <button type="button" className="account-open" onClick={() => onSelect(account.id)}>
+            <button
+              type="button"
+              className="account-open"
+              aria-label={`${account.name} ${account.domain ?? account.websiteUrl ?? "Public-source account"}`}
+              onClick={() => onSelect(account.id)}
+            >
               <span className="account-meta">
                 <strong title={account.name}>{account.name}</strong>
                 <small title={account.domain ?? account.websiteUrl}>
@@ -175,10 +279,14 @@ export function ProspectsView({
             </button>
           </article>
         ))}
-        {!visible.length && <p className="muted library-empty">No prospects in this view.</p>}
+        {!visible.length && (
+          <p className="muted library-empty">
+            {query.trim() ? "No prospects match your filter." : "No prospects in this view."}
+          </p>
+        )}
       </section>
       <section className="prospect-detail">
-        {!selected ? (
+        {!selected || !eligibility ? (
           <div className="panel skeleton">Select a prospect to review its full record.</div>
         ) : (
           <>
@@ -233,11 +341,7 @@ export function ProspectsView({
                 type="button"
                 className="button primary"
                 disabled={
-                  selected.suppressed ||
-                  Boolean(selected.account.trashedAt) ||
-                  generating ||
-                  busy === "draft-readiness" ||
-                  !selected.evidence.length
+                  !ready || generating || busy === "draft-readiness" || !selected.evidence.length
                 }
                 onClick={() => onGenerate("initial")}
               >
@@ -245,34 +349,119 @@ export function ProspectsView({
                   ? `${draftJob?.progressPercent}% · ${draftJob?.progressStage}`
                   : "Generate with Ollama"}
               </button>
-              {selected.draft && (
+              {eligibility.canFollowUp && (
                 <button
                   type="button"
                   className="button secondary"
-                  disabled={
-                    selected.suppressed || Boolean(selected.account.trashedAt) || generating
-                  }
+                  disabled={!ready || busy === "draft-readiness" || generating}
                   onClick={() => onGenerate("follow_up")}
                 >
-                  Draft requested follow-up
+                  Draft follow-up
                 </button>
               )}
               <button
                 type="button"
                 className="button ghost danger-text"
-                disabled={Boolean(selected.account.trashedAt)}
+                disabled={Boolean(selected.account.trashedAt) || Boolean(detail?.blockedElsewhere)}
                 onClick={() => onSuppress(!selected.suppressed)}
               >
                 {selected.suppressed ? "Remove suppression" : "Do not contact"}
               </button>
             </div>
+            {isDesktopRuntime &&
+              (error ? (
+                <div role="alert">
+                  Could not load the review. {error}{" "}
+                  <button className="button secondary" type="button" onClick={reload}>
+                    Retry
+                  </button>
+                </div>
+              ) : review ? (
+                <ProspectReview
+                  key={selected.account.id + JSON.stringify(review.notes)}
+                  accountId={selected.account.id}
+                  detail={review}
+                  loading={!detail}
+                  reload={reload}
+                  onRefresh={onRefresh}
+                  onError={onError}
+                  blocked={
+                    selected.suppressed ||
+                    review.blockedElsewhere ||
+                    Boolean(selected.account.trashedAt)
+                  }
+                />
+              ) : (
+                <p role="status">Loading review…</p>
+              ))}
             <div className="detail-grid">
+              <section className="panel span-2">
+                <h3>Manual outcome</h3>
+                <div className="outcome-grid">
+                  {(
+                    [
+                      "contacted",
+                      "replied",
+                      "meeting",
+                      "not_interested",
+                      "wrong_fit",
+                      "do_not_contact"
+                    ] as OutcomeKind[]
+                  ).map((outcome) => (
+                    <button
+                      type="button"
+                      className={selected.latestOutcome === outcome ? "selected" : ""}
+                      aria-pressed={selected.latestOutcome === outcome}
+                      disabled={Boolean(selected.account.trashedAt) || busy === "outcome"}
+                      onClick={() => onOutcome(outcome)}
+                      key={outcome}
+                    >
+                      {outcome.replaceAll("_", " ")}
+                    </button>
+                  ))}
+                </div>
+              </section>
+              {ready && detail ? (
+                <ProspectOutreach
+                  key={[selected.account.id, runId, detail.token, selected.draft?.id].join("/")}
+                  selected={selected}
+                  detail={detail}
+                  state={eligibility}
+                  play={play}
+                  runId={contextId}
+                  onError={onError}
+                  reload={() => {
+                    if (onRefresh)
+                      void onRefresh()
+                        .then(reload)
+                        .catch((reason) => onError(String(reason)));
+                    else reload();
+                  }}
+                />
+              ) : (
+                isDesktopRuntime &&
+                detail && (
+                  <section className="panel span-2 review-warning">
+                    <h3>Outreach on hold</h3>
+                    <p>{eligibility.blocked}</p>
+                    {selected.draft && <p>Previous draft blocked. {eligibility.staleDraft}</p>}
+                  </section>
+                )
+              )}
+
               {selected.discoveryContext && (
                 <section className="panel span-2 discovery-context">
                   <div className="section-heading">
                     <div>
                       <span className="step">Discovery context</span>
-                      <h3>{selected.discoveryContext.resultTier.replaceAll("_", " ")}</h3>
+                      <h3>
+                        {selected.discoveryContext.state === "qualified" &&
+                        selected.discoveryContext.resultTier !== "excluded"
+                          ? selected.discoveryContext.resultTier === "strong"
+                            ? "Shortlisted"
+                            : "Qualified outside the shortlist"
+                          : selected.discoveryContext.resultTier.replaceAll("_", " ")}
+                      </h3>
                     </div>
                     <Badge>{selected.discoveryContext.evidenceConfidence} confidence</Badge>
                   </div>
@@ -298,12 +487,19 @@ export function ProspectsView({
                   <b>All matched features</b>
                   {selected.discoveryContext.matchedFeatures.length ? (
                     <ul>
-                      {selected.discoveryContext.matchedFeatures.map((feature) => (
-                        <li key={feature.ruleId}>
-                          {feature.label} · {feature.pointsAwarded} points · {feature.confidence}{" "}
-                          confidence
-                        </li>
-                      ))}
+                      {selected.discoveryContext.matchedFeatures
+                        .filter((feature) => ready || feature.ruleId !== "tv_route")
+                        .map((feature) => (
+                          <li key={feature.ruleId}>
+                            <details>
+                              <summary>
+                                {feature.label} · {feature.pointsAwarded} points ·{" "}
+                                {feature.confidence} confidence
+                              </summary>
+                              <Quotes ids={feature.evidenceIds} evidence={eligibility.evidence} />
+                            </details>
+                          </li>
+                        ))}
                     </ul>
                   ) : (
                     <p>No supported qualification features were found.</p>
@@ -357,15 +553,27 @@ export function ProspectsView({
                           </Badge>
                           <span>
                             <strong>{gate.label}</strong>
-                            <small>{gate.reason}</small>
+                            <small>
+                              {!ready &&
+                              gate.label === "Official query route" &&
+                              gate.status === "pass"
+                                ? "Route withheld pending review."
+                                : gate.reason}
+                            </small>
                           </span>
                         </div>
                       ))}
                     </div>
                     <ul className="reason-list">
-                      {assessment.reasons.map((reason) => (
-                        <li key={reason.text}>{reason.text}</li>
-                      ))}
+                      {(!eligibility.tv || ready) &&
+                        assessment.reasons.map((reason) => (
+                          <li key={reason.text}>
+                            <details>
+                              <summary>{reason.text}</summary>
+                              <Quotes ids={reason.evidenceIds} evidence={eligibility.evidence} />
+                            </details>
+                          </li>
+                        ))}
                     </ul>
                   </>
                 ) : (
@@ -373,26 +581,27 @@ export function ProspectsView({
                 )}
               </section>
               <section className="panel">
-                <h3>People and business contacts</h3>
-                {selected.people.map((person) => (
-                  <div className="person-row" key={person.id}>
-                    <span className="avatar">{person.name.slice(0, 2).toUpperCase()}</span>
-                    <span>
-                      <strong>{person.name}</strong>
-                      <small>{person.title ?? "Role not publicly found"}</small>
-                    </span>
-                  </div>
-                ))}
-                {selected.contacts.length ? (
-                  selected.contacts.map((contact) => (
-                    <div className="contact-row" key={contact.id}>
-                      <span>{contact.kind.replaceAll("_", " ")}</span>
-                      <strong>{contact.value}</strong>
-                      <Badge>{contact.confidence}</Badge>
-                    </div>
-                  ))
+                <h3>{eligibility.tv ? "Query policy" : "Business contacts"}</h3>
+                {eligibility.tv ? (
+                  <p>
+                    Only the published written query channel applies. A general company contact does
+                    not grant permission to submit material.
+                  </p>
+                ) : selected.suppressed || detail?.blockedElsewhere ? (
+                  <p>Do not contact</p>
+                ) : selected.contacts.length ? (
+                  selected.contacts
+                    .filter((contact) => contact.accountId === selected.account.id)
+                    .map((contact) => (
+                      <details className="review-contact" key={contact.id}>
+                        <summary>
+                          {contact.kind.replaceAll("_", " ")} · {contact.value}
+                        </summary>
+                        <Quotes ids={[contact.evidenceId]} evidence={eligibility.evidence} />
+                      </details>
+                    ))
                 ) : (
-                  <div className="missing">Not publicly found</div>
+                  <div className="missing">No published route on file</div>
                 )}
               </section>
               <section className="panel span-2">
@@ -402,7 +611,10 @@ export function ProspectsView({
                     {selected.signals.map((signal) => (
                       <div key={signal.id}>
                         <Badge>{signal.category}</Badge>
-                        <p>{signal.summary}</p>
+                        <details>
+                          <summary>{signal.summary}</summary>
+                          <Quotes ids={[signal.evidenceId]} evidence={eligibility.evidence} />
+                        </details>
                       </div>
                     ))}
                   </div>
@@ -410,28 +622,9 @@ export function ProspectsView({
                   <p className="muted">No timely public signal found. Do not invent urgency.</p>
                 )}
               </section>
-              <section className="panel span-2">
-                <h3>Email draft</h3>
-                {selected.draft ? (
-                  <div className="draft">
-                    <div className="subject">
-                      <span>Subject</span>
-                      <strong>{selected.draft.subject}</strong>
-                      <Badge tone={selected.draft.verified ? "success" : "danger"}>
-                        {selected.draft.verified ? "Verified" : "Blocked"}
-                      </Badge>
-                    </div>
-                    <pre>{selected.draft.body}</pre>
-                  </div>
-                ) : (
-                  <p className="muted">
-                    No draft yet. Research the account, then generate with the local model.
-                  </p>
-                )}
-              </section>
-              <section className="panel">
-                <h3>Call brief</h3>
-                {selected.callBrief ? (
+              {eligibility.usableCall && selected.callBrief && (
+                <section className="panel span-2">
+                  <h3>Call brief</h3>
                   <div className="call-brief">
                     <p>
                       <b>Opener</b>
@@ -470,39 +663,17 @@ export function ProspectsView({
                       {selected.callBrief.desiredOutcome}
                     </p>
                   </div>
-                ) : (
-                  <p className="muted">No call brief yet.</p>
-                )}
-              </section>
-              <section className="panel">
-                <h3>Manual outcome</h3>
-                <div className="outcome-grid">
-                  {(
-                    [
-                      "contacted",
-                      "replied",
-                      "meeting",
-                      "not_interested",
-                      "wrong_fit",
-                      "do_not_contact"
-                    ] as OutcomeKind[]
-                  ).map((outcome) => (
-                    <button
-                      type="button"
-                      className={selected.latestOutcome === outcome ? "selected" : ""}
-                      onClick={() => onOutcome(outcome)}
-                      key={outcome}
-                    >
-                      {outcome.replaceAll("_", " ")}
-                    </button>
-                  ))}
-                </div>
-              </section>
+                  <details>
+                    <summary>Call brief sources</summary>
+                    <Quotes ids={selected.callBrief.evidenceIds} evidence={eligibility.evidence} />
+                  </details>
+                </section>
+              )}
               <section className="panel span-2">
                 <h3>Evidence ledger</h3>
                 {selected.evidence.length ? (
                   <div className="evidence-list">
-                    {selected.evidence.map((item, index) => (
+                    {Array.from(eligibility.evidence.values()).map((item, index) => (
                       <details key={item.id} open={index === 0}>
                         <summary>
                           <span>

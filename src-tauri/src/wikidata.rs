@@ -54,11 +54,21 @@ const MAX_CLASSES_PER_PHRASE: usize = 2;
 const _: () = assert!(MAX_CLASSES_PER_PHRASE < MAX_CLASSES);
 
 /// A Wikidata class that a prospecting description resolved to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OrganizationClass {
     pub id: String,
     pub label: String,
     pub description: String,
+}
+
+/// The curated class supplies candidate identities only. Each company must
+/// publish its own policy before it can qualify for a TV query.
+pub fn production_company_class() -> OrganizationClass {
+    OrganizationClass {
+        id: "Q10689397".into(),
+        label: "television production company".into(),
+        description: "Company that produces television programming".into(),
+    }
 }
 
 /// Entity ids are the only user-influenced part of the SPARQL template, so
@@ -192,12 +202,12 @@ fn instances_query(class_id: &str, limit: usize, offset: usize) -> String {
     format!(
         "SELECT ?item ?itemLabel ?site ?locLabel WHERE {{\n\
            ?item wdt:P31/wdt:P279* wd:{class_id} ;\n\
-                 wdt:P856 ?site ;\n\
                  wdt:P17 wd:Q30 .\n\
+           OPTIONAL {{ ?item wdt:P856 ?site . }}\n\
            OPTIONAL {{ ?item wdt:P131 ?loc . }}\n\
            SERVICE wikibase:label {{ bd:serviceParam wikibase:language \"en\". }}\n\
          }}\n\
-         LIMIT {limit} OFFSET {offset}"
+         ORDER BY ?item ?site ?loc LIMIT {limit} OFFSET {offset}"
     )
 }
 
@@ -208,14 +218,14 @@ fn instances_in_state_query(class_id: &str, state_id: &str, limit: usize, offset
     format!(
         "SELECT ?item ?itemLabel ?site ?locLabel ?scopeName WHERE {{\n\
            ?item wdt:P31/wdt:P279* wd:{class_id} ;\n\
-                 wdt:P856 ?site ;\n\
                  wdt:P17 wd:Q30 ;\n\
                  wdt:P131* wd:{state_id} .\n\
            wd:{state_id} rdfs:label ?scopeName . FILTER(LANG(?scopeName) = \"en\")\n\
+           OPTIONAL {{ ?item wdt:P856 ?site . }}\n\
            OPTIONAL {{ ?item wdt:P131 ?loc . }}\n\
            SERVICE wikibase:label {{ bd:serviceParam wikibase:language \"en\". }}\n\
          }}\n\
-         LIMIT {limit} OFFSET {offset}"
+         ORDER BY ?item ?site ?loc LIMIT {limit} OFFSET {offset}"
     )
 }
 
@@ -259,9 +269,11 @@ pub fn parse_scoped_instances(
             if name.is_empty() || is_entity_id(name) || looks_like_embedded_instruction(name) {
                 return None;
             }
-            let raw_site = text(binding, "site")?;
-            let website_url = db::normalize_public_url(&raw_site)?;
-            let domain = db::normalize_domain(&website_url)?;
+            let website_url = match text(binding, "site") {
+                None => None,
+                Some(url) => Some(db::normalize_public_url(&url)?),
+            };
+            let domain = website_url.as_deref().and_then(db::normalize_domain);
             let entity_url = text(binding, "item")?;
             let entity_id = entity_url
                 .rsplit('/')
@@ -292,8 +304,8 @@ pub fn parse_scoped_instances(
             Some(DiscoveryResult {
                 source: "Wikidata".into(),
                 company_name: name.to_string(),
-                domain: Some(domain),
-                website_url: Some(website_url),
+                domain,
+                website_url,
                 external_id: Some(entity_id.clone()),
                 reason: format!(
                     "Recorded in Wikidata as a {} operating in the United States.",
@@ -301,6 +313,7 @@ pub fn parse_scoped_instances(
                 ),
                 source_url: format!("https://www.wikidata.org/wiki/{entity_id}"),
                 source_external_id: Some(entity_id),
+                provenance: None,
                 business_phone: None,
                 location: Some(location),
                 identity_confidence: Some("medium".into()),
@@ -381,7 +394,13 @@ async fn search_one(client: &Client, phrase: &str) -> AppResult<Vec<Organization
         ])
         .send()
         .await?;
-    let mut classes = parse_class_search(&limited_json(response, "Wikidata").await?);
+    let payload = limited_json(response, "Wikidata").await?;
+    if !payload["search"].is_array() {
+        return Err(AppError::Message(
+            "Wikidata returned no class search array.".into(),
+        ));
+    }
+    let mut classes = parse_class_search(&payload);
     classes.retain(|class| label_matches_phrase(&class.label, phrase));
     Ok(classes)
 }
@@ -396,14 +415,20 @@ pub async fn resolve_classes(
 ) -> AppResult<Vec<OrganizationClass>> {
     let mut resolved: Vec<OrganizationClass> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut failure = None;
     for phrase in phrases.iter().take(MAX_LOOKUPS) {
         let phrase = phrase.trim();
         if phrase.len() < 3 {
             continue;
         }
         // One unusable phrase must not abandon the remaining candidates.
-        let Ok(found) = search_one(client, phrase).await else {
-            continue;
+        let found = match search_one(client, phrase).await {
+            Ok(found) => found,
+            Err(error) if error.to_string().starts_with("RATE_LIMIT:") => return Err(error),
+            Err(error) => {
+                failure = Some(error);
+                continue;
+            }
         };
         for class in found {
             if seen.insert(class.id.clone()) {
@@ -415,6 +440,11 @@ pub async fn resolve_classes(
         }
     }
     resolved.truncate(MAX_CLASSES);
+    if resolved.is_empty() {
+        if let Some(error) = failure {
+            return Err(error);
+        }
+    }
     Ok(resolved)
 }
 
@@ -447,6 +477,19 @@ async fn fetch_instances(
     offset: usize,
     scope: Option<&regions::WikidataState>,
 ) -> AppResult<Vec<DiscoveryResult>> {
+    Ok(fetch_page(client, class, limit, offset, scope).await?.0)
+}
+
+pub(crate) async fn fetch_page(
+    client: &Client,
+    class: &OrganizationClass,
+    limit: usize,
+    offset: usize,
+    scope: Option<&regions::WikidataState>,
+) -> AppResult<(Vec<DiscoveryResult>, usize)> {
+    if !is_entity_id(&class.id) {
+        return Err(AppError::Message("Invalid organization class".into()));
+    }
     let limit = limit.clamp(1, 500);
     let (query, timeout) = match scope {
         Some(scope) if is_entity_id(scope.id) => (
@@ -458,19 +501,78 @@ async fn fetch_instances(
             REQUEST_TIMEOUT_SECONDS,
         ),
     };
+    execute_page(client, &query, timeout, &class.label, scope).await
+}
+
+fn producer_query(credits: bool, offset: usize, scope: Option<&regions::WikidataState>) -> String {
+    // Keep predicates fixed. Membership and credits are discovery evidence only.
+    let link = if credits {
+        "?work wdt:P31 wd:Q5398426; wdt:P272 ?item ."
+    } else {
+        r#"?item wdt:P463 ?association .
+        ?association rdfs:label ?label .
+        FILTER(LANG(?label)="en" && REGEX(?label,"(tv|television|screen|film).*produc|produc.*(tv|television|screen|film)","i"))
+        ?item wdt:P31/wdt:P279* wd:Q4830453 ."#
+    };
+    let area=scope.filter(|s|is_entity_id(s.id)).map(|s|format!(r#"?item wdt:P131* wd:{0} . wd:{0} rdfs:label ?scopeName . FILTER(LANG(?scopeName)="en")"#,s.id)).unwrap_or_default();
+    format!(
+        r#"SELECT DISTINCT ?item ?itemLabel ?site ?locLabel ?scopeName WHERE {{
+        {link}
+        ?item wdt:P17 wd:Q30 .
+        FILTER NOT EXISTS {{ ?item wdt:P31 wd:Q5 }}
+        FILTER NOT EXISTS {{ ?item wdt:P576 ?closed }}
+        {area}
+        OPTIONAL {{ ?item wdt:P856 ?site }}
+        OPTIONAL {{ ?item wdt:P131 ?loc }}
+        SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+    }} ORDER BY ?item ?site ?locLabel LIMIT 100 OFFSET {offset}"#
+    )
+}
+
+pub(crate) async fn producer_page(
+    client: &Client,
+    credits: bool,
+    offset: usize,
+    scope: Option<&regions::WikidataState>,
+) -> AppResult<(Vec<DiscoveryResult>, usize)> {
+    let query = producer_query(credits, offset, scope);
+    let origin = if credits {
+        "TV series production credit"
+    } else {
+        "producer association membership"
+    };
+    let (mut rows, n) =
+        execute_page(client, &query, REQUEST_TIMEOUT_SECONDS, origin, scope).await?;
+    for row in &mut rows {
+        row.reason=format!("Wikidata lists a {origin}. Check current activity and the producer’s own query policy.");
+        row.provenance = Some(
+            serde_json::json!({"relationship":if credits{"P272"}else{"P463"},"publisher":"Wikidata","authoritative":false}),
+        );
+    }
+    Ok((rows, n))
+}
+
+async fn execute_page(
+    client: &Client,
+    query: &str,
+    timeout: u64,
+    label: &str,
+    scope: Option<&regions::WikidataState>,
+) -> AppResult<(Vec<DiscoveryResult>, usize)> {
     let response = client
         .get(SPARQL_ENDPOINT)
         .timeout(std::time::Duration::from_secs(timeout))
         .header("Accept", "application/sparql-results+json")
-        .query(&[("format", "json"), ("query", &query)])
+        .query(&[("format", "json"), ("query", query)])
         .send()
         .await?;
     let payload = limited_json(response, "Wikidata Query Service").await?;
-    let results = parse_scoped_instances(&payload, &class.label, scope);
+    let results = parse_scoped_instances(&payload, label, scope);
     let rows = payload
         .pointer("/results/bindings")
         .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+        .ok_or_else(|| AppError::Message("Wikidata did not return a results array.".into()))?
+        .len();
     if let Some(scope) = scope {
         if results.is_empty() && rows > 0 {
             return Err(AppError::Message(format!(
@@ -479,7 +581,7 @@ async fn fetch_instances(
             )));
         }
     }
-    Ok(results)
+    Ok((results, rows))
 }
 
 /// Fetch United States organizations that are instances of the given classes.
@@ -511,6 +613,9 @@ pub async fn discover_instances(
             Some(state) => {
                 match instances_of(client, class, remaining, offset, Some(state)).await {
                     Ok(found) => Ok(found),
+                    Err(error) if error.to_string().starts_with("RATE_LIMIT:") => {
+                        return Err(error)
+                    }
                     Err(error) => {
                         warning = Some(format!(
                         "Wikidata could not be filtered to {} for \"{}\" ({}), so organizations from the whole United States were collected and checked against the geography afterwards.",
@@ -532,13 +637,24 @@ pub async fn discover_instances(
                     }
                 }
             }
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                let throttled = error.to_string().starts_with("RATE_LIMIT:");
+                last_error = Some(error);
+                if throttled {
+                    break;
+                }
+            }
         }
     }
-    // Only surface a failure when every class failed; a partial answer is
-    // still a useful answer.
     match (results.is_empty(), last_error) {
         (true, Some(error)) => Err(error),
+        (false, Some(error)) => Ok((
+            results,
+            Some(format!(
+                "{}Wikidata returned partial coverage. A lookup failed ({error}).",
+                warning.map(|text| format!("{text} ")).unwrap_or_default()
+            )),
+        )),
         _ => Ok((results, warning)),
     }
 }
@@ -549,6 +665,28 @@ mod tests {
 
     /// The hits the first live evaluation resolved audiences to. None of them
     /// is a kind of organization.
+    #[test]
+    fn credits_and_associations_are_separate_discovery_queries() {
+        let credits = producer_query(true, 100, None);
+        assert!(credits.contains("wdt:P272") && credits.ends_with("OFFSET 100"));
+        let membership = producer_query(false, 0, None);
+        assert!(membership.contains("wdt:P463") && membership.contains("wd:Q4830453"));
+        for q in [credits, membership] {
+            assert!(q.contains("wd:Q30") && q.contains("NOT EXISTS") && !q.contains("P968"));
+        }
+    }
+
+    #[test]
+    fn tv_candidates_use_a_fixed_class_and_do_not_assert_an_open_channel() {
+        let class = production_company_class();
+        let query = instances_query(&class.id, 5, 0);
+        assert!(query.contains("wd:Q10689397"));
+        let data = json!({"results":{"bindings":[binding("Studio", "https://studio.example/")]}});
+        let rows = parse_instances(&data, &class.label);
+        assert!(rows[0].reason.contains("television production company"));
+        assert!(!rows[0].reason.contains("queries"));
+    }
+
     #[test]
     fn class_search_drops_papers_films_and_alias_only_hits() {
         let payload = serde_json::json!({"search": [
@@ -731,6 +869,22 @@ mod tests {
         assert!(result.reason.contains("talent agency"));
     }
 
+    #[test]
+    fn missing_sites_keep_attributable_organizations() {
+        let mut item = binding("Independent Publishers", "https://publisher.example");
+        item.as_object_mut().unwrap().remove("site");
+        let parsed = parse_instances(&json!({"results":{"bindings":[item]}}), "publisher");
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].website_url.is_none() && parsed[0].domain.is_none());
+        assert!(parsed[0].source_external_id.is_some());
+        for q in [
+            instances_query("Q12", 10, 20),
+            instances_in_state_query("Q12", "Q99", 10, 20),
+        ] {
+            assert!(q.contains("OPTIONAL { ?item wdt:P856 ?site"));
+            assert!(q.contains("ORDER BY ?item"));
+        }
+    }
     #[test]
     fn instance_parsing_rejects_unusable_and_hostile_rows() {
         let payload = json!({"results": {"bindings": [
