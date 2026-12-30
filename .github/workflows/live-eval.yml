@@ -1,7 +1,7 @@
 name: live evaluation
 
 # Runs the search pipeline against the real public sources and uploads the
-# report. Kept out of ci.yml so that CI stays deterministic, and never run on
+# counts only. Kept out of ci.yml so that CI stays deterministic, and never run on
 # a push: it runs when dispatched by hand, or when a pull request is given the
 # "live-eval" label, so the public sources are only queried on purpose.
 on:
@@ -36,9 +36,10 @@ jobs:
           workspaces: src-tauri
       - name: Create the frontend directory the Tauri build expects
         run: mkdir -p dist
-      - run: bash scripts/live-search-eval.sh
+      - run: bash scripts/live-search-eval.sh --aggregate
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
         with:
           name: live-search-eval
-          path: artifacts/live-search-eval-*
+          path: artifacts/live-eval-summary.json
+          if-no-files-found: error
+          retention-days: 7

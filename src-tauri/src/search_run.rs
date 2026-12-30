@@ -1543,6 +1543,16 @@ mod live_eval {
                 run.strong_count,
                 run.near_match_count
             );
+            if std::env::var_os("PROSPECTOR_COUNTS_ONLY").is_some() {
+                assert!(outcome.is_ok(), "Live evaluation did not complete");
+                requests.push(json!({
+                    "wallSeconds": elapsed, "found": run.candidate_count,
+                    "withWebsite": with_website, "researched": researched.len(),
+                    "withPageEvidence": with_evidence, "strong": run.strong_count,
+                    "near": run.near_match_count,
+                }));
+                continue;
+            }
             let mut rules = Vec::new();
             for rule in &brief.positive_signals {
                 let hits = researched

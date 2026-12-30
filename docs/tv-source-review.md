@@ -4,7 +4,7 @@ Reviewed December 27, 2026. The test case is a writer without a representative w
 
 **One clear US query route in this sample.** [Zero Gravity Management](https://www.zerogravitymanagement.com/about-us/) produces television series and represents writers. Its [Writers + Directors instructions](https://www.zerogravitymanagement.com/contact-us/) say “Queries regarding screenplays for film and television are accepted via email only.” Its offices include Los Angeles and New York.
 
-For a writer, the page directs queries to `Queries@zerogravitymanagement.com` with the logline in the email body. **Leave the pilot, one-pager and series bible unattached.** Include INSPIRE in the subject for that division only. The separate director instructions and talent inbox serve different purposes. The policy lists no representative requirement. It does not promise consideration for production.
+For a writer, the page directs queries to the [current writer inbox](https://www.zerogravitymanagement.com/contact-us/) with the logline in the email body. **Leave the pilot, one-pager and series bible unattached.** Include INSPIRE in the subject for that division only. The separate director instructions and talent inbox serve different purposes. The policy lists no representative requirement. It does not promise consideration for production.
 
 ## Other ways to present a project
 
