@@ -85,7 +85,9 @@ It is measured two ways, and both are published in [docs/evaluation.md](docs/eva
 
 ## Try it
 
-Download the latest macOS build from [Releases](https://github.com/kter1/prospecting-workbench/releases/latest) and unzip it. The app is not signed with an Apple developer certificate, so the first time, right-click it and choose **Open**.
+Use a signed, notarized build from [Releases](https://github.com/kter1/prospecting-workbench/releases/latest)
+when available. Earlier builds may be unsigned. Keep macOS security checks enabled.
+You can build this branch locally using the instructions below.
 
 Drafting needs [Ollama](https://ollama.com/) with one model:
 
@@ -103,7 +105,10 @@ pnpm install
 pnpm tauri dev
 ```
 
-Keep the repository outside `~/Documents`, `~/Desktop` and `~/Downloads`; macOS restrictions on those folders break the build.
+For a local release build, use `bash scripts/build-macos.sh`. Only tagged builds that
+pass [the signing and package checks](CONTRIBUTING.md#release-checklist) are for distribution.
+Keep local builds, databases and raw exports private. See the [data boundary](SECURITY.md#data-boundary)
+for file permissions and retention.
 
 ## Limits and what comes next
 

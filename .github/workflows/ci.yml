@@ -48,6 +48,7 @@ jobs:
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - run: python3 -B scripts/test-audit-discovery.py
       - run: python3 -B scripts/test-live-summary.py
+      - run: python3 -B scripts/test-check-macos.py
       - run: node --test scripts/test-sbom.mjs
       - run: pnpm run generate:sbom
       - run: node scripts/generate-sbom.mjs --check

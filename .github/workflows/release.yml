@@ -1,8 +1,6 @@
 name: release
 
-# Builds the macOS app. Pushing a tag such as v0.2.0 publishes it as a GitHub
-# Release with checksums and the SBOM. A manual run, or the "build-macos" label
-# on a pull request, builds the same files as a downloadable artifact only.
+# Manual and labelled runs only inspect. A version tag requires Apple verification.
 on:
   push:
     tags: ["v*"]
@@ -15,7 +13,9 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.label.name == 'build-macos'
     runs-on: macos-latest
     permissions:
-      contents: write
+      contents: read
+    env:
+      APP: src-tauri/target/universal-apple-darwin/release/bundle/macos/Prospecting Workbench.app
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -31,38 +31,80 @@ jobs:
         with:
           toolchain: 1.99.1
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
-      - name: Build for Apple Silicon and Intel
-        run: pnpm tauri build --target universal-apple-darwin
-      - run: pnpm run generate:sbom
-      - name: Package the app with checksums
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          archive="Prospecting-Workbench-${version}-macos-universal.zip"
-          ditto -c -k --keepParent \
-            "src-tauri/target/universal-apple-darwin/release/bundle/macos/Prospecting Workbench.app" \
-            "artifacts/${archive}"
-          cd artifacts
-          shasum -a 256 "${archive}" sbom.spdx.json > SHA256SUMS
-          cat SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - run: pnpm audit
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          name: macos-app
-          path: |
-            artifacts/*.zip
-            artifacts/sbom.spdx.json
-            artifacts/SHA256SUMS
-      - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
+          tool: cargo-audit
+      - run: cargo audit --file src-tauri/Cargo.lock --deny warnings
+      - run: pnpm test
+      - run: pnpm build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: python3 -B scripts/test-live-summary.py
+      - run: python3 -B scripts/test-check-macos.py
+      - run: node --test scripts/test-sbom.mjs
+      - run: pnpm run generate:sbom
+      - name: Build and inspect the universal app without credentials
+        run: |
+          bash scripts/build-macos.sh --universal
+          python3 -B scripts/check_macos.py "$APP"
+      - name: Verify tag and package version
+        if: github.event_name == 'push'
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - name: Sign, notarize and verify the tagged build
+        if: github.event_name == 'push'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/sign-macos.sh "$APP"
+      - name: Verify the delivered archive
+        if: github.event_name == 'push'
+        run: |
+          node scripts/generate-sbom.mjs --check
+          mkdir delivery
+          cp artifacts/sbom.spdx.json delivery/
+          archive="Prospecting-Workbench-${GITHUB_REF_NAME#v}-macos-universal.zip"
+          ditto -c -k --keepParent --norsrc --noextattr "$APP" "delivery/$archive"
+          unpack="$(mktemp -d)"
+          ditto -x -k "delivery/$archive" "$unpack"
+          delivered="$unpack/Prospecting Workbench.app"
+          python3 -B scripts/check_macos.py "$delivered"
+          codesign --verify --deep --strict "$delivered"
+          xcrun stapler validate "$delivered"
+          spctl --assess --type execute "$delivered"
+          cd delivery
+          shasum -a 256 "$archive" sbom.spdx.json > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'push'
+        with:
+          name: signed-macos
+          path: delivery/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: macos
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish only verified files from this run
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
+          gh run download "$GITHUB_RUN_ID" --name signed-macos --dir delivery
+          cd delivery
+          sha256sum --check SHA256SUMS
+          archive="Prospecting-Workbench-${GITHUB_REF_NAME#v}-macos-universal.zip"
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "Prospecting Workbench ${GITHUB_REF_NAME#v}" \
-            --generate-notes \
-            artifacts/*.zip artifacts/sbom.spdx.json artifacts/SHA256SUMS
+            --generate-notes "$archive" sbom.spdx.json SHA256SUMS

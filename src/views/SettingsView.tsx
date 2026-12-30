@@ -63,8 +63,9 @@ export function SettingsView({
       <section className="panel">
         <h2>Data controls</h2>
         <p>
-          All prospecting data lives in the local application directory. Raw HTML is discarded after
-          evidence extraction.
+          Projects stay on this computer. Backups and contact exports can include names, emails,
+          phone numbers and notes. Keep these readable files private. Deleting a project leaves
+          exports and earlier workspaces in place.
         </p>
         <div className="stack">
           <button type="button" className="button secondary" onClick={onExport}>
@@ -168,8 +169,8 @@ export function SettingsView({
       <section className="panel span-2">
         <h2>Optional local search</h2>
         <p>
-          SearXNG receives your search terms. Use your own local instance or a trusted HTTPS
-          server. Clear the address to disable it.
+          SearXNG receives your search terms. Use your own local instance or a trusted HTTPS server.
+          Clear the address to disable it.
         </p>
         <div className="inline-form">
           <input
